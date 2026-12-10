@@ -305,10 +305,13 @@ public enum SettingsFile {
         list.append(flag("menuBar.wifiItem", .menuBar, String(localized: "Wi-Fi & Bluetooth"), "wifiMenuVisible", true, live: true))
         list.append(flag("menuBar.awakeItem", .menuBar, String(localized: "Awake menu bar item"), "awakeMenuVisible", false, live: true))
         list.append(flag("menuBar.keepInDock", .menuBar, String(localized: "Keep in the Dock"), "dockIconAlways", false, live: true))
+        list.append(flag("menuBar.hideNetworkName", .menuBar, String(localized: "Hide network name in the window"), NetworkChipLabel.hideNameKey, false, live: true))
         for item in menuItems {
             list.append(defaults("menuBar.show", .menuBar, String(localized: "Menu bar: \(item.title)", comment: "Settings file preview: an item the menu bar shows"),
                                  "menu." + item.name, .bool(false), live: true, cli: "menu-bar", member: item.name))
         }
+        list.append(defaults("menuBar.order", .menuBar, String(localized: "Menu bar reading order", comment: "Settings file preview: the order of the readings beside the bat"),
+                             MenuBarReadings.orderKey, .text("", maxLength: 200, secret: false, valid: { MenuBarReadings.valid($0) }), live: true))
         list.append(flag("menuBar.ratesInBits", .menuBar, String(localized: "Rates in bits per second"), TrafficFormat.bitsKey, false, live: true, cli: "units"))
         // Calls, streaming and gaming.
         list.append(flag("calls.callMode", .calls, String(localized: "Call mode"), "callMode", false, pro: true))
@@ -354,6 +357,8 @@ public enum SettingsFile {
         list.append(flag("consent.publicIPLookup", .consent, String(localized: "Look up public IP"), "publicIPLookup", false, cli: "public-ip"))
         list.append(flag("consent.chinaSignInCheck", .consent, String(localized: "Wi-Fi sign-in check for China"), "network.chinaPortalFallback", false, live: true))
         // History and apps.
+        list.append(defaults("general.appIcon", .general, String(localized: "App icon"), "appIcon",
+                             .choice("kilobat", valid: { ["kilobat", "system", "light", "dark"].contains($0) }, name: { $0 }), live: true))
         list.append(flag("overview.showWeeklyEcho", .general, String(localized: "Show Weekly Echo on Overview"), WeeklyDigest.showOnOverviewKey, true, live: true))
         list.append(Entry(path: "history.keepDays", member: nil, area: .general, title: String(localized: "Keep usage history for"), storage: .preferences("historyDays"),
                           kind: .intChoice(365, [30, 90, 365], unit: .days), live: true, pro: false, cli: nil,
@@ -378,8 +383,10 @@ public enum SettingsFile {
             // Organization identity and managed policy must never travel in personal backups.
             "TeamToken", "TeamDeviceLabel", "TeamPolicyVersion", "TeamsBlockedBundleIDs", "teams.appliedPolicy", "teams.selectedPreset",
             // What a window last showed.
-            "apps.sort", "bandwidth.range", "connections.map", "appPanel.firewallOpen", "games.game", "games.recent", "history.period", "history.network", "history.from", "history.to",
+            "apps.sort", "bandwidth.range", "connections.map", "appPanel.firewallOpen", "games.game", "games.recent", "history.period", "history.network", "history.from", "history.to", "speed.goodForActivity",
             "trace.method", "trace.maxHops", "trace.packetSize",
+            // Settings › Notifications' preset is a label over the switches the file carries.
+            "notifications.preset",
             // Keyed by MAC address or device, or a cache of this Mac's networks.
             "deviceNames", "destinationFavorites", "smartHomeNetworks", "bluetoothKinds", "personalHotspotNames",
             // Saved devices pair with Wi-Fi passwords in this Mac's Keychain, which a settings file never carries.
@@ -393,7 +400,7 @@ public enum SettingsFile {
             // State and identity.
             "onboarding.done", "loginItemDefaulted", "hints.firstSeen", "hints.lastShown", "hints.menuOpens", "hints.seen", "blockAlertsSent", "serviceAlertsSent",
             CreditAlert.notifiedKey, CreditAlert.lastKey, "digest.last", "dns.offerDismissed", "bluetoothAudioLastAlert", "share.week.dismissed",
-            "share.year.invited", "steam.warned", "killSwitch.armedBoot", "fixit.portalDNSHold", "internetPriority.hold", "radioCheck.bluetoothOff", "awake.powerOff", "awake.askedAlerts", "cli.autoLinked",
+            "share.year.invited", "steam.warned", "killSwitch.armedBoot", "fixit.portalDNSHold", "healthGuide.filterOff", "internetPriority.hold", "radioCheck.bluetoothOff", "awake.powerOff", "awake.askedAlerts", "cli.autoLinked",
             // Which agents on this Mac Kilobat connected, so its skills there are refreshed after an update.
             "agents.connected",
             // Product analytics: consent is a choice made on the Mac that sends it.
@@ -404,9 +411,9 @@ public enum SettingsFile {
         for key in never { map[key] = .never }
         return map
     }()
-    /// Names the source scan finds that aren't Kilobat's settings: Core Animation and Core Image keys, Apple's own
-    /// AirDrop domain, and the Lite app's menu switch.
-    public static let notADefault: Set<String> = ["breathe", "DiscoverableMode", "effect", "inputMessage", "inputCorrectionLevel", "drawsBackground", "other", "menuVisible"]
+    /// Names the source scan finds that aren't Kilobat's settings: Core Animation and Core Image keys, and Apple's own
+    /// AirDrop domain.
+    public static let notADefault: Set<String> = ["breathe", "DiscoverableMode", "effect", "inputMessage", "inputCorrectionLevel", "drawsBackground", "other"]
 
     /// `SavedPreferences` properties outside the table, by class.
     public static let otherPreferences: [String: SettingsClass] = [

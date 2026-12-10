@@ -5,9 +5,7 @@ import os
 /// Presentation attribution only: ownership never replaces a process's firewall identity.
 public enum ProcessOwnership {
     public static func outerApplication(in path: String) -> String? {
-        let parts = URL(fileURLWithPath: path, isDirectory: false).standardized.pathComponents
-        guard let end = parts.firstIndex(where: { $0.hasSuffix(".app") }) else { return nil }
-        return NSString.path(withComponents: Array(parts[...end]))
+        ProfileRuleIdentity.outerApplication(in: path)
     }
 
     /// The app a privileged helper or launch daemon belongs to, when it lives outside the app, as

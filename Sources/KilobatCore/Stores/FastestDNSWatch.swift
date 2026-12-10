@@ -72,6 +72,7 @@ import Observation
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var pending: DNSApplied?
     @ObservationIgnored private var paths: NetworkStatus?
+    @ObservationIgnored private var dirty = false
 
     nonisolated public static let fileName = "fastest-dns.json"
     public struct Saved: Codable, Sendable {
@@ -152,17 +153,19 @@ import Observation
             last?.gateway != context.gateway || last?.moment.vpn != context.moment.vpn ||
             last?.moment.portal != context.moment.portal { generation = UUID() }
         last = context
-        current = context.network
+        if current != context.network { current = context.network; dirty = true }
         guard !acting else { return }
         let observedGeneration = generation
         if pending != nil {
             await recoverPending(now: now)
             if pending != nil {
-                error = String(localized: "Waiting to verify an earlier DNS change. Switching to the fastest DNS is paused.")
+                let pauseMsg = String(localized: "Waiting to verify an earlier DNS change. Switching to the fastest DNS is paused.")
+                if error != pauseMsg { error = pauseMsg }
                 let index = context.network.map { record(network: $0, name: context.name, now: now) }
-                wait = FastestDNS.wait(context.moment, runs: index.map { records[$0].runs } ?? [], now: now)
+                let nextWait = FastestDNS.wait(context.moment, runs: index.map { records[$0].runs } ?? [], now: now)
+                if wait != nextWait { wait = nextWait }
                 if wait == nil, !measuring, let index { measure(index: index, context: context, preferences: preferences() ?? SavedPreferences()) }
-                save()
+                if dirty { save() }
                 return
             }
         }
@@ -179,7 +182,7 @@ import Observation
             var answered: Bool?
             if !context.lookupWorked, context.networkUp, let server = applied.servers.first { answered = await probe.lookup("example.com", server: server).answered }
             if watchdog.observe(applied: true, lookupWorked: context.lookupWorked, resolverAnswered: answered, networkUp: context.networkUp) {
-                if let index { records[index].failedUntil[applied.resolver] = now.addingTimeInterval(FastestDNS.failurePause) }
+                if let index { records[index].failedUntil[applied.resolver] = now.addingTimeInterval(FastestDNS.failurePause); dirty = true }
                 if let index, let fallback = usableFallback(index: index, preferences: preferences, now: now), fallback.id != applied.resolver {
                     await useFallback(fallback, context: context, index: index, now: now)
                 } else { await revert(.watchdog, now: now) }
@@ -189,9 +192,9 @@ import Observation
         if let index {
             let next = FastestDNS.decide(runs: records[index].runs, incumbent: records[index].choice, excluded: preferences.dnsExcludedSet,
                                          now: now, calendar: calendar)
-            if next.choice != records[index].choice { records[index].choice = next.choice; records[index].choiceSince = now }
-            verdict = next
-        } else { verdict = nil }
+            if next.choice != records[index].choice { records[index].choice = next.choice; records[index].choiceSince = now; dirty = true }
+            if verdict != next { verdict = next }
+        } else if verdict != nil { verdict = nil }
 
         var servers: [String] = []
         if let service = context.service {
@@ -207,16 +210,17 @@ import Observation
         await act(FastestDNS.plan(situation), context: context, now: now)
         announceOffer()
 
-        wait = FastestDNS.wait(context.moment, runs: index.map { records[$0].runs } ?? [], now: now)
+        let nextWait = FastestDNS.wait(context.moment, runs: index.map { records[$0].runs } ?? [], now: now)
+        if wait != nextWait { wait = nextWait }
         if wait == nil, !measuring, let index { measure(index: index, context: context, preferences: preferences) }
-        save()
+        if dirty { save() }
     }
 
     private func act(_ action: FastestDNS.Action, context: Context, now: Date) async {
         switch action {
-        case .hold(let reason): hold = reason
-        case .forget: applied = nil; hold = .ownDNS
-        case .revert(let reason): await revert(reason, now: now); hold = nil
+        case .hold(let reason): if hold != reason { hold = reason }
+        case .forget: applied = nil; dirty = true; if hold != .ownDNS { hold = .ownDNS }
+        case .revert(let reason): await revert(reason, now: now); if hold != nil { hold = nil }
         case .fallback(let choice):
             guard let network = context.network, let index = records.firstIndex(where: { $0.network == network }) else { return }
             await useFallback(choice, context: context, index: index, now: now)
@@ -487,8 +491,13 @@ import Observation
     }
 
     private func record(network: String, name: String, now: Date) -> Int {
-        if let index = records.firstIndex(where: { $0.network == network }) { records[index].name = name; records[index].lastSeen = now; return index }
+        if let index = records.firstIndex(where: { $0.network == network }) {
+            if records[index].name != name { records[index].name = name; dirty = true }
+            if abs(now.timeIntervalSince(records[index].lastSeen)) >= 3600 { records[index].lastSeen = now; dirty = true }
+            return index
+        }
         records.append(DNSNetworkRecord(network: network, name: name, lastSeen: now))
+        dirty = true
         return records.count - 1
     }
 
@@ -499,13 +508,14 @@ import Observation
     }
 
     @discardableResult private func save() -> Bool {
+        dirty = false
         guard let file else { return true }
         let recent = records.filter { Date().timeIntervalSince($0.lastSeen) <= 90 * 86_400 }
         do {
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             try JSONEncoder().encode(Saved(current: current, networks: recent, switches: switches, applied: applied, pending: pending)).write(to: file, options: .atomic)
             return true
-        } catch { return false }
+        } catch { dirty = true; return false }
     }
 
     #if DEBUG

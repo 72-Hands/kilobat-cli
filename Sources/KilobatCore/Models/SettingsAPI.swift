@@ -138,8 +138,12 @@ public enum SettingsAPI {
         switch setting.type {
         case "bool": return value.bool == nil ? "Takes true or false." : nil
         case "int", "number":
-            guard let number = value.number else { return "Takes a number." }
-            if let allowed = setting.allowed, !allowed.contains(String(Int(number))) { return "Takes one of \(allowed.joined(separator: ", "))." }
+            guard let number = value.number, number.isFinite else { return "Takes a number." }
+            if let allowed = setting.allowed {
+                guard abs(number) < 1e15, number.rounded() == number, allowed.contains(String(Int(number))) else {
+                    return "Takes one of \(allowed.joined(separator: ", "))."
+                }
+            }
             if let range = setting.range, !range.contains(number) { return "Takes a number from \(Int(range.lowerBound)) to \(Int(range.upperBound))." }
             return nil
         case "choice", "text": return value.string == nil ? "Takes text." : nil
@@ -151,11 +155,18 @@ public enum SettingsAPI {
         }
     }
 
-    /// Why a change is the person's to make, or nil: turning off something in Protection or the filter area, or turning
-    /// on something that contacts another service.
+    /// Why a change is the person's to make, or nil: turning off something in Protection or the filter area, weakening
+    /// the kill switch, changing DNS resolvers/auto-switching, or turning on something that contacts another service.
     static func loosens(_ setting: Setting, to value: SettingsValue) -> String? {
         switch setting.area {
         case .protection, .filter:
+            // killSwitch.allowLocalNetwork has inverted polarity: true allows LAN when VPN drops (less protective).
+            if setting.path == "killSwitch.allowLocalNetwork" {
+                if setting.value.bool == false, value.bool == true {
+                    return "Turning this on makes Kilobat less protective, so only the person can do it: in Kilobat, Settings › Filter & rules."
+                }
+                return nil
+            }
             if setting.value.bool == true, value.bool == false {
                 return "Turning this off makes Kilobat less protective, so only the person can do it: in Kilobat, Settings › \(setting.area == .protection ? "Protection" : "Filter & rules")."
             }
@@ -163,6 +174,8 @@ public enum SettingsAPI {
                 return "Protection limits are the person's to change: in Kilobat, Settings › Protection."
             }
             return nil
+        case .dns:
+            return "DNS resolver settings are the person's to change: in Kilobat, Health › DNS."
         case .consent:
             if value.bool == true || (setting.type != "bool") {
                 return "This makes Kilobat contact another service, so only the person can turn it on: in Kilobat, Settings › Checks."

@@ -416,9 +416,23 @@ public struct RuleImportPlan: Equatable {
 
         // Destination rules, matched by profile, app, host, port and direction. Timed ones on this Mac are left alone.
         var connections = next.connectionRules ?? []
-        func same(_ rule: ConnectionRule, _ profile: String, _ wanted: RuleBackup.DestinationRule, host: String) -> Bool {
-            rule.expires == nil && rule.profile == profile && rule.app == wanted.app && rule.host == host && rule.port == (wanted.port ?? "") && rule.direction == (wanted.direction ?? "any")
-                && rule.transport == RuleBackup.transport(wanted.networkProtocol) && (rule.exact == true) == (wanted.exact == true && !HostName.isAddress(host) && !host.contains("/"))
+        struct DestinationKey: Hashable {
+            let profile: String
+            let app: String
+            let host: String
+            let port: String
+            let direction: String
+            let transport: String?
+            let exact: Bool
+        }
+        var connectionIndex: [DestinationKey: Int] = [:]
+        if backup.profiles.contains(where: { $0.destinations?.isEmpty == false }) {
+            connectionIndex.reserveCapacity(connections.count)
+            for (offset, rule) in connections.enumerated() where rule.expires == nil {
+                let key = DestinationKey(profile: rule.profile, app: rule.app, host: rule.host, port: rule.port,
+                                         direction: rule.direction, transport: rule.transport, exact: rule.exact == true)
+                if connectionIndex[key] == nil { connectionIndex[key] = offset }
+            }
         }
         var keptIDs = Set<UUID>()
         for profile in backup.profiles {
@@ -427,7 +441,10 @@ public struct RuleImportPlan: Equatable {
             for wanted in profile.destinations ?? [] {
                 guard let host = RuleBackup.destinationHost(wanted.host) else { continue }
                 let target = host + (wanted.port.map { ":" + $0 } ?? "")
-                if let at = connections.firstIndex(where: { same($0, id, wanted, host: host) }) {
+                let key = DestinationKey(profile: id, app: wanted.app, host: host, port: wanted.port ?? "",
+                                         direction: wanted.direction ?? "any", transport: RuleBackup.transport(wanted.networkProtocol),
+                                         exact: wanted.exact == true && !HostName.isAddress(host) && !host.contains("/"))
+                if let at = connectionIndex[key] {
                     if connections[at].allowed != wanted.allow {
                         line(.changed, String(localized: "\(verdict(wanted.allow)) \(target) for \(appName(wanted.app)) in \(title), was \(verdict(connections[at].allowed))", comment: "Rules import preview: verdict, destination, app, profile, old verdict"))
                         connections[at].allowed = wanted.allow
@@ -436,6 +453,7 @@ public struct RuleImportPlan: Equatable {
                 } else {
                     let rule = ConnectionRule(app: wanted.app, host: host, port: wanted.port ?? "", direction: wanted.direction ?? "any", allowed: wanted.allow, profile: id,
                                               transport: RuleBackup.transport(wanted.networkProtocol), exact: wanted.exact)
+                    connectionIndex[key] = connections.count
                     connections.append(rule); keptIDs.insert(rule.id)
                     line(.added, String(localized: "\(verdict(wanted.allow)) \(target) for \(appName(wanted.app)) in \(title)", comment: "Rules import preview: verdict, destination, app, profile"))
                 }

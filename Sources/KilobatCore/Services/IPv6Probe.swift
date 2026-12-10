@@ -6,8 +6,9 @@ import SystemConfiguration
 /// `getifaddrs`, in this process; a connection is opened only when the Mac has a global address and an IPv6 default
 /// route, so a network without IPv6 costs nothing.
 public enum IPv6Probe {
-    /// Opens one TCP connection on 443 to a public address; true when it connected. `ipv6` pins the family.
-    typealias Connector = @Sendable (_ host: String, _ ipv6: Bool) async -> Bool
+    /// Opens one TCP connection on 443 to a public address; true when it connected. `ipv6` pins the family, and
+    /// `interface` binds it there, around a tunnel.
+    typealias Connector = @Sendable (_ host: String, _ ipv6: Bool, _ interface: String?) async -> Bool
 
     /// What the network state says, before anything is sent.
     struct Local: Sendable, Equatable {
@@ -16,10 +17,15 @@ public enum IPv6Probe {
         /// False when the network state could not be opened, so the IPv6 route is unknown.
         var readable = true
         var globalAddress = false
+        /// A tunnel carries IPv4 by split routes while the primary interface stays physical, as a TUN proxy sets it:
+        /// the IPv4 comparison then has to go around it, bound to the primary interface.
+        var ipv4Tunnelled = false
     }
 
     public static func reading(connect: Bool = true) async -> IPv6Reading {
-        await reading(connect: connect, local: readLocal(), connector: connect443)
+        var local = readLocal()
+        if connect { local.ipv4Tunnelled = await TunnelRoutes.current().ipv4 != nil }
+        return await reading(connect: connect, local: local, connector: connect443)
     }
 
     /// One reading for a one-shot command, which has no history: if the first fails, the round runs again two seconds
@@ -43,15 +49,21 @@ public enum IPv6Probe {
         var reading = IPv6Reading(globalAddress: local.globalAddress, defaultRoute: local.readable ? local.ipv6Interface != nil : nil,
                                   ipv4Route: local.ipv4Interface != nil, tunneled: tunnelled, reachable: nil, ipv4Reachable: nil)
         guard connect, IPv6Check.canConnect(reading) else { return reading }
+        // IPv4 goes around a tunnel that carries it, so the comparison is the network's own, not the proxy's.
+        let bound = local.ipv4Tunnelled ? local.ipv4Interface : nil
+        let hosts = IPv6Check.targets6.map { ($0, true) } + IPv6Check.neutral6.map { ($0, true) } + [(IPv6Check.target4, false), (IPv6Check.neutral4, false)]
         let results = await withTaskGroup(of: (Int, Bool).self) { group -> [Int: Bool] in
-            for (index, host) in IPv6Check.targets6.enumerated() { group.addTask { (index, await connector(host, true)) } }
-            group.addTask { (IPv6Check.targets6.count, await connector(IPv6Check.target4, false)) }
+            for (index, host) in hosts.enumerated() { group.addTask { (index, await connector(host.0, host.1, host.1 ? nil : bound)) } }
             var found: [Int: Bool] = [:]
             for await (index, connected) in group { found[index] = connected }
             return found
         }
-        reading.reachable = IPv6Check.targets6.indices.contains { results[$0] == true }
-        reading.ipv4Reachable = results[IPv6Check.targets6.count] == true
+        let blocked = IPv6Check.targets6.count, neutral = blocked + IPv6Check.neutral6.count
+        reading.reachable = (0..<blocked).contains { results[$0] == true }
+        reading.neutralReachable = (blocked..<neutral).contains { results[$0] == true }
+        let cloudflare4 = results[neutral] == true, neutral4 = results[neutral + 1] == true
+        reading.ipv4Reachable = cloudflare4 || neutral4
+        reading.ipv4TargetBlocked = !cloudflare4 && neutral4
         return reading
     }
 
@@ -73,7 +85,10 @@ public enum IPv6Probe {
         SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any]
     }
 
-    private static let connect443: Connector = { host, ipv6 in
-        await ConnectionProbe.open(host: host, port: 443, version: ipv6 ? .v6 : .v4, timeout: IPv6Check.connectTimeout).outcome == .connected
+    private static let connect443: Connector = { host, ipv6, interface in
+        if let interface {
+            return await Task.detached { PathProbe.connect(host: host, port: 443, interface: interface, timeout: IPv6Check.connectTimeout) != nil }.value
+        }
+        return await ConnectionProbe.open(host: host, port: 443, version: ipv6 ? .v6 : .v4, timeout: IPv6Check.connectTimeout).outcome == .connected
     }
 }

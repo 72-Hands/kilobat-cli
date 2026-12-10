@@ -449,11 +449,17 @@ public enum DeviceClassifier {
     }
     static let memo = Memo()
 
+    private static let compiledProducts: [(regex: NSRegularExpression, product: Product)] = products.compactMap { entry in
+        guard let rx = try? NSRegularExpression(pattern: entry.pattern) else { return nil }
+        return (rx, Product(type: entry.type, brand: entry.brand, generic: entry.generic))
+    }
+
     static func product(in text: String) -> Product? {
         memo.product(text) {
             let lower = text.lowercased()
-            for entry in products where lower.range(of: entry.pattern, options: .regularExpression) != nil {
-                return Product(type: entry.type, brand: entry.brand, generic: entry.generic)
+            let range = NSRange(lower.startIndex..., in: lower)
+            for entry in compiledProducts where entry.regex.firstMatch(in: lower, range: range) != nil {
+                return entry.product
             }
             return nil
         }
@@ -487,10 +493,16 @@ public enum DeviceClassifier {
         ("^raspberry pi", .computer, .low, "Raspberry Pi"), ("^intel corporate", .computer, .low, "Intel"),
     ]
 
+    private static let compiledMakers: [(regex: NSRegularExpression, type: DeviceType, confidence: DeviceTypeConfidence, brand: String)] = makers.compactMap { entry in
+        guard let rx = try? NSRegularExpression(pattern: entry.pattern) else { return nil }
+        return (rx, entry.type, entry.confidence, entry.brand)
+    }
+
     static func maker(_ vendor: String) -> (type: DeviceType, confidence: DeviceTypeConfidence, brand: String?)? {
         memo.maker(vendor) {
             let lower = vendor.lowercased()
-            guard let entry = makers.first(where: { lower.range(of: $0.pattern, options: .regularExpression) != nil }) else { return nil }
+            let range = NSRange(lower.startIndex..., in: lower)
+            guard let entry = compiledMakers.first(where: { $0.regex.firstMatch(in: lower, range: range) != nil }) else { return nil }
             return (entry.type, entry.confidence, entry.brand.isEmpty ? shortVendor(vendor) : entry.brand)
         }.map { (type: $0.0, confidence: $0.1, brand: $0.2) }
     }

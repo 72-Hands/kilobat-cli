@@ -17,8 +17,10 @@ public struct CommandSearch {
             .split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
     }
 
-    public func rank(_ query: String) -> Int? {
-        let terms = Self.words(query)
+    public func rank(_ query: String) -> Int? { rank(terms: Self.words(query)) }
+
+    /// The same, for a query already split with `words`, so a list ranks every entry without folding the query again.
+    public func rank(terms: [String]) -> Int? {
         func contains(_ term: String, in words: [String]) -> Bool {
             words.contains(where: { $0.hasPrefix(term) }) ||
                 zip(words, words.dropFirst()).contains(where: { ($0 + $1).hasPrefix(term) })

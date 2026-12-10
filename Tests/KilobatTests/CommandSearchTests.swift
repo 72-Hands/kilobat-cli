@@ -16,4 +16,11 @@ struct CommandSearchTests {
         #expect(search.rank("channel") != nil)
         #expect(search.rank("wifi") != nil)
     }
+
+    @Test func rankingPreSplitTermsMatchesRankingTheQuery() {
+        let search = CommandSearch(title: "Run speed test", aliases: ["throughput"], detail: "Action · up to 80 MB per test")
+        for query in ["speed", "Run speed test", "thr", "MB test", "nothing here", ""] {
+            #expect(search.rank(terms: CommandSearch.words(query)) == search.rank(query))
+        }
+    }
 }

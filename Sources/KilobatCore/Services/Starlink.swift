@@ -424,28 +424,91 @@ public struct StarlinkSkyMap: Codable, Sendable, Equatable {
         public var share: Double { seen == 0 ? 0 : Double(blocked) / Double(seen) }
     }
     public var sectors: [Sector] {
-        var seen = [Int](repeating: 0, count: 8), blocked = [Int](repeating: 0, count: 8), heights = [[Double]](repeating: [], count: 8)
-        for cell in cells {
-            let index = Int(((cell.azimuth + 22.5) / 45).rounded(.down)) % 8
-            seen[index] += 1
-            if cell.value < Self.blocked { blocked[index] += 1; heights[index].append(cell.elevation) }
-        }
-        return (0..<8).map { index in
-            let sorted = heights[index].sorted()
-            return Sector(index: index, seen: seen[index], blocked: blocked[index], elevation: sorted.isEmpty ? nil : sorted[sorted.count / 2])
-        }
+        computeSummary().sectors
     }
+
+    /// Single-pass sector and coverage tally without allocating 15k Cell structs or calling sqrt/atan2 unnecessarily.
+    private func computeSummary() -> (totalSeen: Int, totalBlocked: Int, sectors: [Sector]) {
+        var seen = [Int](repeating: 0, count: 8), blocked = [Int](repeating: 0, count: 8), heights = [[Double]](repeating: [], count: 8)
+        let centreX = Double(columns) / 2, centreY = Double(rows) / 2, radius = min(centreX, centreY)
+        guard radius > 0 else { return (0, 0, (0..<8).map { Sector(index: $0, seen: 0, blocked: 0, elevation: nil) }) }
+        let radiusSq = radius * radius, invRadius = 1.0 / radius, mapEdge = edge
+        let radToIdx = 180.0 / .pi
+        var totalSeen = 0, totalBlocked = 0
+        for row in 0..<rows {
+            let dy = centreY - (Double(row) + 0.5)
+            let dySq = dy * dy
+            let rowOffset = row * columns
+            for column in 0..<columns {
+                let value = snr[rowOffset + column]
+                guard value >= 0 else { continue }
+                let dx = Double(column) + 0.5 - centreX
+                let distSq = dx * dx + dySq
+                guard distSq <= radiusSq else { continue }
+                totalSeen += 1
+                var azimuth = atan2(dx, dy) * radToIdx
+                if azimuth < 0 { azimuth += 360 }
+                let index = Int(((azimuth + 22.5) / 45).rounded(.down)) & 7
+                seen[index] += 1
+                if value < Self.blocked {
+                    totalBlocked += 1
+                    blocked[index] += 1
+                    heights[index].append(90 - distSq.squareRoot() * invRadius * mapEdge)
+                }
+            }
+        }
+        let result = (0..<8).map { index -> Sector in
+            var h = heights[index]
+            h.sort()
+            return Sector(index: index, seen: seen[index], blocked: blocked[index], elevation: h.isEmpty ? nil : h[h.count / 2])
+        }
+        return (totalSeen, totalBlocked, result)
+    }
+
     /// Share of the cells with data that are blocked, 0–1.
     public var blockedShare: Double {
-        let cells = cells
-        return cells.isEmpty ? 0 : Double(cells.filter { $0.value < Self.blocked }.count) / Double(cells.count)
+        let centreX = Double(columns) / 2, centreY = Double(rows) / 2, radius = min(centreX, centreY)
+        let radiusSq = radius * radius
+        var seen = 0, blocked = 0
+        for row in 0..<rows {
+            let dy = centreY - (Double(row) + 0.5)
+            let dySq = dy * dy
+            let rowOffset = row * columns
+            for column in 0..<columns {
+                let value = snr[rowOffset + column]
+                guard value >= 0 else { continue }
+                let dx = Double(column) + 0.5 - centreX
+                guard dx * dx + dySq <= radiusSq else { continue }
+                seen += 1
+                if value < Self.blocked { blocked += 1 }
+            }
+        }
+        return seen == 0 ? 0 : Double(blocked) / Double(seen)
     }
     /// Directions where at least 8% of what the dish saw was blocked, worst first.
     public var blockedSectors: [Sector] {
         sectors.filter { $0.seen >= 12 && $0.blocked >= 3 && $0.share >= 0.08 }.sorted { $0.share > $1.share }
     }
-    /// Enough of the sky mapped to say anything.
-    public var mapped: Bool { cells.count >= 40 }
+    /// Enough of the sky mapped to say anything — short-circuits once 40 in-circle cells are found (no trig or allocations).
+    public var mapped: Bool {
+        let centreX = Double(columns) / 2, centreY = Double(rows) / 2, radius = min(centreX, centreY)
+        let radiusSq = radius * radius
+        var count = 0
+        for row in 0..<rows {
+            let dy = centreY - (Double(row) + 0.5)
+            let dySq = dy * dy
+            let rowOffset = row * columns
+            for column in 0..<columns {
+                guard snr[rowOffset + column] >= 0 else { continue }
+                let dx = Double(column) + 0.5 - centreX
+                if dx * dx + dySq <= radiusSq {
+                    count += 1
+                    if count >= 40 { return true }
+                }
+            }
+        }
+        return false
+    }
 
     public static func direction(_ index: Int) -> String {
         switch index {
@@ -471,8 +534,9 @@ public struct StarlinkSkyMap: Codable, Sendable, Equatable {
 
     /// The map in a sentence or two: where it's blocked, how high, and what to do. `mobile` words it for a vehicle or boat.
     public func advice(mobile: Bool = false) -> String {
-        guard mapped else { return String(localized: "The dish is still mapping the sky. The picture fills in over a few hours of use.", comment: "Starlink sky map advice") }
-        let worst = blockedSectors
+        let summary = computeSummary()
+        guard summary.totalSeen >= 40 else { return String(localized: "The dish is still mapping the sky. The picture fills in over a few hours of use.", comment: "Starlink sky map advice") }
+        let worst = summary.sectors.filter { $0.seen >= 12 && $0.blocked >= 3 && $0.share >= 0.08 }.sorted { $0.share > $1.share }
         guard let first = worst.first else { return String(localized: "Clear in every direction the dish has used. Nothing to move.", comment: "Starlink sky map advice") }
         let names = worst.prefix(2).map { earthFrame ? Self.direction($0.index) : Self.side($0.index) }
         let place = names.count == 2 && abs(worst[0].index - worst[1].index) % 6 <= 2 && abs(worst[0].index - worst[1].index) != 0

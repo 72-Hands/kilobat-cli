@@ -64,17 +64,29 @@ public struct TunnelCheck: Codable, Sendable, Equatable {
             findings.append(Finding(id: "deadProxy", level: .problem, title: String(localized: "The system proxy isn’t running"), detail: detail))
         }
         let vpnName = exit.vpnName ?? String(localized: "the VPN", comment: "Stands in for a VPN’s name mid-sentence")
-        if tunnel, physical(dnsInterface), let server = dnsServer {
+        // A proxy's tunnel, named: what goes around it, said as measured.
+        if tunnel, exit.throughProxy, let name = exit.vpnName {
+            if physical(dnsInterface), let server = dnsServer {
+                findings.append(Finding(id: "dnsOutsideVPN", level: .warning, title: String(localized: "DNS skips \(name)", comment: "A proxy such as mihomo (Kumo) carries traffic, but name lookups go around it"),
+                                        detail: String(localized: "Lookups go to \(server) on \(dnsInterface!), outside the proxy.", comment: "A DNS server address and an interface such as en0")))
+            }
+            if physical(ipv6Interface) {
+                findings.append(Finding(id: "ipv6OutsideVPN", level: .warning, title: String(localized: "IPv6 skips \(name)", comment: "A proxy such as mihomo (Kumo) carries IPv4, but IPv6 goes around it"),
+                                        detail: String(localized: "IPv4 goes through it; IPv6 leaves through \(ipv6Interface!) directly.", comment: "An interface such as en0")))
+            }
+        }
+        if tunnel, !exit.throughProxy, physical(dnsInterface), let server = dnsServer {
             findings.append(Finding(id: "dnsOutsideVPN", level: .warning, title: String(localized: "DNS skips the VPN"),
                                     detail: String(localized: "Traffic goes through \(vpnName), but name lookups go to \(server) on \(dnsInterface!), your local network. That network can see which sites you look up. Turn on the VPN app’s own DNS option, or its leak protection.", comment: "A VPN name, a DNS server address and an interface such as en0")))
         }
-        if tunnel, physical(ipv6Interface) {
+        if tunnel, !exit.throughProxy, physical(ipv6Interface) {
             findings.append(Finding(id: "ipv6OutsideVPN", level: .warning, title: String(localized: "IPv6 skips the VPN"),
                                     detail: String(localized: "IPv4 goes through \(vpnName), but IPv6 leaves through \(ipv6Interface!) directly, so sites reached over IPv6 see your real address. Turn on the VPN app’s IPv6 or leak protection, or turn IPv6 off for this network in System Settings.", comment: "A VPN name and an interface such as en0")))
         }
         let tunProxy = proxy.running.contains { $0.tun == true }
         let systemProxy = !proxy.system.localPorts.isEmpty && !proxy.system.dead
-        if (tunProxy || systemProxy) && (tunnel || !exit.connected.isEmpty) {
+        // The proxy's own tunnel isn't a VPN beside it.
+        if (tunProxy || systemProxy) && ((tunnel && !exit.throughProxy) || !exit.connected.isEmpty) {
             let which = proxy.running.first?.name ?? String(localized: "A proxy", comment: "Stands in for a proxy app’s name at the start of a sentence")
             findings.append(Finding(id: "proxyAndVPN", level: .warning, title: String(localized: "A proxy and a VPN both take traffic"),
                                     detail: String(localized: "\(which) and \(exit.vpnName ?? String(localized: "a VPN", comment: "Stands in for a VPN’s name mid-sentence")) are both on. Traffic may go through one, the other or both, and a rule in one can undo the other. If something fails only with both on, turn one off, or route the VPN’s addresses DIRECT in the proxy’s rules.", comment: "A proxy app’s name, such as Clash Verge, and a VPN’s name. DIRECT is the proxy rule’s keyword.")))

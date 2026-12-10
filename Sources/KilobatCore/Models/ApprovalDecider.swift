@@ -40,6 +40,8 @@ public struct AutoDecision: Codable, Sendable, Equatable, Identifiable {
     public let group: String
     public let title: String
     public let profile: String
+    /// Raw profile identifier (`NetworkProfile.rawValue`), so reversing writes to the originating profile.
+    public let profileID: String?
     public let allowed: Bool
     public let reason: String
     /// "rules" or the provider's raw value.
@@ -47,8 +49,8 @@ public struct AutoDecision: Codable, Sendable, Equatable, Identifiable {
     public let date: Date
     /// The rule keys it saved, to undo exactly what it did.
     public let keys: [String]
-    public init(group: String, title: String, profile: String, allowed: Bool, reason: String, by: String, date: Date = Date(), keys: [String]) {
-        self.group = group; self.title = title; self.profile = profile; self.allowed = allowed; self.reason = reason; self.by = by; self.date = date; self.keys = keys
+    public init(group: String, title: String, profile: String, profileID: String? = nil, allowed: Bool, reason: String, by: String, date: Date = Date(), keys: [String]) {
+        self.group = group; self.title = title; self.profile = profile; self.profileID = profileID; self.allowed = allowed; self.reason = reason; self.by = by; self.date = date; self.keys = keys
     }
     public static let logKey = "decider.log"
     public static let maxLog = 200
@@ -61,10 +63,10 @@ public enum ApprovalDecider {
         if group.members.contains(where: { !$0.signatureValid }) {
             return DeciderVerdict(decision: .ask, reason: String(localized: "Its signature isn’t valid, so you decide.", comment: "Auto-decide reason"))
         }
-        if let requested, group.members.contains(where: { $0.app == requested }) {
+        if let requested, group.members.contains(where: { $0.app == requested || $0.id == requested }) {
             return DeciderVerdict(decision: .ask, reason: String(localized: "An agent asked to allow it, so you confirm.", comment: "Auto-decide reason"))
         }
-        if group.section == .needed {
+        if group.section == .needed, group.apple, group.members.allSatisfy(ApprovalGrouping.isApple) {
             return DeciderVerdict(decision: .allow, reason: String(localized: "macOS needs it to work.", comment: "Auto-decide reason"))
         }
         return nil
@@ -121,7 +123,9 @@ public enum ApprovalDecider {
     /// could word them to talk a model into allowing it: a model may block anything, but allow only what Kilobat itself
     /// recognises (a macOS feature, Apple's own software, an app in its database). Everything else comes to the person.
     public static func mayAutoAllow(_ group: ApprovalGroup) -> Bool {
-        group.members.allSatisfy(\.signatureValid) && (group.feature != nil || group.apple || group.verdict != nil)
+        guard group.members.allSatisfy(\.signatureValid) else { return false }
+        if group.apple { return group.members.allSatisfy(ApprovalGrouping.isApple) }
+        return group.verdict != nil && group.members.allSatisfy { $0.team != nil }
     }
 
     /// A path without the person's account name: /Users/name/… becomes ~/….

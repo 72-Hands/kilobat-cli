@@ -39,6 +39,12 @@ import Observation
 
     public init() {}
 
+    /// The last check on a network while Kilobat runs: the current one's as shown, another's as it was left.
+    public func result(for network: String) -> LocalReachCheck? {
+        if let check, check.network == network { return check }
+        return results[network]
+    }
+
     #if DEBUG
     /// Made-up state for screenshots; debug builds only.
     public func preview(_ check: LocalReachCheck?, setup: SetupNetworkMatch? = nil, previous: String? = nil) {

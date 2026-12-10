@@ -138,29 +138,51 @@ public struct DeviceBook: Codable, Sendable, Equatable {
             seen[mac] = DeviceSighting(mac: mac, address: sighting.address, hostname: sighting.hostname ?? seen[mac]?.hostname,
                                        signals: DeviceSignals.merge(seen[mac]?.signals, sighting.signals))
         }
+        var macToIndex: [String: Int] = [:]
+        macToIndex.reserveCapacity(net.devices.count)
+        for (idx, device) in net.devices.enumerated() {
+            macToIndex[device.mac] = idx
+            if let aliases = device.aliases {
+                for alias in aliases { macToIndex[alias] = idx }
+            }
+        }
+        var stableCandidates: [String: [Int]] = [:]
+        var builtStableCandidates = false
+        func ensureStableCandidates() {
+            guard !builtStableCandidates else { return }
+            builtStableCandidates = true
+            for (idx, device) in net.devices.enumerated() {
+                guard device.privateAddress, device.verdict == nil,
+                      let key = DeviceNames.stable(device.hostname),
+                      !device.macs.contains(where: { seen[$0] != nil }) else { continue }
+                stableCandidates[key, default: []].append(idx)
+            }
+        }
         var touched: Set<Int> = [], newcomers: [KnownDevice] = []
         for sighting in seen.values.sorted(by: { $0.mac < $1.mac }) {
-            if let index = net.index(of: sighting.mac) {
+            if let index = macToIndex[sighting.mac] {
                 update(&net.devices[index], with: sighting, now: now); touched.insert(index); continue
             }
             // A private address the same specific name used before: the device rotated its address, unless the old one is here too.
-            if MACAddress.locallyAdministered(sighting.mac), let key = DeviceNames.stable(sighting.hostname),
-               let index = net.devices.indices.first(where: { index in
-                   let device = net.devices[index]
-                   return !touched.contains(index) && device.privateAddress && device.verdict == nil && DeviceNames.stable(device.hostname) == key && !device.macs.contains { seen[$0] != nil }
-               }) {
-                var device = net.devices[index]
-                device.aliases = Array(([device.mac] + (device.aliases ?? [])).prefix(8))
-                device.mac = sighting.mac
-                update(&device, with: sighting, now: now)
-                net.devices[index] = device; touched.insert(index); continue
+            if MACAddress.locallyAdministered(sighting.mac), let stableKey = DeviceNames.stable(sighting.hostname) {
+                ensureStableCandidates()
+                if let index = stableCandidates[stableKey]?.first(where: { !touched.contains($0) }) {
+                    var device = net.devices[index]
+                    device.aliases = Array(([device.mac] + (device.aliases ?? [])).prefix(8))
+                    device.mac = sighting.mac
+                    update(&device, with: sighting, now: now)
+                    net.devices[index] = device; touched.insert(index)
+                    macToIndex[sighting.mac] = index
+                    continue
+                }
             }
             var device = KnownDevice(mac: sighting.mac, name: names[sighting.mac], hostname: sighting.hostname,
                                      vendor: MACAddress.locallyAdministered(sighting.mac) ? nil : vendor(sighting.mac), address: sighting.address,
                                      firstSeen: now, learned: watching ? nil : true)
             if device.name?.isEmpty == true { device.name = nil }
             device.signals = sighting.signals?.isEmpty == false ? sighting.signals : nil
-            net.devices.append(device); touched.insert(net.devices.count - 1)
+            let newIdx = net.devices.count
+            net.devices.append(device); touched.insert(newIdx); macToIndex[sighting.mac] = newIdx
             if watching { newcomers.append(device) }
         }
         if net.home && net.baseline == nil { net.baseline = now }
@@ -210,6 +232,16 @@ public struct DeviceBook: Codable, Sendable, Equatable {
 
     public mutating func markAlerted(mac: String, network: String, at date: Date = Date()) {
         edit(mac: mac, network: network) { $0.alerted = date }
+    }
+    public mutating func markAlerted(macs: [String], network: String, at date: Date = Date()) {
+        guard var net = networks[network] else { return }
+        var changed = false
+        for mac in macs {
+            if let index = net.index(of: mac) {
+                net.devices[index].alerted = date; changed = true
+            }
+        }
+        if changed { networks[network] = net }
     }
 
     @discardableResult
@@ -291,24 +323,69 @@ public enum DeviceAlert: Equatable, Sendable {
 
 /// MAC address helpers: normalising `arp`'s unpadded form and reading the address's flag bits.
 public enum MACAddress {
+    @inline(__always) private static func hexDigit(_ byte: UInt8) -> UInt8? {
+        if byte >= 48 && byte <= 57 { return byte - 48 }
+        if byte >= 97 && byte <= 102 { return byte - 87 }
+        if byte >= 65 && byte <= 70 { return byte - 55 }
+        return nil
+    }
+    @inline(__always) private static func hexChar(_ nibble: UInt8) -> UInt8 {
+        nibble < 10 ? (48 + nibble) : (87 + nibble)
+    }
+    private static func parseBytes(_ text: String) -> (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8)? {
+        let utf8 = text.utf8
+        var out: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0, 0, 0)
+        var octetIndex = 0
+        var digits = 0
+        var value: UInt8 = 0
+        for byte in utf8 {
+            if byte == 58 || byte == 45 { // ':' or '-'
+                guard digits >= 1 && digits <= 2 && octetIndex < 5 else { return nil }
+                switch octetIndex {
+                case 0: out.0 = value
+                case 1: out.1 = value
+                case 2: out.2 = value
+                case 3: out.3 = value
+                default: out.4 = value
+                }
+                octetIndex += 1; digits = 0; value = 0
+            } else if let d = hexDigit(byte) {
+                guard digits < 2 else { return nil }
+                value = (value << 4) | d
+                digits += 1
+            } else {
+                return nil
+            }
+        }
+        guard octetIndex == 5 && digits >= 1 && digits <= 2 else { return nil }
+        out.5 = value
+        return out
+    }
     /// `0:1a:2b:3:4:5` or `00-1A-2B-03-04-05` as `00:1a:2b:03:04:05`; nil when it isn't six bytes.
     public static func normalized(_ text: String) -> String? {
-        let parts = text.lowercased().split(omittingEmptySubsequences: false, whereSeparator: { $0 == ":" || $0 == "-" })
-        guard parts.count == 6, parts.allSatisfy({ (1...2).contains($0.count) && UInt8($0, radix: 16) != nil }) else { return nil }
-        return parts.map { $0.count == 1 ? "0" + $0 : String($0) }.joined(separator: ":")
+        guard let b = parseBytes(text) else { return nil }
+        var buf: [UInt8] = [
+            hexChar(b.0 >> 4), hexChar(b.0 & 0xF), 58,
+            hexChar(b.1 >> 4), hexChar(b.1 & 0xF), 58,
+            hexChar(b.2 >> 4), hexChar(b.2 & 0xF), 58,
+            hexChar(b.3 >> 4), hexChar(b.3 & 0xF), 58,
+            hexChar(b.4 >> 4), hexChar(b.4 & 0xF), 58,
+            hexChar(b.5 >> 4), hexChar(b.5 & 0xF)
+        ]
+        return String(decoding: buf, as: UTF8.self)
     }
-    static func firstOctet(_ mac: String) -> UInt8? { normalized(mac).flatMap { UInt8($0.prefix(2), radix: 16) } }
+    static func firstOctet(_ mac: String) -> UInt8? { parseBytes(mac)?.0 }
     /// The locally administered bit: a private (random) Wi-Fi address rather than one the maker assigned.
-    public static func locallyAdministered(_ mac: String) -> Bool { (firstOctet(mac) ?? 0) & 0x02 != 0 }
+    public static func locallyAdministered(_ mac: String) -> Bool { (parseBytes(mac)?.0 ?? 0) & 0x02 != 0 }
     /// A single device, not broadcast or multicast, and not all zeros.
     public static func unicast(_ mac: String) -> Bool {
-        guard let first = firstOctet(mac) else { return false }
-        return first & 0x01 == 0 && normalized(mac) != "00:00:00:00:00:00"
+        guard let b = parseBytes(mac) else { return false }
+        return b.0 & 0x01 == 0 && (b.0 | b.1 | b.2 | b.3 | b.4 | b.5) != 0
     }
     /// The first three bytes, for the maker table.
     public static func oui(_ mac: String) -> UInt32? {
-        guard let mac = normalized(mac) else { return nil }
-        return UInt32(mac.prefix(8).replacingOccurrences(of: ":", with: ""), radix: 16)
+        guard let b = parseBytes(mac) else { return nil }
+        return UInt32(b.0) << 16 | UInt32(b.1) << 8 | UInt32(b.2)
     }
 }
 
@@ -331,11 +408,15 @@ public enum DeviceNames {
         return name
     }
 
+    private static let trailingNumberRegex = try! NSRegularExpression(pattern: #"(-|\s\()\d{1,2}\)?$"#)
+
     /// The name lowercased, without a domain or the "-2" macOS and iOS add on a clash; nil when it's generic.
     public static func stable(_ hostname: String?) -> String? {
         guard let readable = readable(hostname) else { return nil }
         var name = readable.lowercased().split(separator: ".").first.map(String.init) ?? ""
-        if let range = name.range(of: #"(-|\s\()\d{1,2}\)?$"#, options: .regularExpression) { name.removeSubrange(range) }
+        let nsRange = NSRange(name.startIndex..<name.endIndex, in: name)
+        if let match = trailingNumberRegex.firstMatch(in: name, range: nsRange),
+           let range = Range(match.range, in: name) { name.removeSubrange(range) }
         name = name.replacingOccurrences(of: " ", with: "-").replacingOccurrences(of: "’", with: "").replacingOccurrences(of: "'", with: "")
         guard name.count >= 3, name.contains(where: \.isLetter), !generic.contains(name) else { return nil }
         return name
@@ -423,6 +504,7 @@ public enum DeviceNames {
         var found = false; change { found = $0.setType(type, mac: mac, network: network) }; return found
     }
     public func markAlerted(mac: String, network: String, at date: Date = Date()) { change { $0.markAlerted(mac: mac, network: network, at: date) } }
+    public func markAlerted(macs: [String], network: String, at date: Date = Date()) { change { $0.markAlerted(macs: macs, network: network, at: date) } }
     /// MAC addresses on `network` whose UPnP description Kilobat already has, so a scan doesn't fetch it again.
     public func described(on network: String) -> Set<String> {
         Set(devices(on: network).filter { !($0.signals?.upnp.isEmpty ?? true) }.flatMap(\.macs))

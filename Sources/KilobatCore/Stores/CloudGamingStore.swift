@@ -129,6 +129,7 @@ import Observation
     @ObservationIgnored private var holdGeneration = UUID()
     @ObservationIgnored private var released: Set<String> = []
     @ObservationIgnored private var observing = false
+    @ObservationIgnored private var lastIdentify: [CloudGamingFlows.Client: (at: Date, server: String?)] = [:]
 
     /// A session this short isn't worth a report: a queue, a menu, a quick look.
     static let shortest: TimeInterval = 120
@@ -223,6 +224,8 @@ import Observation
                 guard let service = CloudGamingService.service(id) else { continue }
                 begin(media, service: service, browser: nil, clients: clients, diagnostics: diagnostics, now: now); return
             case .browser(let name):
+                if let prev = lastIdentify[media.client], prev.server == media.server, now.timeIntervalSince(prev.at) < 5 { continue }
+                lastIdentify[media.client] = (now, media.server)
                 guard let service = identify(media, snapshot: snapshot, clients: clients) else { continue }
                 begin(media, service: service, browser: name, clients: clients, diagnostics: diagnostics, now: now); return
             }
@@ -263,12 +266,14 @@ import Observation
         Task {
             defer { self.beginning = false }
             await session.sampler.begin(diagnostics: diagnostics)
+            guard self.session === session else { return }
             // The stream's own server, when the socket names it: pinged like a remote session's host. IPv4 only.
             if let server = media.server, !server.contains(":"), !CurrentMatch.isPrivate(server) {
                 session.serverAddress = server
                 let stream = PingStream(target: server, start: start)
-                await stream.start()
                 session.server = stream
+                await stream.start()
+                if self.session !== session { _ = await stream.stop() }
             }
         }
     }

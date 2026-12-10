@@ -32,10 +32,15 @@ public enum IdleCounters {
 }
 
 public enum CommandRunner {
+    static let maxOutputBytes = 8 * 1024 * 1024
     /// Quick commands are noticed within milliseconds (5, 10, 20, 40); long ones (ping, dig) are looked at five times a
     /// second, not 25: they time themselves, so noticing the exit up to 0.2 s late changes no measurement.
     static func nextPause(after pause: Int) -> Int { min(pause * 2, 200) }
     public static func run(_ path: String, _ arguments: [String], timeout: Double = 8) async -> CommandResult {
+        await run(path, arguments, timeout: timeout, maxBytes: maxOutputBytes)
+    }
+
+    static func run(_ path: String, _ arguments: [String], timeout: Double = 8, maxBytes: Int) async -> CommandResult {
         guard !Task.isCancelled else { return CommandResult(output: "", status: -1) }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
@@ -54,13 +59,22 @@ public enum CommandRunner {
 
         let clock = ContinuousClock()
         let deadline = clock.now + .seconds(max(0, timeout))
+        let cap = max(0, maxBytes)
         var output = Data(), buffer = [UInt8](repeating: 0, count: 16_384)
-        func drain() {
-            // Bound each pass, including when a subprocess writes continuously.
-            for _ in 0..<16 {
+        func drain(untilEmpty: Bool = false) {
+            // Bound each pass while running; once exited, drain until EAGAIN/EOF up to the safety cap.
+            var passes = 0
+            while output.count < cap && (untilEmpty || passes < 16) {
                 let count = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
-                guard count > 0 else { break }
-                output.append(contentsOf: buffer.prefix(count))
+                if count > 0 {
+                    passes += 1
+                    let remaining = cap - output.count
+                    output.append(contentsOf: buffer.prefix(min(count, remaining)))
+                } else if count < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
             }
         }
         var pause = 5
@@ -79,7 +93,7 @@ public enum CommandRunner {
             }
             if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
         }
-        drain()
+        drain(untilEmpty: !process.isRunning)
         // A descendant may keep the pipe open. Never wait for EOF or for an uninterruptible process.
         return CommandResult(output: String(decoding: output, as: UTF8.self), status: process.isRunning ? -1 : process.terminationStatus)
     }
@@ -147,8 +161,20 @@ public actor DiagnosticProbe {
         default: nil
         }
     }
+    private static let regexCache = OSAllocatedUnfairLock<[String: NSRegularExpression]>(initialState: [:])
+
     public static func matches(_ pattern: String, in value: String) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let regex: NSRegularExpression
+        if let cached = regexCache.withLock({ $0[pattern] }) {
+            regex = cached
+        } else {
+            guard let compiled = try? NSRegularExpression(pattern: pattern) else { return [] }
+            regexCache.withLock {
+                if $0.count >= 512 { $0.removeAll(keepingCapacity: true) }
+                $0[pattern] = compiled
+            }
+            regex = compiled
+        }
         return regex.matches(in: value, range: NSRange(value.startIndex..., in: value)).compactMap { match in
             guard match.numberOfRanges > 1, let range = Range(match.range(at: 1), in: value) else { return nil }
             return String(value[range])
@@ -194,10 +220,15 @@ public actor DiagnosticProbe {
     /// `checkPortal` false leaves `captivePortal` nil, for the app, which looks for a sign-in page on its own schedule.
     /// `offline`: macOS says there is no usable path. The local reads that name the network still run, the router gets one
     /// ping when there is one, and the internet pings, the lookup and the HTTPS check are recorded as failed without being sent.
-    public func snapshot(checkPortal: Bool = true, offline: Bool = false) async -> DiagnosticSnapshot {
+    /// `path` is where traffic leaves, when the caller just read it; otherwise it's read here. Through a proxy's TUN the
+    /// path apps use is also timed over HTTPS, and the line around the tunnel, since ping through the proxy times nothing.
+    public func snapshot(checkPortal: Bool = true, offline: Bool = false, path known: ExitPath? = nil) async -> DiagnosticSnapshot {
         let radio = radio()
+        // Launch all independent subprocess probes immediately in parallel with ExitPath.current().
+        async let resolvedPath: ExitPath? = known != nil ? known : (offline ? nil : await ExitPath.current())
         async let route = CommandRunner.run("/sbin/route", ["-n", "get", "default"])
         async let services = CommandRunner.run("/usr/sbin/networksetup", ["-listnetworkserviceorder"])
+        async let resolvers = CommandRunner.run("/usr/sbin/scutil", ["--dns"])
         async let internet = Self.ping("1.1.1.1", skip: offline)
         async let second = Self.ping("8.8.8.8", count: 2, skip: offline)
         async let dns = Self.lookup(skip: offline)
@@ -205,27 +236,49 @@ public actor DiagnosticProbe {
         let (gateway, routeInterface) = Self.parseRoute(await route.output)
         let routeTunneled = routeInterface.map { TrafficRoute.tunnelInterface(Substring($0)) } ?? false
         let primary = routeTunneled ? Self.physicalRoute() : (routeInterface, gateway)
-        // A tunnel carrying both halves of IPv4 leaves the default route, and so the router found above, physical.
-        let tunneled = routeTunneled || (KillSwitchPolicy.ipv4CarrierName().map { TrafficRoute.tunnelInterface(Substring($0)) } ?? false)
         let physicalGateway = primary.1
         let wired = primary.0.flatMap { $0 != radio.interface && $0.hasPrefix("en") ? $0 : nil }
-        let router = if let physicalGateway { await Self.ping(physicalGateway, count: offline ? 1 : 4) } else { nil as PingResult? }
-        let mac: String?
-        if let wired, let physicalGateway {
-            mac = await ExpertTools.devices().first { $0.interface == wired && $0.address == physicalGateway }?.mac
-        } else { mac = nil }
+        // Run router ping and wired gateway MAC lookup concurrently while internet/DNS/services finish.
+        async let routerTask: PingResult? = physicalGateway != nil ? await Self.ping(physicalGateway!, count: offline ? 1 : 4) : nil
+        async let macTask: String? = (wired != nil && physicalGateway != nil)
+            ? await ExpertTools.devices().first { $0.interface == wired && $0.address == physicalGateway }?.mac : nil
+        let path = await resolvedPath
+        let proxied = !offline && path?.throughProxy == true
+        async let httpsTask: PingResult? = proxied ? await PathProbe.https() : nil
+        let directInterface = proxied ? (primary.0 ?? radio.interface) : nil
+        async let directTask: PingResult? = directInterface != nil ? await PathProbe.direct(interface: directInterface!) : nil
+        // A tunnel carrying both halves of IPv4 leaves the default route, and so the router found above, physical.
+        let tunneled = routeTunneled || path?.tunnel == true || (KillSwitchPolicy.ipv4CarrierName().map { TrafficRoute.tunnelInterface(Substring($0)) } ?? false)
+        let router = await routerTask
+        let mac = await macTask
         let service = Self.serviceName(await services.output, interface: wired ?? radio.interface ?? routeInterface ?? "en0")
         let dnsOutput = await dns.output
         let dnsTime = Self.matches("Query time: ([0-9.]+) msec", in: dnsOutput).first.flatMap(Double.init)
-        let resolvers = await CommandRunner.run("/usr/sbin/scutil", ["--dns"])
-        let servers = Self.parseResolvers(resolvers.output)
+        let servers = Self.parseResolvers(await resolvers.output)
         var snapshot = await DiagnosticSnapshot(date: Date(), radio: radio, gateway: physicalGateway, router: router, internet: internet,
                                                 dnsMilliseconds: dnsTime, dnsServers: servers, captivePortal: portal, networkService: service, wiredInterface: wired, physicalGateway: physicalGateway, gatewayMAC: mac, tunneledRoute: tunneled,
                                                 radioAddress: radio.interface.map(Self.addressState(of:)))
         snapshot.secondary = await second
-        // The HTTPS check costs up to four seconds, so only when neither target answered.
+        if let path, path.tunnel || path.ipv6Interface.map({ TrafficRoute.tunnelInterface(Substring($0)) }) == true {
+            snapshot.via = path.vpnName ?? path.interface
+            if proxied {
+                snapshot.viaProxy = true
+                snapshot.https = await httpsTask
+                snapshot.direct = await directTask
+            }
+        }
+        // The HTTPS check costs up to four seconds, so only when neither target answered, or when HTTPS through a proxy didn't.
         if offline { snapshot.httpReachable = false }
-        else if snapshot.internet.average == nil, snapshot.secondary?.average == nil { snapshot.httpReachable = await NetworkJournal.httpFallback() }
+        else if snapshot.pingBypassed { if snapshot.https?.average == nil { snapshot.httpReachable = await NetworkJournal.httpFallback() } }
+        else if snapshot.internet.average == nil, snapshot.secondary?.average == nil {
+            // Both ping targets silent: time HTTPS beside the fallback, so Health's Internet tile shows a round trip with a
+            // grey "ping blocked" note instead of a dash. Not a proxy reading: `viaProxy` stays unset, so nothing judges by it.
+            async let fallback = NetworkJournal.httpFallback()
+            let timed = await PathProbe.https(count: 3)
+            let reached = await fallback
+            snapshot.httpReachable = reached || timed.average != nil
+            if timed.average != nil { snapshot.https = timed }
+        }
         return snapshot
     }
     /// How an interface's addresses classify, read the way `WakeProbe.hasAddress` reads them. Only the class leaves here.

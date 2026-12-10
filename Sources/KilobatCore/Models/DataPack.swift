@@ -212,24 +212,51 @@ public enum DataPacks {
         packs.filter { $0.active(at: date) && $0.networks.matches(key: key, name: name) }.max { $0.start < $1.start }
     }
 
+    private struct Rival {
+        let start: Date
+        let from: Date
+        let finish: Date
+        let mine: Bool
+    }
+
+    @inline(__always) private static func ownerIsMine(_ list: [Rival], at date: Date) -> Bool {
+        var bestStart = Date.distantPast
+        var bestMine = false
+        var found = false
+        for r in list where date >= r.from && date < r.finish {
+            if !found || r.start > bestStart {
+                bestStart = r.start; bestMine = r.mine; found = true
+            }
+        }
+        return found && bestMine
+    }
+
+    private static func makeRivals(for key: String, pack: DataPack, packs: [DataPack], names: (String) -> String?, calendar: Calendar) -> [Rival] {
+        let name = names(key)
+        var list: [Rival] = []
+        for p in packs where p.networks.matches(key: key, name: name) {
+            list.append(Rival(start: p.start, from: p.countsFrom(calendar: calendar), finish: p.finish, mine: p.id == pack.id))
+        }
+        return list
+    }
+
     /// What this Mac used on `pack` from `from` (by default its start) to `to`: each usage entry counts for the one pack
     /// that owned its network then, so overlapping packs never count a byte twice. `pending` is traffic not saved yet.
     public static func macBytes(_ pack: DataPack, packs: [DataPack], usage: [UsageEntry], names: (String) -> String?, pending: (key: String, bytes: UInt64)? = nil,
                                 from: Date? = nil, to: Date, calendar: Calendar = .current) -> UInt64 {
         let lower = max(from ?? .distantPast, pack.countsFrom(calendar: calendar)), upper = min(to, pack.finish)
         guard upper > lower else { return 0 }
-        // Per network, the packs that could own it and when each counts; usually only this one.
-        var rivals: [String: [(start: Date, from: Date, finish: Date, mine: Bool)]] = [:]
+        var rivals: [String: [Rival]] = [:]
         func owns(_ key: String, _ date: Date) -> Bool {
-            if rivals[key] == nil {
-                let name = names(key)
-                rivals[key] = packs.filter { $0.networks.matches(key: key, name: name) }.map { ($0.start, $0.countsFrom(calendar: calendar), $0.finish, $0.id == pack.id) }
-            }
-            return rivals[key]?.filter { date >= $0.from && date < $0.finish }.max { $0.start < $1.start }?.mine == true
+            let list: [Rival]
+            if let cached = rivals[key] { list = cached }
+            else { list = makeRivals(for: key, pack: pack, packs: packs, names: names, calendar: calendar); rivals[key] = list }
+            return ownerIsMine(list, at: date)
         }
-        var total = usage.reduce(UInt64(0)) { total, entry in
-            guard entry.date >= lower, entry.date < upper, let key = entry.networkKey, key != "unknown", owns(key, entry.date) else { return total }
-            return total + entry.total
+        var total: UInt64 = 0
+        for entry in usage {
+            guard entry.date >= lower, entry.date < upper, let key = entry.networkKey, key != "unknown", owns(key, entry.date) else { continue }
+            total += entry.total
         }
         if let pending, pending.bytes > 0, to <= pack.finish, to >= lower, owns(pending.key, to) { total += pending.bytes }
         return total
@@ -238,11 +265,76 @@ public enum DataPacks {
     /// The pack's status at `now`, at the pace of the last three days (or since it started, counted as at least a day).
     public static func status(_ pack: DataPack, packs: [DataPack], usage: [UsageEntry], names: (String) -> String?, pending: (key: String, bytes: UInt64)? = nil,
                               now: Date = Date(), calendar: Calendar = .current) -> DataPackStatus {
-        let mac = macBytes(pack, packs: packs, usage: usage, names: names, pending: pending, to: now, calendar: calendar)
+        statusImpl(pack, packs: packs, usage: usage, sorted: false, names: names, pending: pending, now: now, calendar: calendar)
+    }
+
+    /// Single-pass pack status, optionally binary-searching `usage` when sorted ascending by `date`.
+    static func statusSorted(_ pack: DataPack, packs: [DataPack], usage: [UsageEntry], names: (String) -> String?, pending: (key: String, bytes: UInt64)? = nil,
+                             now: Date = Date(), calendar: Calendar = .current) -> DataPackStatus {
+        statusImpl(pack, packs: packs, usage: usage, sorted: true, names: names, pending: pending, now: now, calendar: calendar)
+    }
+
+    /// Whether `pending` at `date` counts toward `pack` rather than another overlapping pack.
+    static func ownsPending(_ pack: DataPack, key: String, name: String?, at date: Date, packs: [DataPack], calendar: Calendar = .current) -> Bool {
+        var bestStart = Date.distantPast
+        var bestMine = false
+        var found = false
+        for p in packs where p.networks.matches(key: key, name: name) {
+            let from = p.countsFrom(calendar: calendar)
+            guard date >= from && date < p.finish else { continue }
+            if !found || p.start > bestStart {
+                bestStart = p.start; bestMine = (p.id == pack.id); found = true
+            }
+        }
+        return found && bestMine
+    }
+
+    /// Computes base (non-pending) totals and boundary dates for caching in `TrafficStore`.
+    static func baseTotalsSorted(_ pack: DataPack, packs: [DataPack], usage: [UsageEntry], names: (String) -> String?, now: Date, calendar: Calendar)
+        -> (mac: UInt64, since: UInt64, recent: UInt64, nextAfterUpper: Date, prevBeforeRecent: Date, firstInRecent: Date) {
+        let countsFrom = pack.countsFrom(calendar: calendar)
+        let upper = min(now, pack.finish)
+        let correctionLower = pack.correction.map { max($0.after, countsFrom) }
+        let windowStart = max(now.addingTimeInterval(-paceDays * 86_400), pack.start)
+        let recentLower = windowStart == pack.start ? countsFrom : max(windowStart, countsFrom)
+        var rivals: [String: [Rival]] = [:]
+        func owns(_ key: String, _ date: Date) -> Bool {
+            let list: [Rival]
+            if let cached = rivals[key] { list = cached }
+            else { list = makeRivals(for: key, pack: pack, packs: packs, names: names, calendar: calendar); rivals[key] = list }
+            return ownerIsMine(list, at: date)
+        }
+        var mac: UInt64 = 0, since: UInt64 = 0, recent: UInt64 = 0
+        var nextAfterUpper = Date.distantFuture
+        var prevBeforeRecent = Date.distantPast
+        var firstInRecent = Date.distantFuture
+        if upper > countsFrom, !usage.isEmpty {
+            var low = 0, high = usage.count
+            while low < high {
+                let mid = (low + high) >> 1
+                if usage[mid].date < countsFrom { low = mid + 1 } else { high = mid }
+            }
+            var i = low
+            while i < usage.count {
+                let entry = usage[i]
+                let d = entry.date
+                if d >= upper { nextAfterUpper = d; break }
+                i += 1
+                if d < recentLower { prevBeforeRecent = d }
+                else if firstInRecent == .distantFuture { firstInRecent = d }
+                guard let key = entry.networkKey, key != "unknown", owns(key, d) else { continue }
+                let bytes = entry.total
+                mac += bytes
+                if let correctionLower, d >= correctionLower { since += bytes }
+                if d >= recentLower { recent += bytes }
+            }
+        }
+        return (mac, since, recent, nextAfterUpper, prevBeforeRecent, firstInRecent)
+    }
+
+    static func buildStatus(_ pack: DataPack, mac: UInt64, since: UInt64, recent: UInt64, now: Date, calendar: Calendar) -> DataPackStatus {
         var used: UInt64
         if let correction = pack.correction {
-            let since = macBytes(pack, packs: packs, usage: usage, names: names, pending: pending,
-                                 from: correction.after, to: now, calendar: calendar)
             used = pack.bytes - min(pack.bytes, correction.leftBytes - min(correction.leftBytes, since))
         } else {
             used = min(pack.bytes, mac)
@@ -259,8 +351,6 @@ public enum DataPacks {
         }
         let windowStart = max(now.addingTimeInterval(-paceDays * 86_400), pack.start)
         let measured = now.timeIntervalSince(windowStart) / 86_400
-        // Since the start, the pace counts what the pack counts, its first hour too.
-        let recent = macBytes(pack, packs: packs, usage: usage, names: names, pending: pending, from: windowStart == pack.start ? nil : windowStart, to: now, calendar: calendar)
         let perDay = Double(recent) / max(1, measured)
         var runsOut: Date?, daysEarly: Int?
         if perDay > 0 {
@@ -271,6 +361,52 @@ public enum DataPacks {
             }
         }
         return DataPackStatus(pack: pack, used: used, macBytes: mac, left: left, state: state, perDay: perDay, paceDays: measured, runsOut: runsOut, daysEarly: daysEarly, now: now)
+    }
+
+    private static func statusImpl(_ pack: DataPack, packs: [DataPack], usage: [UsageEntry], sorted: Bool, names: (String) -> String?, pending: (key: String, bytes: UInt64)?,
+                                   now: Date, calendar: Calendar) -> DataPackStatus {
+        let countsFrom = pack.countsFrom(calendar: calendar)
+        let upper = min(now, pack.finish)
+        let correctionLower = pack.correction.map { max($0.after, countsFrom) }
+        let windowStart = max(now.addingTimeInterval(-paceDays * 86_400), pack.start)
+        let recentLower = windowStart == pack.start ? countsFrom : max(windowStart, countsFrom)
+        var rivals: [String: [Rival]] = [:]
+        func owns(_ key: String, _ date: Date) -> Bool {
+            let list: [Rival]
+            if let cached = rivals[key] { list = cached }
+            else { list = makeRivals(for: key, pack: pack, packs: packs, names: names, calendar: calendar); rivals[key] = list }
+            return ownerIsMine(list, at: date)
+        }
+        var mac: UInt64 = 0, since: UInt64 = 0, recent: UInt64 = 0
+        if upper > countsFrom, !usage.isEmpty {
+            var startIndex = 0
+            if sorted {
+                var low = 0, high = usage.count
+                while low < high {
+                    let mid = (low + high) >> 1
+                    if usage[mid].date < countsFrom { low = mid + 1 } else { high = mid }
+                }
+                startIndex = low
+            }
+            var i = startIndex
+            while i < usage.count {
+                let entry = usage[i]
+                i += 1
+                let d = entry.date
+                if sorted && d >= upper { break }
+                guard d >= countsFrom, d < upper, let key = entry.networkKey, key != "unknown", owns(key, d) else { continue }
+                let bytes = entry.total
+                mac += bytes
+                if let correctionLower, d >= correctionLower { since += bytes }
+                if d >= recentLower { recent += bytes }
+            }
+        }
+        if let pending, pending.bytes > 0, now <= pack.finish, upper > countsFrom, owns(pending.key, now) {
+            if now >= countsFrom { mac += pending.bytes }
+            if let correctionLower, now >= correctionLower { since += pending.bytes }
+            if now >= recentLower { recent += pending.bytes }
+        }
+        return buildStatus(pack, mac: mac, since: since, recent: recent, now: now, calendar: calendar)
     }
 
     /// Adds `pack` so each network has one pack at a time: a pack still running on the same networks when it starts

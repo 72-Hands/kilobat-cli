@@ -44,21 +44,45 @@ public enum RouterDetect {
     }
 
     public static func detect(gateway: String, vendor: String?, transport: RouterTransport = RouterSession(pin: nil, trustAny: true),
-                              upnp: @Sendable (String) async -> RouterCounters.Device? = { await RouterCounters.device(gateway: $0) }) async -> Found? {
+                              upnp: @escaping @Sendable (String) async -> RouterCounters.Device? = { await RouterCounters.device(gateway: $0) }) async -> Found? {
         guard RouterAddress.isLocal(gateway) else { return nil }
         var probes: [(RouterKind, String)] = [(.fritzbox, "http://\(gateway):49000/tr64desc.xml"), (.unifi, "https://\(gateway)/"),
                                               (.mikrotik, "http://\(gateway)/"), (.openwrt, "http://\(gateway)/cgi-bin/luci/")]
         if let first = guess(vendor: vendor), let index = probes.firstIndex(where: { $0.0 == first }) { probes.insert(probes.remove(at: index), at: 0) }
         var pages: Set<String> = []
-        for (kind, address) in probes where pages.insert(address).inserted {
-            guard let url = URL(string: address) else { continue }
-            var request = RouterHTTP.request(url); request.timeoutInterval = 3
-            guard let (data, _) = try? await transport.send(request), data.count < 2_000_000 else { continue }
-            if recognise(String(decoding: data, as: UTF8.self), as: kind, port: url.port) {
-                return Found(kind: kind, url: kind.defaultURL(gateway: gateway))
+        let ordered = probes.filter { pages.insert($0.1).inserted }
+        // Run all router HTTP probes and UPnP discovery concurrently instead of paying up to 16s of sequential timeouts.
+        return await withTaskGroup(of: (Int, Found?).self) { group in
+            for (index, (kind, address)) in ordered.enumerated() {
+                group.addTask {
+                    guard let url = URL(string: address) else { return (index, nil) }
+                    var request = RouterHTTP.request(url); request.timeoutInterval = 3
+                    guard let (data, _) = try? await transport.send(request), data.count < 2_000_000 else { return (index, nil) }
+                    if recognise(String(decoding: data, as: UTF8.self), as: kind, port: url.port) {
+                        return (index, Found(kind: kind, url: kind.defaultURL(gateway: gateway)))
+                    }
+                    return (index, nil)
+                }
             }
+            let upnpPriority = ordered.count
+            group.addTask {
+                if let device = await upnp(gateway) { return (upnpPriority, Found(kind: .upnp, url: device.control, model: device.model)) }
+                return (upnpPriority, nil)
+            }
+            var best: (Int, Found)?
+            var httpRemaining = ordered.count
+            for await (priority, found) in group {
+                if priority < upnpPriority { httpRemaining -= 1 }
+                if let found, best == nil || priority < best!.0 {
+                    best = (priority, found)
+                }
+                // Stop immediately once the highest-priority probe matched, or once all HTTP probes completed and any match exists.
+                if best?.0 == 0 || (httpRemaining == 0 && best != nil) {
+                    group.cancelAll()
+                    return best?.1
+                }
+            }
+            return best?.1
         }
-        if let device = await upnp(gateway) { return Found(kind: .upnp, url: device.control, model: device.model) }
-        return nil
     }
 }

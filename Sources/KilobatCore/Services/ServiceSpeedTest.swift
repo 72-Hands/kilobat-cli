@@ -7,7 +7,7 @@ public enum ServiceSpeedTest {
         case metered, budget
         public var errorDescription: String? {
             switch self {
-            case .metered: String(localized: "This network is metered, so Kilobat won’t download a test file here. Mark it unmetered in Settings › Data & budgets if it isn’t.", comment: "Service speed test refused on a metered network")
+            case .metered: String(localized: "This network is metered, so Kilobat won’t download a test file here. Mark it unmetered in Settings › Networks if it isn’t.", comment: "Service speed test refused on a metered network")
             case .budget: String(localized: "A service test downloads 5 to 25 MB.", comment: "Service speed test refused: the data budget is out of range")
             }
         }
@@ -52,29 +52,60 @@ public enum ServiceSpeedTest {
     }
 
     /// One capped download: counts bytes as they arrive and stops at the cap or the deadline, timed from the first byte.
-    private final class Download: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    final class Download: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         struct Result { let bytes: Int; let seconds: Double; let status: Int; let host: String? }
         private let lock = NSLock()
         private let cap: Int, deadline: TimeInterval
         private var bytes = 0, status = 0, first: Date?, last: Date?, host: String?, started = Date()
         private var continuation: CheckedContinuation<Result, Error>?
+        private var task: URLSessionDataTask?
         private var finished = false
+        private var capReached = false
+        private var userCancelled = false
         init(cap: Int, deadline: TimeInterval) { self.cap = cap; self.deadline = deadline }
 
         func run(_ request: URLRequest) async throws -> Result {
+            if Task.isCancelled { throw CancellationError() }
             let config = URLSessionConfiguration.ephemeral
             config.requestCachePolicy = .reloadIgnoringLocalCacheData
             config.timeoutIntervalForRequest = 10
             config.timeoutIntervalForResource = deadline + 10
             let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
             defer { session.invalidateAndCancel() }
-            let task = session.dataTask(with: request)
             return try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { continuation in
-                    lock.withLock { self.continuation = continuation; started = Date() }
-                    task.resume()
+                    let taskToStart: URLSessionDataTask? = lock.withLock {
+                        guard !finished, !userCancelled, !Task.isCancelled else {
+                            finished = true
+                            userCancelled = true
+                            return nil
+                        }
+                        self.continuation = continuation
+                        started = Date()
+                        let created = session.dataTask(with: request)
+                        self.task = created
+                        return created
+                    }
+                    guard let taskToStart else {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    taskToStart.resume()
                 }
-            } onCancel: { task.cancel() }
+            } onCancel: { cancel() }
+        }
+        private func cancel() {
+            let (taskToCancel, waiting): (URLSessionDataTask?, CheckedContinuation<Result, Error>?) = lock.withLock {
+                userCancelled = true
+                let active = task
+                guard !finished else { return (active, nil) }
+                finished = true
+                let waiting = continuation
+                continuation = nil
+                return (active, waiting)
+            }
+            taskToCancel?.cancel()
+            waiting?.resume(throwing: CancellationError())
         }
         private func finish(_ outcome: Swift.Result<Result, Error>) {
             let waiting: CheckedContinuation<Result, Error>? = lock.withLock {
@@ -92,16 +123,29 @@ public enum ServiceSpeedTest {
             completionHandler(.allow)
         }
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            let done: Bool = lock.withLock {
+            let reached: Bool = lock.withLock {
+                guard !finished else { return false }
                 let now = Date()
                 if first == nil { first = now }
                 bytes += data.count; last = now
-                return bytes >= cap || now.timeIntervalSince(started) >= deadline
+                if bytes >= cap || now.timeIntervalSince(started) >= deadline {
+                    capReached = true
+                    return true
+                }
+                return false
             }
-            if done { dataTask.cancel(); finish(.success(result)) }
+            if reached { dataTask.cancel(); finish(.success(result)) }
         }
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            if let error, (error as? URLError)?.code != .cancelled { finish(.failure(error)) } else { finish(.success(result)) }
+            let (wasCancelled, reachedCap) = lock.withLock { (userCancelled, capReached) }
+            if wasCancelled {
+                finish(.failure(CancellationError()))
+            } else if let error {
+                if (error as? URLError)?.code == .cancelled, reachedCap { finish(.success(result)) }
+                else { finish(.failure(error)) }
+            } else {
+                finish(.success(result))
+            }
         }
     }
 }

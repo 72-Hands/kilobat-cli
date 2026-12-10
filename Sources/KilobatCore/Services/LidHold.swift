@@ -10,10 +10,10 @@ public struct LidLease: Codable, Equatable, Sendable {
     public init(until: Date, reason: String, batteryFloor: Int = 20, onlyOnAC: Bool = false) {
         self.until = until; self.reason = reason; self.batteryFloor = batteryFloor; self.onlyOnAC = onlyOnAC
     }
-    /// "until 18:30 · releases at 20% battery".
+    /// "until 18:30 or 20% battery".
     public var summary: String {
         let time = until.formatted(date: .omitted, time: .shortened)
-        return onlyOnAC ? String(localized: "until \(time) · on power only") : String(localized: "until \(time) · releases at \(batteryFloor)% battery")
+        return onlyOnAC ? String(localized: "until \(time) · on power only") : String(localized: "until \(time) or \(batteryFloor)% battery", comment: "Lid-closed awake hold: it ends at this time or at this battery level, whichever comes first")
     }
 }
 

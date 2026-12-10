@@ -85,8 +85,15 @@ public struct ProxyEnvironment: Codable, Sendable, Equatable {
         }
         // A system proxy on this Mac with nobody listening breaks every app that follows it.
         if !system.localPorts.isEmpty {
-            var reachable = false
-            for port in system.localPorts where await sources.listens(port) { reachable = true }
+            let uniquePorts = Array(Set(system.localPorts))
+            let reachable = await withTaskGroup(of: Bool.self) { group in
+                for port in uniquePorts { group.addTask { await sources.listens(port) } }
+                for await open in group where open {
+                    group.cancelAll()
+                    return true
+                }
+                return false
+            }
             system.dead = !reachable
         }
         return ProxyEnvironment(date: Date(), system: system, clients: clients, carriers: carriers(table))
@@ -147,8 +154,10 @@ public struct ProxyEnvironment: Codable, Sendable, Equatable {
         }
     }
 
+    /// Checks loopback TCP port reachability directly in-process via Network.framework (no /usr/bin/nc subprocess).
     static func listens(port: String) async -> Bool {
-        await CommandRunner.run("/usr/bin/nc", ["-z", "-G", "1", "127.0.0.1", port], timeout: 3).status == 0
+        guard let number = Int(port), (1...65535).contains(number) else { return false }
+        return await ConnectionProbe.open(host: "127.0.0.1", port: number, timeout: 1).outcome == .connected
     }
 
     // MARK: Known clients
@@ -203,7 +212,12 @@ public struct ProxyEnvironment: Codable, Sendable, Equatable {
             guard parts.count == 2 else { continue }
             let value = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
             switch parts[0] {
-            case "external-controller" where !value.isEmpty: controller = value.hasPrefix(":") ? "127.0.0.1" + value : value.replacingOccurrences(of: "0.0.0.0", with: "127.0.0.1")
+            case "external-controller" where !value.isEmpty:
+                let candidate = value.hasPrefix(":") ? "127.0.0.1" + value
+                    : value.hasPrefix("0.0.0.0:") ? "127.0.0.1:" + value.dropFirst("0.0.0.0:".count)
+                    : value.hasPrefix("[::]:") ? "[::1]:" + value.dropFirst("[::]:".count)
+                    : value
+                controller = ClashAPI.validatedController(candidate)
             case "secret" where !value.isEmpty: secret = value
             case "mixed-port", "port", "socks-port", "redir-port": if Int(value).map({ $0 > 0 }) == true { ports.append(value) }
             case "mode": mode = value.lowercased()
@@ -233,7 +247,15 @@ public struct ProxyEnvironment: Codable, Sendable, Equatable {
             case "http-listen", "socks5-listen": if let port = parts[1].split(separator: ":").last { client.ports.append(String(port)) }
             case "http-api":
                 let api = parts[1].split(separator: "@", maxSplits: 1)
-                if api.count == 2 { client.secret = String(api[0]); client.controller = String(api[1]).replacingOccurrences(of: "0.0.0.0", with: "127.0.0.1") }
+                if api.count == 2 {
+                    let rawController = String(api[1])
+                    let candidate = rawController.hasPrefix("0.0.0.0:") ? "127.0.0.1:" + rawController.dropFirst("0.0.0.0:".count)
+                        : rawController.hasPrefix("[::]:") ? "[::1]:" + rawController.dropFirst("[::]:".count)
+                        : rawController
+                    if let valid = ClashAPI.validatedController(candidate) {
+                        client.secret = String(api[0]); client.controller = valid
+                    }
+                }
             case "enhanced-mode-by-rule": client.tun = parts[1] == "true"
             default: break
             }
@@ -242,9 +264,9 @@ public struct ProxyEnvironment: Codable, Sendable, Equatable {
 
     // MARK: Carriers
 
-    static let carrierNames = ["mihomo", "verge-mihomo", "verge-mihomo-alpha", "clash", "clash-meta", "ClashX", "ClashX Pro", "FlClashCore", "sing-box",
-                               "Surge", "xray", "v2ray", "ss-local", "sslocal", "trojan", "trojan-go", "hysteria", "tuic-client", "tun2socks",
-                               "tailscaled", "wireguard-go", "openvpn", "nordvpnd", "Stash", "Shadowrocket"]
+    static let carrierNames: Set<String> = ["mihomo", "verge-mihomo", "verge-mihomo-alpha", "clash", "clash-meta", "ClashX", "ClashX Pro", "FlClashCore", "sing-box",
+                                            "Surge", "xray", "v2ray", "ss-local", "sslocal", "trojan", "trojan-go", "hysteria", "tuic-client", "tun2socks",
+                                            "tailscaled", "wireguard-go", "openvpn", "nordvpnd", "Stash", "Shadowrocket"]
 
     /// Proxy cores and VPN tunnel processes: whatever they send is other apps' traffic, already counted for those apps.
     static func carriers(_ processes: [(pid: Int32, path: String)]) -> [Carrier] {

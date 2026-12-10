@@ -163,24 +163,36 @@ public enum SmartHomeProbe {
 
     public static func network(wifiInterface: String?) async -> SmartHomeFacts {
         var facts = SmartHomeFacts()
-        let routed = DiagnosticProbe.matches(#"interface:\s+(\S+)"#, in: await CommandRunner.run("/sbin/route", ["-n", "get", "default"], timeout: 3).output).first
+        let defaultRouteOut = await CommandRunner.run("/sbin/route", ["-n", "get", "default"], timeout: 3).output
+        let (defaultGateway, routed) = DiagnosticProbe.parseRoute(defaultRouteOut)
         // Behind a VPN the default route is the tunnel; the home network is still on the Wi-Fi or Ethernet interface.
         let tunnel = routed.map { ["utun", "ipsec", "ppp", "gif", "stf"].contains(where: $0.hasPrefix) } ?? true
         guard let interface = tunnel ? wifiInterface : routed, interface.range(of: #"^[a-z]+[0-9]+$"#, options: .regularExpression) != nil else { return facts }
         facts.interface = interface
         facts.onWiFi = interface == wifiInterface
+        // Run all remaining independent system probes concurrently instead of 5 sequential subprocesses.
+        async let scopedGateway: String? = (tunnel || defaultGateway == nil)
+            ? DiagnosticProbe.matches(#"gateway:\s+(\S+)"#, in: await CommandRunner.run("/sbin/route", ["-n", "get", "-ifscope", interface, "default"], timeout: 3).output).first
+            : defaultGateway
+        async let rowsTask = ExpertTools.devices()
+        async let ndpP = CommandRunner.run("/usr/sbin/ndp", ["-p"], timeout: 3)
+        async let ndpRN = CommandRunner.run("/usr/sbin/ndp", ["-rn"], timeout: 3)
+        async let ndpAN = CommandRunner.run("/usr/sbin/ndp", ["-an"], timeout: 3)
+
         facts.subnet = LANScan.subnet(interface: interface)
-        facts.gateway = DiagnosticProbe.matches(#"gateway:\s+(\S+)"#, in: await CommandRunner.run("/sbin/route", ["-n", "get", "-ifscope", interface, "default"], timeout: 3).output).first
-        let rows = await ExpertTools.devices()
+        facts.ipv6 = ipv6(interface: interface)
+        facts.ownHosts = ownHosts()
+        let own = LANScan.ownMACs()
+
+        facts.gateway = await scopedGateway
+        let rows = await rowsTask
         let gatewayMAC = facts.gateway.flatMap { gateway in rows.first { $0.address == gateway }.flatMap { MACAddress.normalized($0.mac) } }
         facts.gatewayMAC = gatewayMAC
         facts.routerVendor = gatewayMAC.flatMap { DeviceVendors.shared.vendor(for: $0) }
-        facts.neighbours = LANScan.sightings(rows, interface: interface, own: LANScan.ownMACs()).filter { $0.mac != gatewayMAC }.count
-        facts.ipv6 = ipv6(interface: interface)
-        facts.ipv6.prefixes = IPv6Facts.prefixes(await CommandRunner.run("/usr/sbin/ndp", ["-p"], timeout: 3).output, interface: interface)
-        facts.ipv6.defaultRouters = IPv6Facts.defaultRouters(await CommandRunner.run("/usr/sbin/ndp", ["-rn"], timeout: 3).output, interface: interface)
-        facts.ipv6.neighbours = IPv6Facts.neighbours(await CommandRunner.run("/usr/sbin/ndp", ["-an"], timeout: 3).output, interface: interface)
-        facts.ownHosts = ownHosts()
+        facts.neighbours = LANScan.sightings(rows, interface: interface, own: own).filter { $0.mac != gatewayMAC }.count
+        facts.ipv6.prefixes = IPv6Facts.prefixes(await ndpP.output, interface: interface)
+        facts.ipv6.defaultRouters = IPv6Facts.defaultRouters(await ndpRN.output, interface: interface)
+        facts.ipv6.neighbours = IPv6Facts.neighbours(await ndpAN.output, interface: interface)
         return facts
     }
 

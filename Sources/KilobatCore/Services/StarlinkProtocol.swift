@@ -166,11 +166,14 @@ enum StarlinkWire {
         return (messages, status)
     }
 
+    static let maxResponseBytes = 1_048_576
+
     /// One call: the `Request` bytes in, the `Response` bytes out. Tries gRPC-Web, then HTTP/2.
     static func call(_ request: [UInt8], timeout: TimeInterval = 3) async throws -> [UInt8] {
         do { return try await grpcWeb(request, timeout: timeout) }
-        // The dish answered and refused: the other door gives the same answer.
-        catch let error as Failure where error.message == "status" { throw error }
+        catch is CancellationError { throw CancellationError() }
+        // The dish answered and refused (or sent an oversized body): the other door gives the same answer.
+        catch let error as Failure where error.message == "status" || error.message == "too large" { throw error }
         // Nothing at the address at all: the other door won't answer either, so don't wait twice.
         catch let error as URLError where [.timedOut, .cannotFindHost, .notConnectedToInternet].contains(error.code) { throw error }
         catch { return try await H2C.call(host: host, port: 9200, path: path, message: frame(request), timeout: timeout) }
@@ -178,6 +181,10 @@ enum StarlinkWire {
 
     static func grpcWeb(_ request: [UInt8], timeout: TimeInterval) async throws -> [UInt8] {
         guard let url = URL(string: "http://\(host):9201\(path)") else { throw Failure("address") }
+        return try await grpcWeb(request, url: url, timeout: timeout, maxBytes: maxResponseBytes)
+    }
+
+    static func grpcWeb(_ request: [UInt8], url: URL, timeout: TimeInterval, maxBytes: Int = maxResponseBytes) async throws -> [UInt8] {
         var urlRequest = URLRequest(url: url, timeoutInterval: timeout)
         urlRequest.httpMethod = "POST"
         urlRequest.setValue("application/grpc-web+proto", forHTTPHeaderField: "Content-Type")
@@ -189,9 +196,8 @@ enum StarlinkWire {
         configuration.httpShouldSetCookies = false; configuration.urlCache = nil
         // The dish is on the local network: a system proxy must not carry the request.
         configuration.connectionProxyDictionary = [:]
-        let session = URLSession(configuration: configuration)
-        defer { session.invalidateAndCancel() }
-        let (data, response) = try await session.data(for: urlRequest)
+        let fetcher = BoundedFetch(maxBytes: maxBytes)
+        let (data, response) = try await fetcher.run(urlRequest, configuration: configuration)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
               (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased().contains("grpc") else { throw Failure("not grpc-web") }
         if let status = http.value(forHTTPHeaderField: "grpc-status").flatMap(Int.init), status != 0 { throw Failure("status") }
@@ -199,6 +205,119 @@ enum StarlinkWire {
         if let status = body.status, status != 0 { throw Failure("status") }
         guard let message = body.messages.first else { throw Failure("empty") }
         return message
+    }
+
+    /// Ephemeral fetch that refuses HTTP redirects and cancels as soon as a response exceeds `maxBytes`.
+    private final class BoundedFetch: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private let maxBytes: Int
+        private var data = Data()
+        private var response: URLResponse?
+        private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
+        private var task: URLSessionDataTask?
+        private var finished = false
+        private var oversized = false
+        private var userCancelled = false
+        init(maxBytes: Int) { self.maxBytes = maxBytes }
+
+        func run(_ request: URLRequest, configuration: URLSessionConfiguration) async throws -> (Data, URLResponse) {
+            if Task.isCancelled { throw CancellationError() }
+            let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+            defer { session.invalidateAndCancel() }
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    let taskToStart: URLSessionDataTask? = lock.withLock {
+                        guard !finished, !userCancelled, !Task.isCancelled else {
+                            finished = true
+                            userCancelled = true
+                            return nil
+                        }
+                        self.continuation = continuation
+                        let created = session.dataTask(with: request)
+                        self.task = created
+                        return created
+                    }
+                    guard let taskToStart else {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    taskToStart.resume()
+                }
+            } onCancel: { cancel() }
+        }
+
+        private func cancel() {
+            let (taskToCancel, waiting): (URLSessionDataTask?, CheckedContinuation<(Data, URLResponse), Error>?) = lock.withLock {
+                userCancelled = true
+                let active = task
+                guard !finished else { return (active, nil) }
+                finished = true
+                let waiting = continuation
+                continuation = nil
+                return (active, waiting)
+            }
+            taskToCancel?.cancel()
+            waiting?.resume(throwing: CancellationError())
+        }
+
+        private func finish(_ outcome: Swift.Result<(Data, URLResponse), Error>) {
+            let waiting: CheckedContinuation<(Data, URLResponse), Error>? = lock.withLock {
+                guard !finished else { return nil }
+                finished = true
+                defer { continuation = nil }
+                return continuation
+            }
+            waiting?.resume(with: outcome)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+            let tooLarge: Bool = lock.withLock {
+                self.response = response
+                if response.expectedContentLength > Int64(maxBytes) {
+                    oversized = true
+                    return true
+                }
+                return false
+            }
+            if tooLarge {
+                completionHandler(.cancel)
+                finish(.failure(Failure("too large")))
+            } else {
+                completionHandler(.allow)
+            }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+            let tooLarge: Bool = lock.withLock {
+                guard !finished else { return false }
+                if data.count + chunk.count > maxBytes {
+                    oversized = true
+                    data.removeAll(keepingCapacity: false)
+                    return true
+                }
+                data.append(chunk)
+                return false
+            }
+            if tooLarge {
+                dataTask.cancel()
+                finish(.failure(Failure("too large")))
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            let snapshot: (Bool, Bool, Data, URLResponse?) = lock.withLock { (userCancelled, oversized, data, response) }
+            if snapshot.0 { finish(.failure(CancellationError())) }
+            else if snapshot.1 { finish(.failure(Failure("too large"))) }
+            else if let error { finish(.failure(error)) }
+            else if let response = snapshot.3 { finish(.success((snapshot.2, response))) }
+            else { finish(.failure(Failure("empty"))) }
+        }
     }
 }
 
@@ -254,15 +373,25 @@ enum H2C {
 
     /// Reads frames from `buffer`, returning replies to send and whether stream 1 ended. Consumed bytes are removed.
     struct Reader {
+        static let maxBufferBytes = 2 * 1024 * 1024
+        static let maxBodyBytes = 2 * 1024 * 1024
         var buffer: [UInt8] = []
         var body: [UInt8] = []
         var ended = false
         var failed = false
+        private mutating func fail() {
+            buffer.removeAll(keepingCapacity: false)
+            body.removeAll(keepingCapacity: false)
+            failed = true; ended = true
+        }
         mutating func feed(_ bytes: [UInt8]) -> [UInt8] {
+            guard !ended, !failed else { return [] }
+            guard buffer.count + bytes.count <= Self.maxBufferBytes else { fail(); return [] }
             buffer += bytes
             var replies: [UInt8] = []
-            while buffer.count >= 9 {
+            while !ended, !failed, buffer.count >= 9 {
                 let length = Int(buffer[0]) << 16 | Int(buffer[1]) << 8 | Int(buffer[2])
+                guard 9 + length <= Self.maxBufferBytes else { fail(); return [] }
                 guard buffer.count >= 9 + length else { break }
                 let type = buffer[3], flags = buffer[4]
                 let stream = UInt32(buffer[5] & 0x7f) << 24 | UInt32(buffer[6]) << 16 | UInt32(buffer[7]) << 8 | UInt32(buffer[8])
@@ -270,14 +399,20 @@ enum H2C {
                 buffer.removeFirst(9 + length)
                 switch type {
                 case 0 where stream == 1: // DATA
-                    if flags & 0x8 != 0, let pad = payload.first { payload = Array(payload.dropFirst().dropLast(Int(pad))) }
+                    if flags & 0x8 != 0 {
+                        guard let pad = payload.first, Int(pad) <= payload.count - 1 else { fail(); return [] }
+                        payload = Array(payload.dropFirst().dropLast(Int(pad)))
+                    }
+                    guard body.count + payload.count <= Self.maxBodyBytes else { fail(); return [] }
                     body += payload
                     if flags & 0x1 != 0 { ended = true }
                 case 1 where stream == 1: // HEADERS, the response's or the trailers
                     if flags & 0x1 != 0 { ended = true }
                 case 3 where stream == 1: failed = true; ended = true // RST_STREAM
                 case 4 where flags & 0x1 == 0: replies += H2C.frame(type: 4, flags: 1, stream: 0, payload: []) // SETTINGS → ACK
-                case 6 where flags & 0x1 == 0: replies += H2C.frame(type: 6, flags: 1, stream: 0, payload: payload) // PING → ACK
+                case 6 where flags & 0x1 == 0: // PING → ACK (RFC 9113 §6.7: 8-byte payload on stream 0)
+                    guard stream == 0, payload.count == 8 else { fail(); return [] }
+                    replies += H2C.frame(type: 6, flags: 1, stream: 0, payload: payload)
                 case 7: ended = true // GOAWAY
                 default: break
                 }

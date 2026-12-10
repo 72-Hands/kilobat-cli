@@ -15,10 +15,17 @@ public struct IPv6Reading: Codable, Sendable, Equatable {
     public var reachable: Bool?
     /// IPv4 connected to its public address. Nil: not tried.
     public var ipv4Reachable: Bool?
+    /// IPv6 connected to a neutral address that is reachable in every region, AliDNS or Quad9. Nil: not tried.
+    public var neutralReachable: Bool? = nil
+    /// Cloudflare didn't answer over IPv4 either, while a neutral IPv4 address did: blocked on this network, not an
+    /// IPv6 fault. Measured around any tunnel. Nil: not tried.
+    public var ipv4TargetBlocked: Bool? = nil
 
-    public init(globalAddress: Bool, defaultRoute: Bool?, ipv4Route: Bool, tunneled: Bool, reachable: Bool?, ipv4Reachable: Bool?) {
+    public init(globalAddress: Bool, defaultRoute: Bool?, ipv4Route: Bool, tunneled: Bool, reachable: Bool?, ipv4Reachable: Bool?,
+                neutralReachable: Bool? = nil, ipv4TargetBlocked: Bool? = nil) {
         self.globalAddress = globalAddress; self.defaultRoute = defaultRoute; self.ipv4Route = ipv4Route
         self.tunneled = tunneled; self.reachable = reachable; self.ipv4Reachable = ipv4Reachable
+        self.neutralReachable = neutralReachable; self.ipv4TargetBlocked = ipv4TargetBlocked
     }
 }
 
@@ -30,6 +37,8 @@ public enum IPv6Verdict: String, Codable, Sendable {
     case advertisedButBroken
     /// No IPv4 default route and IPv6 connects.
     case ipv6Only
+    /// IPv6 connects to a neutral address, but not to Cloudflare or Google: those are blocked here, IPv6 works.
+    case blockedHere
     case unknown
 }
 
@@ -54,6 +63,10 @@ public enum IPv6Check {
     /// Cloudflare and Google, which Kilobat already contacts for its pings. Both must fail for a failure to count.
     public static let targets6 = ["2606:4700:4700::1111", "2001:4860:4860::8888"]
     public static let target4 = "1.1.1.1"
+    /// Tried as well, before the router is blamed: AliDNS answers in China, where Cloudflare and Google are commonly
+    /// blocked, and Quad9 elsewhere. One answering means IPv6 itself works.
+    public static let neutral6 = ["2400:3200::1", "2620:fe::fe"]
+    public static let neutral4 = "223.5.5.5"
 
     /// First matching row wins.
     public static func verdict(_ r: IPv6Reading) -> IPv6Verdict {
@@ -63,6 +76,8 @@ public enum IPv6Check {
         if !route { return .none }
         guard let reachable = r.reachable else { return .unknown }
         if reachable { return r.ipv4Route ? .working : .ipv6Only }
+        // Before blaming the network's IPv6: a neutral address that answers over IPv6 means only these sites don't.
+        if r.neutralReachable == true { return .blockedHere }
         return r.ipv4Reachable == true ? .advertisedButBroken : .unknown
     }
 
@@ -104,6 +119,13 @@ public enum IPv6Check {
             return IPv6Finding(id: "ipv6:ipv6Only",
                                title: String(localized: "No IPv4 on this network", comment: "Health finding title: the network gave this Mac no IPv4 route"),
                                detail: detail, help: detail, level: .fine)
+        case .blockedHere:
+            let detail = String(localized: "Google and Cloudflare don’t answer over IPv6 on this network; they may be blocked here.",
+                                comment: "Health finding detail: IPv6 works to a neutral address but not to Google or Cloudflare")
+            return IPv6Finding(id: "ipv6:blockedHere",
+                               title: String(localized: "Blocked here, not down", comment: "Health finding title: sites are blocked on this network, not broken"),
+                               detail: detail, help: detail + " " + String(localized: "IPv6 reached a neutral address, so it works here.", comment: "Health finding tooltip: IPv6 itself connects"),
+                               level: .fine)
         case .working, .none, .unknown:
             return nil
         }
@@ -126,10 +148,13 @@ public struct IPv6Summary: Codable, Sendable, Equatable {
     public var tunneled: Bool
     public var reachable: Bool?
     public var ipv4Reachable: Bool?
+    public var neutralReachable: Bool?
+    public var ipv4TargetBlocked: Bool?
 
     public init(_ reading: IPv6Reading, confirmed: Bool) {
         verdict = IPv6Check.verdict(reading); self.confirmed = confirmed
         globalAddress = reading.globalAddress; defaultRoute = reading.defaultRoute; ipv4Route = reading.ipv4Route
         tunneled = reading.tunneled; reachable = reading.reachable; ipv4Reachable = reading.ipv4Reachable
+        neutralReachable = reading.neutralReachable; ipv4TargetBlocked = reading.ipv4TargetBlocked
     }
 }

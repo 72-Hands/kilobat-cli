@@ -189,4 +189,44 @@ import Testing
         sessions.start(.indefinite, now: start + 10)
         #expect(sessions.lidRequest != nil)
     }
+
+    @Test func stopManualHandsBackToPowerAndLeavesOtherHolds() {
+        let power = Power(), sessions = store(power)
+        let keynote = FrontmostCondition(app: "com.apple.Keynote", name: "Keynote", display: false)
+        sessions.keepAwakeForAgents = true
+        sessions.awakeOnPower = true
+        plug(sessions, power, true, at: 5)
+        #expect(sessions.holdingForPower && !sessions.powerPaused)
+
+        // Stack a manual timer, a frontmost app, and a working agent on top of While plugged in.
+        sessions.start(.timer(until: start + 3600), now: start + 10)
+        sessions.watchFrontmost(keynote, current: "com.apple.Keynote", now: start + 10)
+        sessions.receive(AgentEvent(kind: .working, agent: "claude", session: "s1", time: start + 10))
+        #expect(!sessions.awakeByPower && sessions.holdingForPower && sessions.holdingForAgents && sessions.holdingFrontmost)
+
+        // Ending only the manual hold hands back to While plugged in and leaves frontmost + agents alone.
+        sessions.stopManual(now: start + 20)
+        #expect(sessions.awakeByPower && sessions.holdingForPower && sessions.holdingFrontmost && sessions.holdingForAgents)
+        #expect(sessions.history.first?.ended == "Turned off")
+
+        // Turning off plugged-in marks it paused until unplug; agents still hold awake.
+        sessions.stop(now: start + 30)
+        #expect(!sessions.holdingForPower && sessions.powerPaused && sessions.holdingForAgents && sessions.holdingAwake)
+
+        // A manual timer started while power is paused does not re-enable plugged-in when ended.
+        sessions.receive(AgentEvent(kind: .done, agent: "claude", session: "s1", time: start + 35))
+        sessions.tick(apps: [], interval: 2, now: start + 50)
+        sessions.start(.timer(until: start + 3600), now: start + 60)
+        #expect(!sessions.holdingForPower && sessions.powerPaused && sessions.holdingAwake)
+        sessions.stopManual(now: start + 70)
+        #expect(!sessions.awakeByPower && !sessions.holdingAwake && sessions.powerPaused)
+
+        // Toggling keepAwakeForAgents updates holdingAwake immediately without waiting for a tick.
+        sessions.receive(AgentEvent(kind: .working, agent: "codex", session: "s2", time: start + 80))
+        #expect(sessions.holdingForAgents && sessions.holdingAwake)
+        sessions.keepAwakeForAgents = false
+        #expect(!sessions.holdingForAgents && !sessions.holdingAwake)
+        sessions.keepAwakeForAgents = true
+        #expect(sessions.holdingForAgents && sessions.holdingAwake)
+    }
 }

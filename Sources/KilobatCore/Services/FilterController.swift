@@ -354,12 +354,14 @@ public final class FilterController: NSObject, @preconcurrency OSSystemExtension
     /// Answers a prompt about a new destination: a destination rule for the hosts shown (exactly) or the whole site
     /// (with its subdomains), or, for anywhere, the app stops asking (allow) or is blocked (block). Once saves nothing;
     /// the hour makes the rule lapse. Until quit isn't offered for destinations: the rule would outlive the process anyway.
-    public func decideDestination(_ approval: PendingApproval, allowed: Bool, scope: ApprovalAnswer.Scope, duration: ApprovalDuration, store: TrafficStore) {
+    public func decideDestination(_ approval: PendingApproval, allowed: Bool, scope: ApprovalAnswer.Scope, duration: ApprovalDuration,
+                                  minutes: Int? = nil, store: TrafficStore) {
         answer(approval, allowed: allowed, scope: scope) {
-            for rule in Self.destinationRules(approval, allowed: allowed, scope: scope, duration: duration, profile: store.preferences.profile.rawValue) {
+            for rule in Self.destinationRules(approval, allowed: allowed, scope: scope, duration: duration, minutes: minutes, profile: store.preferences.profile.rawValue) {
                 store.preferences.connectionRules = (store.preferences.connectionRules ?? []) + [rule]
             }
             guard scope == .anywhere, duration != .once else { return }
+            if let minutes { store.setTemporary(approval.app, allowed: allowed, minutes: minutes); return }
             if duration == .hour { store.setTemporary(approval.app, allowed: allowed, minutes: 60); return }
             if allowed { AskDestinations.set(approval.app, on: false, in: &store.preferences) } else { store.setAllowed(approval.app, false) }
         }
@@ -367,9 +369,9 @@ public final class FilterController: NSObject, @preconcurrency OSSystemExtension
 
     /// The destination rules an answer saves: none for once or anywhere.
     public nonisolated static func destinationRules(_ approval: PendingApproval, allowed: Bool, scope: ApprovalAnswer.Scope, duration: ApprovalDuration,
-                                                    profile: String, now: Date = Date()) -> [ConnectionRule] {
+                                                    minutes: Int? = nil, profile: String, now: Date = Date()) -> [ConnectionRule] {
         guard duration != .once, let site = approval.site else { return [] }
-        let expires = duration == .hour ? now.addingTimeInterval(3_600) : nil
+        let expires = minutes.map { now.addingTimeInterval(Double($0) * 60) } ?? (duration == .hour ? now.addingTimeInterval(3_600) : nil)
         switch scope {
         case .anywhere: return []
         case .domain: return [ConnectionRule(app: approval.app, host: site, direction: "outgoing", allowed: allowed, profile: profile, expires: expires)]

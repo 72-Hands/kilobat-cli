@@ -39,16 +39,23 @@ public enum NetworkBlockCheck {
         }
         m.trusted = await trusted
         guard m.systemHandshake != .verified else { return m }
-        // The trusted resolver's own address, when it isn't one the Mac's DNS gave.
-        if https, let address = m.trusted?.routable.first(where: { !system.addresses.contains($0) }) {
-            m.trustedHandshake = await handshake(address, port: port, name: host, verify: true)
-        } else if https, m.trusted?.routable.first != nil { m.trustedHandshake = m.systemHandshake }
+        // Run independent secondary probes (trusted handshake, control/NXDOMAIN DNS check, plain HTTP) concurrently.
+        let needTrustedHandshake = https ? m.trusted?.routable.first(where: { !system.addresses.contains($0) }) : nil
+        let needPlainHTTP = system.kind == .addresses && (!https || m.systemHandshake != .noConnect)
+        async let trustedHSTask: Handshake? = needTrustedHandshake != nil
+            ? await handshake(needTrustedHandshake!, port: port, name: host, verify: true) : nil
+        async let controlDNSTask: DNSAnswer? = system.kind == .addresses ? nil : await systemLookup(controlName)
+        async let madeUpDNSTask: DNSAnswer? = system.kind == .addresses ? await systemLookup(madeUpName()) : nil
+        async let plainHTTPTask: (Int?, String?) = needPlainHTTP ? await plainHTTP(host) : (nil, nil)
+
+        if let ths = await trustedHSTask { m.trustedHandshake = ths }
+        else if https, m.trusted?.routable.first != nil { m.trustedHandshake = m.systemHandshake }
         switch system.kind {
-        case .nxdomain, .noAnswer: m.systemResolves = await systemLookup(controlName).kind == .addresses
-        case .addresses: m.invented = await systemLookup(madeUpName()).addresses
+        case .nxdomain, .noAnswer: m.systemResolves = (await controlDNSTask)?.kind == .addresses
+        case .addresses: m.invented = (await madeUpDNSTask)?.addresses ?? []
         }
-        if system.kind == .addresses, !https || m.systemHandshake != .noConnect {
-            (m.plainStatus, m.plainLocation) = await plainHTTP(host)
+        if needPlainHTTP {
+            (m.plainStatus, m.plainLocation) = await plainHTTPTask
         }
         return m
     }
@@ -102,9 +109,11 @@ public enum NetworkBlockCheck {
         return exit.tunnel ? exit.vpnName ?? exit.interface : nil
     }
 
+    private static let cachedZoneTable: String? = try? String(contentsOfFile: "/usr/share/zoneinfo/zone.tab", encoding: .utf8)
+
     /// The ISO country of this Mac's time zone, from macOS's own zone table. Nothing leaves the Mac.
     public static func timeZoneCountry(_ zone: TimeZone = .current) -> String? {
-        guard let table = try? String(contentsOfFile: "/usr/share/zoneinfo/zone.tab", encoding: .utf8) else { return nil }
+        guard let table = cachedZoneTable else { return nil }
         return RegionRefusal.country(ofTimeZone: zone.identifier, table: table)
     }
 
@@ -179,6 +188,8 @@ public enum NetworkBlockCheck {
                 connection.stateUpdateHandler = nil; connection.cancel()
                 continuation.resume(returning: result)
             }
+            let timeoutItem = DispatchWorkItem { finish(.timedOut) }
+            state.setTimeout(timeoutItem)
             connection.stateUpdateHandler = { update in
                 switch update {
                 case .ready: finish(!verify || state.trusted ? .verified : .untrusted)
@@ -186,7 +197,7 @@ public enum NetworkBlockCheck {
                 default: break
                 }
             }
-            queue.asyncAfter(deadline: .now() + timeout) { finish(.timedOut) }
+            queue.asyncAfter(deadline: .now() + timeout, execute: timeoutItem)
             connection.start(queue: queue)
         }
     }
@@ -217,12 +228,20 @@ public enum NetworkBlockCheck {
 
     /// One HTTPS GET with redirects followed, the system validating the certificate; the first 16 KB of the body.
     static func fetch(_ url: URL) async -> (status: Int, body: String, final: String?)? {
-        let session = URLSession(configuration: ephemeral(8))
-        defer { session.finishTasksAndInvalidate() }
-        guard let (bytes, response) = try? await session.bytes(from: url), let http = response as? HTTPURLResponse else { return nil }
-        var body = Data()
-        do { for try await byte in bytes { body.append(byte); if body.count >= 16_384 { break } } } catch {}
-        return (http.statusCode, String(decoding: body, as: UTF8.self), http.url?.absoluteString)
+        let reader = BoundedFetchReader(limit: 16_384)
+        let session = URLSession(configuration: ephemeral(8), delegate: reader, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let (http, data): (HTTPURLResponse?, Data) = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let task = session.dataTask(with: url)
+                reader.start(task: task, continuation: continuation)
+                task.resume()
+            }
+        } onCancel: {
+            reader.cancel()
+        }
+        guard let http else { return nil }
+        return (http.statusCode, String(decoding: data, as: UTF8.self), http.url?.absoluteString)
     }
 
     static func ephemeral(_ timeout: TimeInterval) -> URLSessionConfiguration {
@@ -237,8 +256,19 @@ public enum NetworkBlockCheck {
         private let lock = NSLock()
         private var done = false
         private var _trusted = false
+        private var timeout: DispatchWorkItem?
         var trusted: Bool { get { lock.withLock { _trusted } } set { lock.withLock { _trusted = newValue } } }
-        func claim() -> Bool { lock.withLock { defer { done = true }; return !done } }
+        func setTimeout(_ work: DispatchWorkItem) { lock.withLock { if done { work.cancel() } else { timeout = work } } }
+        func claim() -> Bool {
+            let (claimed, work): (Bool, DispatchWorkItem?) = lock.withLock {
+                guard !done else { return (false, nil) }
+                done = true
+                let w = timeout; timeout = nil
+                return (true, w)
+            }
+            work?.cancel()
+            return claimed
+        }
     }
 }
 
@@ -246,4 +276,51 @@ public enum NetworkBlockCheck {
 private final class StopRedirects: NSObject, URLSessionTaskDelegate, Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest) async -> URLRequest? { nil }
+}
+
+/// Chunked reader for block/region checks: follows redirects and stops once `limit` bytes have been collected.
+private final class BoundedFetchReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let limit: Int
+    private let lock = NSLock()
+    private var data = Data()
+    private var response: HTTPURLResponse?
+    private var task: URLSessionDataTask?
+    private var continuation: CheckedContinuation<(HTTPURLResponse?, Data), Never>?
+
+    init(limit: Int) { self.limit = limit }
+
+    func start(task: URLSessionDataTask, continuation: CheckedContinuation<(HTTPURLResponse?, Data), Never>) {
+        lock.withLock { self.task = task; self.continuation = continuation }
+    }
+
+    func cancel() {
+        let active = lock.withLock { task }
+        active?.cancel()
+    }
+
+    private func finish() {
+        let (cont, http, body): (CheckedContinuation<(HTTPURLResponse?, Data), Never>?, HTTPURLResponse?, Data) = lock.withLock {
+            let c = continuation; continuation = nil; task = nil; return (c, response, data)
+        }
+        cont?.resume(returning: (http, body))
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        lock.withLock { self.response = response as? HTTPURLResponse }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        let done: Bool = lock.withLock {
+            let remaining = limit - data.count
+            if remaining > 0 { data.append(chunk.prefix(remaining)) }
+            return data.count >= limit
+        }
+        if done { dataTask.cancel(); finish() }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        finish()
+    }
 }

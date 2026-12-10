@@ -26,7 +26,7 @@ import Observation
     public private(set) var previous: String?
     public private(set) var returning = false
     public var error: String?
-    /// The full app turns it on; Lite has no helper, no administrator prompts and no view for it, so it never looks.
+    /// Off until the app turns it on during startup.
     @ObservationIgnored public var enabled = false
 
     @ObservationIgnored var runFinder: (String?, String?, String?) async -> DeviceFinding = { network, gateway, interface in

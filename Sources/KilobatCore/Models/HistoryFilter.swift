@@ -22,13 +22,15 @@ public struct HistoryNetworkGroup: Identifiable, Equatable, Sendable {
 /// History's one period choice, shared by every section: rolling windows from the last hour (usage is kept at 30-second
 /// detail for a day) to the last year, and the calendar periods a router or provider counts by.
 public enum HistoryPeriod: String, CaseIterable, Identifiable, Sendable {
-    case hour, day, week, month, year, thisMonth = "this-month", lastMonth = "last-month", cycle, custom
+    case today, hour, day, week, month, year, thisMonth = "this-month", lastMonth = "last-month", cycle, custom
     public var id: String { rawValue }
 
     /// Nil for a budget cycle without a budget, or custom dates that don't parse, run backwards or span over 400 days.
     public func interval(now: Date = Date(), calendar: Calendar = .current, cycle: DateInterval? = nil, from: String = "", to: String = "") -> DateInterval? {
         func last(_ seconds: TimeInterval) -> DateInterval { DateInterval(start: now.addingTimeInterval(-seconds), end: now) }
         switch self {
+        // The calendar day so far: the same "today" as Overview's figure.
+        case .today: return DateInterval(start: calendar.startOfDay(for: now), end: max(now, calendar.startOfDay(for: now).addingTimeInterval(1)))
         case .hour: return last(3_600)
         case .day: return last(86_400)
         case .week: return last(7 * 86_400)

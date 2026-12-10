@@ -8,14 +8,60 @@ public protocol DNSProbing: Sendable {
     func connect(_ address: String) async -> Double?
 }
 
-/// The Mac's own tools: dig straight at the resolver's address (so the Mac's cache and its current DNS setting stay
-/// out of it) and Network.framework for connects. Plain DNS over UDP, as networksetup's servers are used.
+/// Direct UDP DNS queries straight at the resolver's address (zero subprocess spawns, no Mac cache or system DNS)
+/// and Network.framework for TCP connects. Plain DNS over UDP, as networksetup's servers are used.
 public struct SystemDNSProbe: DNSProbing {
+    private static let queue = DispatchQueue(label: "co.seifi.kilobat.dns-probe", qos: .utility, attributes: .concurrent)
     public init() {}
     public func lookup(_ name: String, server: String) async -> DNSLookup {
         guard DNSAddress.valid(server), ExpertTools.validHost(name) else { return DNSLookup(ms: nil, status: nil) }
-        let result = await CommandRunner.run("/usr/bin/dig", ["@" + server, "+tries=1", "+time=2", name, "A"], timeout: 3)
-        return DNSLookup.parse(dig: result.output, exitStatus: result.status)
+        let id = UInt16.random(in: 1...UInt16.max)
+        let query = ConnectionProbe.dnsQuery(name, id: id)
+        let connection = NWConnection(host: NWEndpoint.Host(server), port: 53, using: .udp)
+        let start = Date()
+        return await withCheckedContinuation { (continuation: CheckedContinuation<DNSLookup, Never>) in
+            let once = OnceLookup(continuation)
+            let timeoutItem = DispatchWorkItem { once.finish(DNSLookup(ms: nil, status: nil)); connection.cancel() }
+            once.setTimeout(timeoutItem)
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    connection.send(content: query, completion: .contentProcessed { error in
+                        if error != nil { once.finish(DNSLookup(ms: nil, status: nil)); connection.cancel(); return }
+                        connection.receiveMessage { content, _, _, recvError in
+                            let elapsed = Date().timeIntervalSince(start) * 1000
+                            connection.cancel()
+                            guard recvError == nil, let data = content, data.count >= 12 else {
+                                once.finish(DNSLookup(ms: nil, status: nil)); return
+                            }
+                            once.finish(Self.parsePacket(data, id: id, ms: elapsed))
+                        }
+                    })
+                case .failed, .waiting:
+                    once.finish(DNSLookup(ms: nil, status: nil)); connection.cancel()
+                default: break
+                }
+            }
+            connection.start(queue: Self.queue)
+            Self.queue.asyncAfter(deadline: .now() + 2, execute: timeoutItem)
+        }
+    }
+    private static func parsePacket(_ data: Data, id: UInt16, ms: Double) -> DNSLookup {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 12, UInt16(bytes[0]) << 8 | UInt16(bytes[1]) == id, bytes[2] & 0x80 != 0 else {
+            return DNSLookup(ms: nil, status: nil)
+        }
+        let status: String = switch bytes[3] & 0x0f {
+        case 0: "NOERROR"
+        case 1: "FORMERR"
+        case 2: "SERVFAIL"
+        case 3: "NXDOMAIN"
+        case 4: "NOTIMP"
+        case 5: "REFUSED"
+        default: "ERROR"
+        }
+        let addresses = (status == "NOERROR" ? ConnectionProbe.dnsAnswers(data, id: id) : nil)?.filter(DNSAddress.valid) ?? []
+        return DNSLookup(ms: ms, status: status, addresses: addresses)
     }
     public func connect(_ address: String) async -> Double? {
         guard DNSAddress.valid(address) else { return nil }
@@ -23,6 +69,8 @@ public struct SystemDNSProbe: DNSProbing {
         let start = Date()
         return await withCheckedContinuation { (continuation: CheckedContinuation<Double?, Never>) in
             let once = Once(continuation)
+            let timeoutItem = DispatchWorkItem { once.finish(nil); connection.cancel() }
+            once.setTimeout(timeoutItem)
             connection.stateUpdateHandler = { state in
                 switch state {
                 case .ready: once.finish(Date().timeIntervalSince(start) * 1000); connection.cancel()
@@ -30,16 +78,37 @@ public struct SystemDNSProbe: DNSProbing {
                 default: break
                 }
             }
-            connection.start(queue: .global(qos: .utility))
-            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { once.finish(nil); connection.cancel() }
+            connection.start(queue: Self.queue)
+            Self.queue.asyncAfter(deadline: .now() + 2, execute: timeoutItem)
         }
     }
     private final class Once: @unchecked Sendable {
         private var continuation: CheckedContinuation<Double?, Never>?
+        private var timeout: DispatchWorkItem?
         private let lock = NSLock()
         init(_ continuation: CheckedContinuation<Double?, Never>) { self.continuation = continuation }
+        func setTimeout(_ item: DispatchWorkItem) {
+            lock.lock()
+            if continuation == nil { lock.unlock(); item.cancel() } else { timeout = item; lock.unlock() }
+        }
         func finish(_ value: Double?) {
-            lock.lock(); let pending = continuation; continuation = nil; lock.unlock()
+            lock.lock(); let pending = continuation; continuation = nil; let timer = timeout; timeout = nil; lock.unlock()
+            timer?.cancel()
+            pending?.resume(returning: value)
+        }
+    }
+    private final class OnceLookup: @unchecked Sendable {
+        private var continuation: CheckedContinuation<DNSLookup, Never>?
+        private var timeout: DispatchWorkItem?
+        private let lock = NSLock()
+        init(_ continuation: CheckedContinuation<DNSLookup, Never>) { self.continuation = continuation }
+        func setTimeout(_ item: DispatchWorkItem) {
+            lock.lock()
+            if continuation == nil { lock.unlock(); item.cancel() } else { timeout = item; lock.unlock() }
+        }
+        func finish(_ value: DNSLookup) {
+            lock.lock(); let pending = continuation; continuation = nil; let timer = timeout; timeout = nil; lock.unlock()
+            timer?.cancel()
             pending?.resume(returning: value)
         }
     }
@@ -80,12 +149,34 @@ public enum FastestDNSMeter {
             for await partial in group { if let partial { all.append(partial) } }
             return all
         }
-        // Each CDN address once, best of two connects, one after another so the timings don't crowd each other.
-        var connect: [String: Double] = [:]
-        for address in Set(partials.flatMap { $0.cdn.values }).sorted() {
-            var best: Double?
-            for _ in 0..<2 { if let ms = await probe.connect(address) { best = min(best ?? ms, ms) } }
-            if let best { connect[address] = best }
+        // Each unique CDN address once, best of two connects; probe up to 4 distinct hosts concurrently so unreachable IPs don't stall for 60s.
+        let addresses = Set(partials.flatMap { $0.cdn.values }).sorted()
+        let connect: [String: Double] = await withTaskGroup(of: (String, Double?).self) { group in
+            var nextIndex = 0
+            let limit = min(4, addresses.count)
+            while nextIndex < limit {
+                let address = addresses[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    var best: Double?
+                    for _ in 0..<2 { if let ms = await probe.connect(address) { best = min(best ?? ms, ms) } }
+                    return (address, best)
+                }
+            }
+            var results: [String: Double] = [:]
+            while let (address, best) = await group.next() {
+                if let best { results[address] = best }
+                if nextIndex < addresses.count {
+                    let nextAddress = addresses[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        var best: Double?
+                        for _ in 0..<2 { if let ms = await probe.connect(nextAddress) { best = min(best ?? ms, ms) } }
+                        return (nextAddress, best)
+                    }
+                }
+            }
+            return results
         }
         func times(_ partial: Partial) -> [String: Double] { partial.cdn.compactMapValues { connect[$0] } }
         let network = partials.first { $0.run.id == DNSResolverChoice.network.id }.map(times) ?? [:]

@@ -297,7 +297,7 @@ struct DeviceNetworkTests {
         let watch = DeviceNetworkWatch(priority: priority, notes: DeviceNotesStore(defaults: defaults, keychain: .memory()))
         var looked = 0
         watch.runFinder = { network, gateway, _ in looked += 1; return DeviceFinding(network: network, devices: [FoundDevice(address: gateway ?? "?", gateway: true)]) }
-        // Off until the app turns it on (Lite never does).
+        // Off until the app turns it on.
         await watch.observe(snapshot(ssid: "GO2-8A2C1F", internet: false), portal: false)
         #expect(watch.mode == nil)
         watch.enabled = true

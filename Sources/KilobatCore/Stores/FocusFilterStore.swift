@@ -113,6 +113,7 @@ public struct FocusChanges: Codable, Equatable, Sendable {
         state = filter.isEmpty ? nil : next
         if filter.isEmpty { released = [] }
         if filter.holdApps { rescan() } else { save(state) }
+        syncLoop()
         applied = true
         return refused == nil && persistenceError == nil
     }
@@ -150,8 +151,10 @@ public struct FocusChanges: Codable, Equatable, Sendable {
         for (name, ids) in pids.sorted(by: { $0.key < $1.key }) where !CallMode.hold(ids, app: name, owner: CallMode.focus, ledger: ledger).isEmpty {
             if !current.holding.contains(name) { current.holding.append(name) }
         }
-        state = current
-        save(state)
+        if current != state {
+            state = current
+            save(state)
+        }
     }
 
     /// The person brought an app to the front: it runs for the rest of this Focus.
@@ -164,16 +167,27 @@ public struct FocusChanges: Codable, Equatable, Sendable {
 
     /// Picks up apps opened during the Focus, and lets go of one the person switches to.
     public func start() {
-        guard loop == nil else { return }
-        loop = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(15))
-                self?.rescan()
-            }
-        }
+        guard observer == nil else { return }
+        syncLoop()
         observer = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
             let id = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
             MainActor.assumeIsolated { if let id { self?.letGo(id) } }
+        }
+    }
+
+    private func syncLoop() {
+        let needed = state?.filter.holdApps == true
+        if needed, loop == nil {
+            loop = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(15))
+                    guard let self, self.state?.filter.holdApps == true else { break }
+                    self.rescan()
+                }
+                self?.loop = nil
+            }
+        } else if !needed {
+            loop?.cancel(); loop = nil
         }
     }
 

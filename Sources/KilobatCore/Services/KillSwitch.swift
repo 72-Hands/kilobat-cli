@@ -86,7 +86,7 @@ public struct KillSwitchPolicy: Sendable, Equatable {
 
     // MARK: Who may connect
 
-    static let kilobat: Set<String> = ["co.seifi.kilobat", "co.seifi.kilobat.cli", "kilobat", "co.seifi.kilobat.lite"]
+    static let kilobat: Set<String> = ["co.seifi.kilobat", "co.seifi.kilobat.cli", "kilobat"]
 
     /// Signing identifier prefixes of VPN apps, their helpers and network extensions, as their developers ship them.
     public static let vpnIdentifiers = [
@@ -222,42 +222,101 @@ public struct KillSwitchPolicy: Sendable, Equatable {
         return String(decoding: name.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }
 
-    /// Fail closed if the kernel has an unscoped IPv6 default outside a tunnel, or if
-    /// the route table cannot be read. An interface may stay up while its routes change.
+    /// Fail closed if the kernel has an unscoped IPv6 default or global-unicast override outside a tunnel,
+    /// or if the route table cannot be read. Reject/blackhole routes do not leak; split-default routes
+    /// (`::/1` + `8000::/1` or `2000::/3`) on tunnel interfaces override a physical `::/0`.
     public static func ipv6Covered() -> Bool {
+        guard let routes = ipv6Routes() else { return false }
+        return ipv6Covered(routes: routes)
+    }
+
+    static func ipv6Routes() -> [(destination: [UInt8], prefix: Int, interface: String)]? {
         var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, AF_INET6, NET_RT_DUMP2, 0]
         let mibCount = UInt32(mib.count)
         var size = 0
-        guard sysctl(&mib, mibCount, nil, &size, nil, 0) == 0 else { return false }
-        if size == 0 { return true }
+        guard sysctl(&mib, mibCount, nil, &size, nil, 0) == 0 else { return nil }
+        if size == 0 { return [] }
         size += 4096
         var table = Data(count: size)
-        guard table.withUnsafeMutableBytes({ sysctl(&mib, mibCount, $0.baseAddress, &size, nil, 0) }) == 0 else { return false }
-        return table.withUnsafeBytes { bytes in
+        guard table.withUnsafeMutableBytes({ sysctl(&mib, mibCount, $0.baseAddress, &size, nil, 0) }) == 0 else { return nil }
+        return table.withUnsafeBytes { bytes -> [(destination: [UInt8], prefix: Int, interface: String)]? in
             var offset = 0
+            var routes: [(destination: [UInt8], prefix: Int, interface: String)] = []
             let headerSize = MemoryLayout<rt_msghdr2>.size
             while offset + headerSize <= size {
                 let header = bytes.loadUnaligned(fromByteOffset: offset, as: rt_msghdr2.self)
                 let end = offset + Int(header.rtm_msglen)
-                let destination = offset + headerSize
-                guard end > destination, end <= size else { return false }
-                if header.rtm_flags & (RTF_UP | RTF_IFSCOPE) == RTF_UP,
-                   header.rtm_addrs & RTA_DST != 0,
-                   destination + MemoryLayout<sockaddr_in6>.size <= end,
-                   bytes[destination + 1] == UInt8(AF_INET6) {
-                    let address = bytes.loadUnaligned(fromByteOffset: destination, as: sockaddr_in6.self)
-                    var ip = address.sin6_addr
-                    if withUnsafeBytes(of: &ip, { $0.allSatisfy { $0 == 0 } }) {
-                        var name = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
-                        guard if_indextoname(UInt32(header.rtm_index), &name) != nil else { return false }
-                        let interface = String(decoding: name.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
-                        if !["utun", "ipsec", "ppp", "tun", "tap"].contains(where: interface.hasPrefix) { return false }
-                    }
-                }
+                var cursor = offset + headerSize
+                guard end > cursor, end <= size else { return nil }
                 offset = end
+                guard header.rtm_flags & (RTF_UP | RTF_IFSCOPE | RTF_REJECT | RTF_BLACKHOLE) == RTF_UP,
+                      header.rtm_addrs & RTA_DST != 0 else { continue }
+                var destination: [UInt8]?, prefix: Int?
+                for field in 0..<Int(RTAX_MAX) where header.rtm_addrs & (1 << field) != 0 {
+                    guard cursor + 2 <= end else { return nil }
+                    let length = Int(bytes[cursor])
+                    guard cursor + length <= end else { return nil }
+                    if field == Int(RTAX_DST), length >= MemoryLayout<sockaddr_in6>.size, bytes[cursor + 1] == UInt8(AF_INET6) {
+                        let address = bytes.loadUnaligned(fromByteOffset: cursor, as: sockaddr_in6.self)
+                        var ip = address.sin6_addr
+                        destination = withUnsafeBytes(of: &ip) { Array($0) }
+                    }
+                    if field == Int(RTAX_NETMASK) {
+                        var mask = [UInt8](repeating: 0, count: 16)
+                        for i in 0..<16 where 8 + i < length { mask[i] = bytes[cursor + 8 + i] }
+                        guard let parsed = ipv6PrefixLength(mask) else { return nil }
+                        prefix = parsed
+                    }
+                    cursor += max(4, (length + 3) & ~3)
+                }
+                guard let destination else { continue }
+                let bits = prefix ?? ((header.rtm_flags & RTF_HOST) != 0 ? 128 : 0)
+                var name = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
+                guard if_indextoname(UInt32(header.rtm_index), &name) != nil else { return nil }
+                let interface = String(decoding: name.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                routes.append((destination, bits, interface))
             }
-            return offset == size
+            return offset == size ? routes : nil
         }
+    }
+
+    private static func ipv6PrefixLength(_ mask: [UInt8]) -> Int? {
+        var bits = 0, ended = false
+        for byte in mask {
+            if byte == 0xFF, !ended { bits += 8; continue }
+            for shift in stride(from: 7, through: 0, by: -1) {
+                let set = (byte & (1 << shift)) != 0
+                if set {
+                    if ended { return nil }
+                    bits += 1
+                } else { ended = true }
+            }
+        }
+        return bits
+    }
+
+    static func isTunnelInterface(_ interface: String) -> Bool {
+        ["utun", "ipsec", "ppp", "tun", "tap"].contains(where: interface.hasPrefix)
+    }
+
+    static func ipv6Covered(routes: [(destination: [UInt8], prefix: Int, interface: String)]) -> Bool {
+        let zero = [UInt8](repeating: 0, count: 16)
+        let upperHalf: [UInt8] = [0x80] + [UInt8](repeating: 0, count: 15)
+        let globalUnicast: [UInt8] = [0x20] + [UInt8](repeating: 0, count: 15)
+        func matches(_ route: (destination: [UInt8], prefix: Int, interface: String), _ target: [UInt8], _ prefix: Int) -> Bool {
+            route.prefix == prefix && route.destination == target
+        }
+        let defaults = routes.filter { matches($0, zero, 0) }
+        let lowHalf = routes.filter { matches($0, zero, 1) }
+        let highHalf = routes.filter { matches($0, upperHalf, 1) }
+        let global = routes.filter { matches($0, globalUnicast, 3) }
+        // Any unscoped non-tunnel route for ::/1, 8000::/1, or 2000::/3 leaks global IPv6 traffic outside the tunnel.
+        guard lowHalf.allSatisfy({ isTunnelInterface($0.interface) }),
+              highHalf.allSatisfy({ isTunnelInterface($0.interface) }),
+              global.allSatisfy({ isTunnelInterface($0.interface) }) else { return false }
+        if defaults.isEmpty || defaults.allSatisfy({ isTunnelInterface($0.interface) }) { return true }
+        // A physical ::/0 is overridden only when tunnel routes cover both halves (::/1 + 8000::/1) or global unicast (2000::/3).
+        return (!lowHalf.isEmpty && !highHalf.isEmpty) || !global.isEmpty
     }
 
     /// Whether an interface exists and is up, from the kernel's interface list.

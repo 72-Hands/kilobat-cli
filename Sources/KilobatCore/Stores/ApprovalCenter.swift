@@ -62,7 +62,7 @@ import Observation
     /// saves the rule unless the filter refused the answer.
     @discardableResult public func decide(_ approval: PendingApproval, allowed: Bool, scope: ApprovalAnswer.Scope? = nil) async -> Outcome {
         let app = approval.app
-        if requested == app { requested = nil }
+        if requested == app || requested == approval.id { requested = nil }
         guard let encoded = try? JSONEncoder().encode(ApprovalAnswer(approval, allowed: allowed, scope: scope)) else { return .unreachable }
         pending.removeAll { $0.id == approval.id }
         var reply = await call({ service, reply in service.decideApproval(encoded) { @Sendable decided in reply(Data([decided ? 1 : 0])) } })

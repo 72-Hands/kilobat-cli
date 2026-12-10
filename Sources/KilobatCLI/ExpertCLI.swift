@@ -93,6 +93,8 @@ import KilobatCore
             let path = await ExitPath.current(lookup: args.contains("--public"))
             if args.contains("--json") { print(String(decoding: try JSONSerialization.data(withJSONObject: exitJSON(path, lookedUp: args.contains("--public")), options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self)); return }
             print(path.summary + ".")
+            if let line = path.familyLine { print(line + (path.splitRoutes == true ? " (split routes)" : "")) }
+            if path.throughProxy, let via = path.via { print("Proxy: \(via)" + (path.fakeIP == true ? ", fake-IP range 198.18.0.0/15" : "") + ". Ping through it isn't a reading of the path.") }
             if !path.connected.isEmpty { print("Connected VPNs: " + path.connected.joined(separator: ", ")) }
             if let address = path.publicAddress { print("Public IP: \(address.address)" + (address.countryName.map { ", registered in \($0)" } ?? "")); print(ExitPath.registryNote) }
             else if args.contains("--public") { print("Cloudflare didn't say which address it saw.") }
@@ -183,7 +185,11 @@ import KilobatCore
                 "vpnName": path.vpnName ?? NSNull(), "vpnConnected": path.connected, "publicIP": address?.address ?? NSNull(),
                 "publicIPCountry": address?.country ?? NSNull(), "publicIPCountryName": address?.countryName ?? NSNull(),
                 "publicIPSource": lookedUp ? "Cloudflare (\(ExitPath.traceURL.absoluteString))" : NSNull(), "lookedUp": lookedUp,
-                "summary": path.summary, "note": lookedUp ? ExitPath.registryNote : "Read from this Mac's routes and VPN list; nothing was sent anywhere."]
+                "summary": path.summary, "note": lookedUp ? ExitPath.registryNote : "Read from this Mac's routes and VPN list; nothing was sent anywhere.",
+                "via": path.via ?? NSNull(), "proxy": path.throughProxy, "splitRoutes": path.splitRoutes ?? false, "fakeIP": path.fakeIP ?? false,
+                "ipv4": path.tunnel ? "tunnel" : path.interface == nil ? "none" : "direct", "ipv4Interface": path.interface ?? NSNull(),
+                "ipv6": path.ipv6Interface.map { TrafficRoute.tunnelInterface(Substring($0)) ? "tunnel" : "direct" } ?? "none", "ipv6Interface": path.ipv6Interface ?? NSNull(),
+                "owner": path.owner.map { ["process": $0.process, "app": $0.app ?? NSNull(), "proxy": $0.proxy] as [String: Any] } ?? NSNull()]
     }
 
     /// The neighbor cache with what Kilobat remembers about each device on this network: the names the user gave,

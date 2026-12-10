@@ -1,12 +1,12 @@
 import Foundation
+import os
 
 /// The maker registered for a MAC address's first three bytes (its OUI), from the IEEE's public MA-L registry packed
 /// into `oui.deflate` by script/build_oui.py. Looked up on this Mac. A private (locally administered) address has no
 /// maker, and without the table every lookup is nil.
 public final class DeviceVendors: @unchecked Sendable {
     public static let shared = DeviceVendors()
-    private let lock = NSLock()
-    private var loaded = false
+    private let loadState = OSAllocatedUnfairLock(initialState: false)
     private var packed: Data?
     private var prefixes: [UInt32] = []
     private var indexes: [UInt16] = []
@@ -55,11 +55,12 @@ public final class DeviceVendors: @unchecked Sendable {
     }
 
     private func load() {
-        lock.lock(); defer { lock.unlock() }
-        guard !loaded else { return }
-        loaded = true
-        let source = packed ?? GeoIP.resources.lazy.compactMap { try? Data(contentsOf: $0.appendingPathComponent("oui.deflate")) }.first
-        guard let source, let data = try? (source as NSData).decompressed(using: .zlib) as Data, let table = Self.unpack(data) else { return }
-        prefixes = table.prefixes; indexes = table.indexes; names = table.names
+        loadState.withLock { loaded in
+            guard !loaded else { return }
+            defer { loaded = true }
+            let source = packed ?? GeoIP.resources.lazy.compactMap { try? Data(contentsOf: $0.appendingPathComponent("oui.deflate")) }.first
+            guard let source, let data = try? (source as NSData).decompressed(using: .zlib) as Data, let table = Self.unpack(data) else { return }
+            prefixes = table.prefixes; indexes = table.indexes; names = table.names
+        }
     }
 }

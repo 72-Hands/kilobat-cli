@@ -69,42 +69,128 @@ public enum DomainPolicy {
     /// `blocked(_:address:app:domains:exceptions:)` gives for the same lists, without parsing every entry per flow.
     public struct Compiled: Sendable {
         enum Entry: Sendable { case range(AddressRange), domain(String, suffix: String) }
-        let domains: [(text: String, entry: Entry)]
-        let exceptions: [String: [Entry]]
+        struct IndexedRange: Sendable { let index: Int; let text: String; let range: AddressRange }
+        struct ExceptionSet: Sendable {
+            var domains: Set<String> = []
+            var ranges: [AddressRange] = []
+            var isEmpty: Bool { domains.isEmpty && ranges.isEmpty }
+        }
+        /// Normalized domain -> earliest (index, original text) in input order.
+        let domainIndex: [String: (index: Int, text: String)]
+        let ranges: [IndexedRange]
+        let exceptions: [String: ExceptionSet]
+
         public init(domains: [String] = [], exceptions: [String: [String]] = [:]) {
-            self.domains = domains.map { ($0, Self.entry($0)) }
-            self.exceptions = exceptions.mapValues { $0.map(Self.entry) }
+            var domainIndex: [String: (index: Int, text: String)] = [:]
+            domainIndex.reserveCapacity(domains.count)
+            var ranges: [IndexedRange] = []
+            for (idx, raw) in domains.enumerated() {
+                switch Self.entry(raw) {
+                case .range(let range):
+                    ranges.append(IndexedRange(index: idx, text: raw, range: range))
+                case .domain(let name, _):
+                    if !name.isEmpty, domainIndex[name] == nil {
+                        domainIndex[name] = (idx, raw)
+                    }
+                }
+            }
+            self.domainIndex = domainIndex
+            self.ranges = ranges
+            var compiledExceptions: [String: ExceptionSet] = [:]
+            compiledExceptions.reserveCapacity(exceptions.count)
+            for (app, list) in exceptions where !list.isEmpty {
+                var set = ExceptionSet()
+                for raw in list {
+                    switch Self.entry(raw) {
+                    case .range(let range): set.ranges.append(range)
+                    case .domain(let name, _): if !name.isEmpty { set.domains.insert(name) }
+                    }
+                }
+                if !set.isEmpty { compiledExceptions[app] = set }
+            }
+            self.exceptions = compiledExceptions
         }
         static func entry(_ text: String) -> Entry {
             if let range = AddressRange(text) { return .range(range) }
             var domain = text.lowercased()
             if domain.hasPrefix("*.") { domain.removeFirst(2) }
-            let name = domain.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            let name = Self.trimDots(domain)
             return .domain(name, suffix: "." + name)
         }
+        @inline(__always) private static func normalizeHost(_ host: String) -> String {
+            var s = host.lowercased()
+            if s.first == "." || s.last == "." { s = trimDots(s) }
+            return s
+        }
+        @inline(__always) private static func trimDots(_ s: String) -> String {
+            var start = s.startIndex, end = s.endIndex
+            while start < end && s[start] == "." { start = s.index(after: start) }
+            while end > start && s[s.index(before: end)] == "." { end = s.index(before: end) }
+            return start == s.startIndex && end == s.endIndex ? s : String(s[start..<end])
+        }
+        @inline(__always) private static func matchesDomainSet(_ name: String, in set: Set<String>) -> Bool {
+            guard !name.isEmpty else { return false }
+            if set.contains(name) { return true }
+            var cursor = name.startIndex
+            while let dot = name[cursor...].firstIndex(of: ".") {
+                let next = name.index(after: dot)
+                guard next < name.endIndex else { break }
+                if set.contains(String(name[next...])) { return true }
+                cursor = next
+            }
+            return false
+        }
         public func first(_ host: String?, address: String? = nil, app: String) -> String? {
-            let ip = address.flatMap(AddressRange.parse) ?? host.flatMap(AddressRange.parse)
-            let name = host.map { $0.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
-            func hit(_ entry: Entry) -> Bool {
-                switch entry {
-                case .range(let range): return ip.map(range.contains) ?? false
-                case .domain(let domain, let suffix): return name.map { !domain.isEmpty && ($0 == domain || $0.hasSuffix(suffix)) } ?? false
+            let hasDomains = !domainIndex.isEmpty
+            let hasRanges = !ranges.isEmpty
+            guard hasDomains || hasRanges else { return nil }
+            let appExceptions = exceptions[app]
+            let needsIP = hasRanges || (appExceptions?.ranges.isEmpty == false)
+            let ip = needsIP ? (address.flatMap(AddressRange.parse) ?? host.flatMap(AddressRange.parse)) : nil
+            let needsName = hasDomains || (appExceptions?.domains.isEmpty == false)
+            let name = needsName ? host.map(Self.normalizeHost) : nil
+            if let appExceptions {
+                if let name, !appExceptions.domains.isEmpty, Self.matchesDomainSet(name, in: appExceptions.domains) { return nil }
+                if let ip, !appExceptions.ranges.isEmpty, appExceptions.ranges.contains(where: { $0.contains(ip) }) { return nil }
+            }
+            var bestIndex = Int.max
+            var bestText: String?
+            if hasDomains, let name, !name.isEmpty {
+                if let hit = domainIndex[name], hit.index < bestIndex {
+                    bestIndex = hit.index; bestText = hit.text
+                }
+                var cursor = name.startIndex
+                while let dot = name[cursor...].firstIndex(of: ".") {
+                    let next = name.index(after: dot)
+                    guard next < name.endIndex else { break }
+                    if let hit = domainIndex[String(name[next...])], hit.index < bestIndex {
+                        bestIndex = hit.index; bestText = hit.text
+                    }
+                    cursor = next
                 }
             }
-            guard !(exceptions[app] ?? []).contains(where: hit) else { return nil }
-            return domains.first { hit($0.entry) }?.text
+            if hasRanges, let ip {
+                for item in ranges {
+                    if item.index >= bestIndex { break }
+                    if item.range.contains(ip) {
+                        bestIndex = item.index; bestText = item.text
+                        break
+                    }
+                }
+            }
+            return bestText
         }
         /// Whether the app has an exception covering this host or address ("despite the blocklist").
         public func excepts(_ host: String?, address: String? = nil, app: String) -> Bool {
-            guard let list = exceptions[app], !list.isEmpty else { return false }
-            let ip = address.flatMap(AddressRange.parse) ?? host.flatMap(AddressRange.parse)
-            let name = host.map { $0.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
-            return list.contains { entry in
-                switch entry {
-                case .range(let range): return ip.map(range.contains) ?? false
-                case .domain(let domain, let suffix): return name.map { !domain.isEmpty && ($0 == domain || $0.hasSuffix(suffix)) } ?? false
-                }
+            guard let appExceptions = exceptions[app] else { return false }
+            if !appExceptions.domains.isEmpty, let host {
+                let name = Self.normalizeHost(host)
+                if Self.matchesDomainSet(name, in: appExceptions.domains) { return true }
             }
+            if !appExceptions.ranges.isEmpty, let ip = address.flatMap(AddressRange.parse) ?? host.flatMap(AddressRange.parse) {
+                if appExceptions.ranges.contains(where: { $0.contains(ip) }) { return true }
+            }
+            return false
         }
     }
 }

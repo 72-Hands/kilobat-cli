@@ -60,6 +60,8 @@ public struct SavedSpeedTest: Codable, Identifiable, Sendable {
     public var scheduled: Bool? = nil
     /// The macOS version the test ran on, such as "27.2". Nil on tests saved before Kilobat recorded it.
     public var macOS: String? = nil
+    /// The way out: "direct" or the tunnel's name; nil when the test is from before Kilobat recorded it.
+    public var path: String? { result.context?.path }
 }
 @MainActor @Observable public final class NetworkJournal {
     public var events: [NetworkEvent] = []
@@ -159,8 +161,10 @@ public struct SavedSpeedTest: Codable, Identifiable, Sendable {
         }
         lastBSSID = sample.radio.bssid
         lastDate = date
-        let reachable = sample.internet.average != nil || secondary.average != nil || httpReachable == true
-        targetStatus = "1.1.1.1: \(sample.internet.average == nil ? "no ICMP reply" : "reachable") · 8.8.8.8: \(secondary.average == nil ? "no ICMP reply" : "reachable")" + (httpReachable.map { " · HTTPS: \($0 ? "reachable" : "failed")" } ?? "")
+        // Through a proxy's TUN, HTTPS decides: its own stack may answer ping for addresses it can't reach.
+        let reachable = sample.pingBypassed ? sample.reachability == .up : sample.internet.average != nil || secondary.average != nil || httpReachable == true
+        let nextTargetStatus = "1.1.1.1: \(sample.internet.average == nil ? "no ICMP reply" : "reachable") · 8.8.8.8: \(secondary.average == nil ? "no ICMP reply" : "reachable")" + (httpReachable.map { " · HTTPS: \($0 ? "reachable" : "failed")" } ?? "")
+        if targetStatus != nextTargetStatus { targetStatus = nextTargetStatus }
         if reachable {
             failures = 0; failureStart = nil; successes += 1
             if successes >= 2 { finish(at: date, reason: String(localized: "Recovered after two successful checks")) }
@@ -189,7 +193,8 @@ public struct SavedSpeedTest: Codable, Identifiable, Sendable {
         if !reachable, let open = events.lastIndex(where: { $0.end == nil }) {
             events[open].lastObserved = date
         }
-        let slow = sample.setupNetwork == nil && ((sample.internet.average ?? 0) > 150 || (sample.internet.lossPercent ?? 0) >= 5 || sample.activeRadioHealth == .poor)
+        // The line's own latency, and loss from the reading that answered: a target that never replies to ping isn't loss.
+        let slow = sample.setupNetwork == nil && ((sample.line?.average ?? 0) > 150 || (sample.measured.lossPercent ?? 0) >= 5 || sample.activeRadioHealth == .poor)
         degraded = slow ? degraded + 1 : 0
         if degraded == 3 { notify(String(localized: "Connection quality dropped"), String(localized: "Sustained latency, packet loss or weak Wi-Fi signal on \(sample.networkName).")) }
         events = Array(events.suffix(500))
@@ -207,13 +212,20 @@ public struct SavedSpeedTest: Codable, Identifiable, Sendable {
 
     /// The macOS versions this Mac has run, oldest first: the installer's log, filled in with what Kilobat saw.
     public var macOSTimeline: [MacOSRelease] {
-        previewTimeline ?? MacOSVersion.timeline(installed: installHistory, seen: macOSSeen)
+        if let previewTimeline { return previewTimeline }
+        if let cached = cachedTimeline, cached.seen == macOSSeen { return cached.timeline }
+        let built = MacOSVersion.timeline(installed: installHistory, seen: macOSSeen)
+        cachedTimeline = (macOSSeen, built)
+        return built
     }
+    @ObservationIgnored private var cachedTimeline: (seen: [MacOSRelease], timeline: [MacOSRelease])?
     @ObservationIgnored private lazy var installHistory = MacOSVersion.readInstallHistory()
 
     /// The latest upgrade in the last 30 days against the week before it, on `network` when it has checks both sides.
-    public func macOSComparison(network: String? = nil, now: Date = Date()) -> MacOSUpgradeComparison? {
-        MacOSUpgradeComparison.make(timeline: macOSTimeline, hourly: hourly, events: events, speedTests: speedTests, network: network, now: now)
+    /// `path` is the way out now ("mihomo (Kumo)"); the latest saved check's by default.
+    public func macOSComparison(network: String? = nil, path: String? = nil, now: Date = Date()) -> MacOSUpgradeComparison? {
+        // Through a tunnel now, only checks known to have taken the same way are compared.
+        MacOSUpgradeComparison.make(timeline: macOSTimeline, hourly: hourly, events: events, speedTests: speedTests, network: network, path: path ?? samples.last?.via, now: now)
     }
 
     /// The first check on a new macOS version records it, and an event in History. The very first sighting dates
@@ -227,6 +239,7 @@ public struct SavedSpeedTest: Codable, Identifiable, Sendable {
         } else {
             macOSSeen.append(MacOSRelease(version: version, date: date))
             installHistory = MacOSVersion.readInstallHistory()
+            cachedTimeline = nil
         }
         save(macOSSeen, "macos-versions.json")
         guard let previous else { return }
@@ -243,10 +256,25 @@ public struct SavedSpeedTest: Codable, Identifiable, Sendable {
     private func summarizeHours(before date: Date, calendar: Calendar = .current) {
         guard let current = calendar.dateInterval(of: .hour, for: date)?.start else { return }
         let done = hourly.last?.hour ?? .distantPast
-        let pending = samples.filter { sample in
-            guard let hour = calendar.dateInterval(of: .hour, for: sample.date)?.start else { return false }
-            return hour > done && hour < current
+        let doneEnd = done == .distantPast ? .distantPast : done.addingTimeInterval(3600)
+        var pending: [DiagnosticSnapshot] = []
+        var cachedStart = Date.distantFuture, cachedEnd = Date.distantPast
+        for sample in samples {
+            let d = sample.date
+            if d >= current { continue }
+            // Fast skip samples older than or within the already-summarized hour (leaving 1h DST cushion)
+            if done != .distantPast && d < done { continue }
+            let hour: Date
+            if d >= cachedStart && d < cachedEnd {
+                hour = cachedStart
+            } else {
+                guard let interval = calendar.dateInterval(of: .hour, for: d) else { continue }
+                cachedStart = interval.start; cachedEnd = interval.end
+                hour = interval.start
+            }
+            if hour > done && hour < current { pending.append(sample) }
         }
+        _ = doneEnd
         guard !pending.isEmpty else { return }
         let timeline = MacOSVersion.timeline(installed: [], seen: macOSSeen)
         hourly += HourlyCheck.summarize(pending, macOS: { MacOSVersion.version(at: $0, in: timeline) }, calendar: calendar)

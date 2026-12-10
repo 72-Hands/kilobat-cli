@@ -114,71 +114,164 @@ public struct Explanation: Sendable, Equatable, Codable {
 
 public final class Explainer: @unchecked Sendable {
     public static let shared = Explainer()
+    private struct Index {
+        let database: ExplainerDatabase
+        let processBySlug: [String: ExplainerProcess]
+        let hostBySlug: [String: ExplainerHost]
+        let processByID: [String: ExplainerProcess]
+        let processByName: [String: ExplainerProcess]
+        let processGlobAliases: [(pattern: NSRegularExpression, process: ExplainerProcess)]
+        let processPathExact: [String: ExplainerProcess]
+        let processPathPrefixes: [(prefix: String, process: ExplainerProcess)]
+        let processPathRegexes: [(regex: NSRegularExpression, process: ExplainerProcess)]
+        let processLowerNames: [(names: [String], process: ExplainerProcess)]
+        let exactHosts: [String: ExplainerHost]
+        /// Maps bare suffix domain without leading `*.` (e.g. "apple.com" for "*.apple.com") to the first matching entry.
+        let wildcardHosts: [String: ExplainerHost]
+
+        init(_ db: ExplainerDatabase) {
+            database = db
+            var pSlug: [String: ExplainerProcess] = [:]
+            var pID: [String: ExplainerProcess] = [:]
+            var pName: [String: ExplainerProcess] = [:]
+            var pGlobs: [(NSRegularExpression, ExplainerProcess)] = []
+            var pExact: [String: ExplainerProcess] = [:]
+            var pPrefixes: [(String, ExplainerProcess)] = []
+            var pRegexes: [(NSRegularExpression, ExplainerProcess)] = []
+            var pLower: [([String], ExplainerProcess)] = []
+            pSlug.reserveCapacity(db.processes.count)
+            pName.reserveCapacity(db.processes.count * 2)
+            let home = NSHomeDirectory()
+            for proc in db.processes {
+                if pSlug[proc.slug] == nil { pSlug[proc.slug] = proc }
+                for id in proc.ids {
+                    let lower = id.lowercased()
+                    if pID[lower] == nil { pID[lower] = proc }
+                }
+                var nonWildcardNames: [String] = [proc.name.lowercased()]
+                if pName[nonWildcardNames[0]] == nil { pName[nonWildcardNames[0]] = proc }
+                for alias in proc.aliases {
+                    let lower = alias.lowercased()
+                    if lower.contains("*") {
+                        let expr = "^" + NSRegularExpression.escapedPattern(for: lower).replacingOccurrences(of: #"\*"#, with: ".+") + "$"
+                        if let rx = try? NSRegularExpression(pattern: expr) { pGlobs.append((rx, proc)) }
+                    } else {
+                        nonWildcardNames.append(lower)
+                        if pName[lower] == nil { pName[lower] = proc }
+                    }
+                }
+                pLower.append((nonWildcardNames, proc))
+                for rawPath in proc.paths {
+                    let pattern = rawPath.hasPrefix("~/") ? home + rawPath.dropFirst(1) : rawPath
+                    if !pattern.contains("<") {
+                        if pExact[pattern] == nil { pExact[pattern] = proc }
+                        pPrefixes.append((pattern + "/", proc))
+                    } else {
+                        let expr = "^" + NSRegularExpression.escapedPattern(for: pattern).replacingOccurrences(of: #"<[^>]*>"#, with: "[^/]+", options: .regularExpression) + "$"
+                        if let rx = try? NSRegularExpression(pattern: expr) { pRegexes.append((rx, proc)) }
+                    }
+                }
+            }
+            processBySlug = pSlug; processByID = pID; processByName = pName
+            processGlobAliases = pGlobs; processPathExact = pExact
+            processPathPrefixes = pPrefixes; processPathRegexes = pRegexes
+            processLowerNames = pLower
+
+            var hSlug: [String: ExplainerHost] = [:]
+            var exactH: [String: ExplainerHost] = [:]
+            var wildH: [String: ExplainerHost] = [:]
+            hSlug.reserveCapacity(db.hosts.count)
+            exactH.reserveCapacity(db.hosts.count * 2)
+            wildH.reserveCapacity(db.hosts.count * 2)
+            for host in db.hosts {
+                if hSlug[host.slug] == nil { hSlug[host.slug] = host }
+                for pattern in host.match {
+                    if pattern.hasPrefix("*.") {
+                        let suffix = String(pattern.dropFirst(2))
+                        if !suffix.isEmpty && wildH[suffix] == nil { wildH[suffix] = host }
+                    } else {
+                        if exactH[pattern] == nil { exactH[pattern] = host }
+                    }
+                }
+            }
+            hostBySlug = hSlug; exactHosts = exactH; wildcardHosts = wildH
+        }
+    }
+
     private let lock = NSLock()
     private var loaded = false
     private var source: Data?
-    private var database: ExplainerDatabase?
+    private var cachedIndex: Index?
 
     /// The bundled database, or the installed app's when the CLI runs on its own (or the file KILOBAT_EXPLAINER names).
     public init() {}
     /// A database from its JSON, for tests.
     public init(json: Data) { source = json }
 
-    public var available: Bool { load() != nil }
-    public var processes: [ExplainerProcess] { load()?.processes ?? [] }
-    public var hosts: [ExplainerHost] { load()?.hosts ?? [] }
-    public var checked: String? { load()?.checked }
+    public var available: Bool { index() != nil }
+    public var processes: [ExplainerProcess] { index()?.database.processes ?? [] }
+    public var hosts: [ExplainerHost] { index()?.database.hosts ?? [] }
+    public var checked: String? { index()?.database.checked }
 
-    public func process(slug: String) -> ExplainerProcess? { processes.first { $0.slug == slug } }
-    public func host(slug: String) -> ExplainerHost? { hosts.first { $0.slug == slug } }
+    public func process(slug: String) -> ExplainerProcess? { index()?.processBySlug[slug] }
+    public func host(slug: String) -> ExplainerHost? { index()?.hostBySlug[slug] }
 
     /// The process entry for a running process: by its executable path first, then its signing identifier or bundle
     /// ID, then its name. A 15-character name, as nettop and Kilobat cut them, matches the one entry it begins.
     public func process(name: String? = nil, path: String? = nil, identifier: String? = nil) -> ExplainerProcess? {
-        let all = processes
+        guard let idx = index() else { return nil }
         if let path = path?.nilIfBlank {
-            if let hit = all.first(where: { $0.paths.contains { Self.pathMatches(pattern: $0, path: path) } }) { return hit }
+            if let hit = idx.processPathExact[path] { return hit }
+            if let hit = idx.processPathPrefixes.first(where: { path.hasPrefix($0.prefix) })?.process { return hit }
+            let range = NSRange(path.startIndex..., in: path)
+            if let hit = idx.processPathRegexes.first(where: { $0.regex.firstMatch(in: path, range: range) != nil })?.process { return hit }
         }
         if var id = identifier?.nilIfBlank {
-            if id.hasPrefix("process:") { id = String(id.dropFirst(8)); if let hit = byName(id, in: all) { return hit } }
+            if id.hasPrefix("process:") { id = String(id.dropFirst(8)); if let hit = byName(id, in: idx) { return hit } }
             let lower = id.lowercased()
-            if let hit = all.first(where: { $0.ids.contains { $0.lowercased() == lower } }) { return hit }
+            if let hit = idx.processByID[lower] { return hit }
             // Electron and Chromium helpers are signed as <app bundle ID>.helper.
-            if lower.hasSuffix(".helper"), !lower.hasPrefix("com.google.chrome") { return all.first { $0.slug == "electron-helpers" } }
+            if lower.hasSuffix(".helper"), !lower.hasPrefix("com.google.chrome") { return idx.processBySlug["electron-helpers"] }
         }
-        if let name = name?.nilIfBlank { return byName(name, in: all) }
-        if let path = path?.nilIfBlank { return byName((path as NSString).lastPathComponent, in: all) }
+        if let name = name?.nilIfBlank { return byName(name, in: idx) }
+        if let path = path?.nilIfBlank { return byName((path as NSString).lastPathComponent, in: idx) }
         return nil
     }
 
-    private func byName(_ raw: String, in all: [ExplainerProcess]) -> ExplainerProcess? {
+    private func byName(_ raw: String, in idx: Index) -> ExplainerProcess? {
         let name = raw.trimmingCharacters(in: .whitespaces)
         let lower = name.lowercased()
-        let names: (ExplainerProcess) -> [String] = { [$0.name] + $0.aliases.filter { !$0.contains("*") } }
-        if let hit = all.first(where: { names($0).contains { $0.lowercased() == lower } }) { return hit }
+        if let hit = idx.processByName[lower] { return hit }
         // nettop cuts names to 15 characters: "identityservice" is identityservicesd, when only one entry begins so.
         if name.count == 15 {
-            let begins = all.filter { names($0).contains { $0.lowercased().hasPrefix(lower) } }
-            if begins.count == 1 { return begins[0] }
+            var match: ExplainerProcess?
+            for entry in idx.processLowerNames {
+                if entry.names.contains(where: { $0.hasPrefix(lower) }) {
+                    if match != nil { match = nil; break }
+                    match = entry.process
+                }
+            }
+            if let match { return match }
         }
         // Name patterns such as "* Helper (Renderer)", for apps built on Electron.
-        return all.first { $0.aliases.contains { $0.contains("*") && Self.glob($0.lowercased(), lower) } }
+        let range = NSRange(lower.startIndex..., in: lower)
+        return idx.processGlobAliases.first { $0.pattern.firstMatch(in: lower, range: range) != nil }?.process
     }
 
     /// The host entry for a name: an exact name first, then the longest `*.suffix` the name is under.
     public func host(_ raw: String) -> ExplainerHost? {
         let name = Self.normalizedHost(raw)
-        guard !name.isEmpty else { return nil }
-        let all = hosts
-        if let hit = all.first(where: { $0.match.contains(name) }) { return hit }
-        var best: (ExplainerHost, Int)?
-        for entry in all {
-            for pattern in entry.match where pattern.hasPrefix("*.") {
-                let suffix = String(pattern.dropFirst(1))
-                if name.hasSuffix(suffix), name.count > suffix.count, suffix.count > (best?.1 ?? 0) { best = (entry, suffix.count) }
-            }
+        guard !name.isEmpty, let idx = index() else { return nil }
+        if let hit = idx.exactHosts[name] { return hit }
+        // Walk from the longest subdomain suffix to shortest: first match in wildcardHosts is guaranteed longest!
+        var cursor = name.startIndex
+        while let dot = name[cursor...].firstIndex(of: ".") {
+            let next = name.index(after: dot)
+            guard next < name.endIndex else { break }
+            if let hit = idx.wildcardHosts[String(name[next...])] { return hit }
+            cursor = next
         }
-        return best?.0
+        return nil
     }
 
     /// Everything Kilobat can say about a subject from this Mac: its entries, and the facts for the rest.
@@ -255,15 +348,18 @@ public final class Explainer: @unchecked Sendable {
         return text.range(of: expression, options: .regularExpression) != nil
     }
 
-    private func load() -> ExplainerDatabase? {
+    private func index() -> Index? {
+        if let cached = lock.withLock({ loaded ? cachedIndex : nil }) { return cached }
         lock.lock(); defer { lock.unlock() }
-        if loaded { return database }
+        if loaded { return cachedIndex }
         loaded = true
         // KILOBAT_EXPLAINER names a copy to use instead, for a CLI built from source (Assets/Explainer/explainer.json).
         let override = ProcessInfo.processInfo.environment["KILOBAT_EXPLAINER"].flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }
         let data = source ?? override ?? GeoIP.resources.lazy.compactMap { try? Data(contentsOf: $0.appendingPathComponent("explainer.json")) }.first
-        database = data.flatMap { try? JSONDecoder().decode(ExplainerDatabase.self, from: $0) }
-        return database
+        if let db = data.flatMap({ try? JSONDecoder().decode(ExplainerDatabase.self, from: $0) }) {
+            cachedIndex = Index(db)
+        }
+        return cachedIndex
     }
 }
 

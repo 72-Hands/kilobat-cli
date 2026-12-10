@@ -1,4 +1,4 @@
-import CoreWLAN
+@preconcurrency import CoreWLAN
 import Foundation
 
 public struct WiFiChoice: Identifiable, Sendable {
@@ -24,40 +24,63 @@ public struct WiFiChoices: Sendable {
     public let current: String?
     public let networks: [WiFiChoice]
 }
-/// CoreWLAN calls block. Keep both scans and association off the UI executor.
+/// CoreWLAN calls block. Keep both scans and association off the UI and Swift cooperative executors.
 public actor WiFiConnection {
+    private static let wlanQueue = DispatchQueue(label: "co.seifi.kilobat.corewlan", qos: .userInitiated)
     private var scanned: [String: CWNetwork] = [:]
+    private var scannedAt: Date?
     public init() {}
-    public func connection() throws -> WiFiChoices {
-        guard let interface = CWWiFiClient.shared().interface() else { throw WiFiError.unavailable }
-        return WiFiChoices(powered: interface.powerOn(), current: interface.ssid(), networks: [])
+    private struct WLANBox<T>: @unchecked Sendable { let value: T }
+    private nonisolated static func onWLAN<T>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        let boxed: WLANBox<T> = try await withCheckedThrowingContinuation { continuation in
+            wlanQueue.async {
+                do { continuation.resume(returning: WLANBox(value: try work())) }
+                catch { continuation.resume(throwing: error) }
+            }
+        }
+        return boxed.value
     }
-    public func scan() throws -> WiFiChoices {
-        guard let interface = CWWiFiClient.shared().interface() else { throw WiFiError.unavailable }
-        guard interface.powerOn() else { return WiFiChoices(powered: false, current: nil, networks: []) }
-        let known = Set(interface.configuration()?.networkProfiles.compactMap { ($0 as? CWNetworkProfile)?.ssid } ?? [])
-        let found = try interface.scanWaitingIfBusy()
-        var strongest: [String: CWNetwork] = [:]
-        for network in found {
-            guard let name = network.ssid, !name.isEmpty else { continue }
-            if network.rssiValue > (strongest[name]?.rssiValue ?? -999) { strongest[name] = network }
+    public func connection() async throws -> WiFiChoices {
+        try await Self.onWLAN {
+            guard let interface = CWWiFiClient.shared().interface() else { throw WiFiError.unavailable }
+            return WiFiChoices(powered: interface.powerOn(), current: interface.ssid(), networks: [])
+        }
+    }
+    public func scan() async throws -> WiFiChoices {
+        let powered: Bool = try await Self.onWLAN {
+            guard let interface = CWWiFiClient.shared().interface() else { throw WiFiError.unavailable }
+            return interface.powerOn()
+        }
+        guard powered else { return WiFiChoices(powered: false, current: nil, networks: []) }
+        let found = try await Self.scanAsync(ssid: nil)
+        let (strongest, choices, current) = try await Self.onWLAN { () -> ([String: CWNetwork], [WiFiChoice], String?) in
+            guard let interface = CWWiFiClient.shared().interface() else { throw WiFiError.unavailable }
+            let known = Set(interface.configuration()?.networkProfiles.compactMap { ($0 as? CWNetworkProfile)?.ssid } ?? [])
+            var strongest: [String: CWNetwork] = [:]
+            for network in found {
+                guard let name = network.ssid, !name.isEmpty else { continue }
+                if network.rssiValue > (strongest[name]?.rssiValue ?? -999) { strongest[name] = network }
+            }
+            let choices = strongest.map { name, network in
+                WiFiChoice(id: name, name: name, signal: network.rssiValue,
+                           band: network.wlanChannel?.channelBand == .band2GHz ? "2.4 GHz" : network.wlanChannel?.channelBand == .band5GHz ? "5 GHz" : "6 GHz",
+                           secured: !network.supportsSecurity(.none), enterprise: network.supportsSecurity(.enterprise),
+                           weakSecurity: (network.supportsSecurity(.WEP) || network.supportsSecurity(.wpaPersonal)) && !network.supportsSecurity(.wpa2Personal) && !network.supportsSecurity(.wpa3Personal), known: known.contains(name), bssid: network.bssid)
+            }.sorted { $0.signal != $1.signal ? $0.signal > $1.signal : $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            return (strongest, choices, interface.ssid())
         }
         scanned = strongest
-        let choices = strongest.map { name, network in
-            WiFiChoice(id: name, name: name, signal: network.rssiValue,
-                       band: network.wlanChannel?.channelBand == .band2GHz ? "2.4 GHz" : network.wlanChannel?.channelBand == .band5GHz ? "5 GHz" : "6 GHz",
-                       secured: !network.supportsSecurity(.none), enterprise: network.supportsSecurity(.enterprise),
-                       weakSecurity: (network.supportsSecurity(.WEP) || network.supportsSecurity(.wpaPersonal)) && !network.supportsSecurity(.wpa2Personal) && !network.supportsSecurity(.wpa3Personal), known: known.contains(name), bssid: network.bssid)
-        }.sorted { $0.signal != $1.signal ? $0.signal > $1.signal : $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        return WiFiChoices(powered: true, current: interface.ssid(), networks: choices)
+        scannedAt = Date()
+        return WiFiChoices(powered: true, current: current, networks: choices)
     }
-    public func join(_ id: String, password: String?) throws {
-        let (_, error) = joinRecording(id, password: password)
+    public func join(_ id: String, password: String?) async throws {
+        let (_, error) = await joinRecording(id, password: password)
         if let error { throw error }
     }
     /// Capture the evidence at the CoreWLAN call site, even when the first access point fails and the retry succeeds.
-    public func joinRecording(_ id: String, password: String?) -> (WiFiJoinAttempt, (any Error)?) {
+    public func joinRecording(_ id: String, password: String?) async -> (WiFiJoinAttempt, (any Error)?) {
         var attempt = WiFiJoinAttempt(name: id)
+        guard !Task.isCancelled else { return (attempt, CancellationError()) }
         func mark(_ stage: WiFiJoinAttempt.Stage, _ network: CWNetwork? = nil, error: NSError? = nil, actualBSSID: String? = nil) {
             let address = actualBSSID ?? network?.bssid
             let key = WiFiJoinAttempt.accessPoint(address)
@@ -67,15 +90,62 @@ public actor WiFiConnection {
         }
         let selected = scanned[id]
         mark(.seen, selected)
-        guard let interface = CWWiFiClient.shared().interface(), let selected else {
+        let hasInterface = (try? await Self.onWLAN { CWWiFiClient.shared().interface() != nil }) ?? false
+        guard hasInterface, let selected else {
             mark(.unavailable)
             return (attempt, WiFiError.rescan)
         }
         let ssid = selected.ssidData ?? Data(id.utf8)
         let security = Self.securityModes(selected)
+        let credential: String? = if let password { password } else {
+            (try? await Self.onWLAN {
+                var saved: NSString?
+                return CWKeychainFindWiFiPassword(.user, ssid, &saved) == 0 ? (saved as String?) : nil
+            }) ?? nil
+        }
+
+        func tryCandidate(_ candidate: CWNetwork) async -> (any Error)? {
+            guard !Task.isCancelled else { return CancellationError() }
+            mark(.joining, candidate)
+            do {
+                let actualBSSID = try await associate(to: candidate, password: credential, typed: password != nil)
+                // macOS can finish the join on another radio advertising this name.
+                mark(.joined, actualBSSID: actualBSSID)
+                return nil
+            } catch let failure as WiFiJoinError {
+                mark(.joinFailed, candidate, error: failure.underlying)
+                return failure
+            } catch {
+                mark(.unconfirmed, candidate)
+                return error
+            }
+        }
+
+        // Fast path: when the menu scan is fresh (<12s), associate directly with the cached CWNetwork
+        // instead of paying a redundant directed scan before every join. Only rescan on stale cache or transient retry.
+        let fresh = scannedAt.map { Date().timeIntervalSince($0) < 12 } ?? false
+        if fresh {
+            let firstFailure = await tryCandidate(selected)
+            guard let firstFailure else { return (attempt, nil) }
+            guard (firstFailure as? WiFiJoinError)?.transient == true, !Task.isCancelled else {
+                return (attempt, firstFailure)
+            }
+            if let rescanned = try? await Self.scanAsync(ssid: ssid) {
+                let candidates = rescanned
+                    .filter { $0.ssid == id && Self.securityModes($0) == security }
+                    .sorted { $0.rssiValue > $1.rssiValue }
+                if let address = selected.bssid,
+                   let alternate = candidates.first(where: { $0.bssid.map { $0 != address } == true }) {
+                    let retryFailure = await tryCandidate(alternate)
+                    return (attempt, retryFailure)
+                }
+            }
+            return (attempt, firstFailure)
+        }
+
         let candidates: [CWNetwork]
         do {
-            candidates = try interface.scanWaitingIfBusy(ssid: ssid)
+            candidates = try await Self.scanAsync(ssid: ssid)
                 .filter { $0.ssid == id && Self.securityModes($0) == security }
                 .sorted { $0.rssiValue > $1.rssiValue }
         } catch where WiFiScanBusy.matches(error) {
@@ -89,30 +159,10 @@ public actor WiFiConnection {
             mark(.unavailable)
             return (attempt, WiFiError.rescan)
         }
-        var credential = password
-        if credential == nil {
-            var saved: NSString?
-            if CWKeychainFindWiFiPassword(.user, ssid, &saved) == 0 { credential = saved as String? }
-        }
-        func tryCandidate(_ candidate: CWNetwork) -> (any Error)? {
-            mark(.joining, candidate)
-            do {
-                try associate(interface, to: candidate, password: credential, typed: password != nil)
-                // macOS can finish the join on another radio advertising this name.
-                mark(.joined, actualBSSID: interface.bssid())
-                return nil
-            } catch let failure as WiFiJoinError {
-                mark(.joinFailed, candidate, error: failure.underlying)
-                return failure
-            } catch {
-                mark(.unconfirmed, candidate)
-                return error
-            }
-        }
-        var failure = tryCandidate(network)
+        var failure = await tryCandidate(network)
         if (failure as? WiFiJoinError)?.transient == true, !Task.isCancelled, let address = network.bssid,
            let alternate = candidates.dropFirst().first(where: { $0.bssid.map { $0 != address } == true }) {
-            failure = tryCandidate(alternate)
+            failure = await tryCandidate(alternate)
         }
         return (attempt, failure)
     }
@@ -122,75 +172,120 @@ public actor WiFiConnection {
     }
     /// Joins `name` on `band`, the strongest access point there, with the password macOS saved: for moving a Mac
     /// from 2.4 GHz to the same router's 5 GHz, under the same name or another. macOS may roam back if 5 GHz is weak.
-    public func join(name: String, band: String) throws {
-        guard let interface = CWWiFiClient.shared().interface() else { throw WiFiError.unavailable }
-        let found = try interface.scanForNetworks(withSSID: nil).filter { $0.ssid == name && Self.band($0.wlanChannel?.channelBand) == band }
-        guard let network = found.max(by: { $0.rssiValue < $1.rssiValue }) else { throw WiFiError.rescan }
-        var credential: String?
-        if let ssid = network.ssidData {
-            var saved: NSString?
-            if CWKeychainFindWiFiPassword(.user, ssid, &saved) == 0 { credential = saved as String? }
+    public func join(name: String, band: String) async throws {
+        // Directed SSID scan first (~150-300ms vs 2-4s full-channel scan); fall back to full scan if needed.
+        var found = (try? await Self.scanAsync(ssid: Data(name.utf8)))?.filter { $0.ssid == name && Self.band($0.wlanChannel?.channelBand) == band } ?? []
+        if found.isEmpty {
+            found = try await Self.scanAsync(ssid: nil).filter { $0.ssid == name && Self.band($0.wlanChannel?.channelBand) == band }
         }
-        try associate(interface, to: network, password: credential, typed: false)
+        guard let network = found.max(by: { $0.rssiValue < $1.rssiValue }) else { throw WiFiError.rescan }
+        let credential: String? = (try? await Self.onWLAN {
+            guard let ssid = network.ssidData else { return nil }
+            var saved: NSString?
+            return CWKeychainFindWiFiPassword(.user, ssid, &saved) == 0 ? (saved as String?) : nil
+        }) ?? nil
+        _ = try await associate(to: network, password: credential, typed: false)
     }
     /// Joins `name` on whichever band is strongest, with the password macOS saved: back to the usual Wi-Fi after a
     /// printer's or camera's own network.
-    public func join(name: String) throws {
-        guard let interface = CWWiFiClient.shared().interface() else { throw WiFiError.unavailable }
-        let found = try interface.scanWaitingIfBusy().filter { $0.ssid == name }
-        guard let network = found.max(by: { $0.rssiValue < $1.rssiValue }) else { throw WiFiError.rescan }
-        var credential: String?
-        if let ssid = network.ssidData {
-            var saved: NSString?
-            if CWKeychainFindWiFiPassword(.user, ssid, &saved) == 0 { credential = saved as String? }
-        }
-        try associate(interface, to: network, password: credential, typed: false)
+    public func join(name: String) async throws {
+        try await join(name: name, password: nil)
     }
     /// Joins `name` on its strongest access point with `password`, or the one macOS saved when nil: a saved device's Wi-Fi.
-    public func join(name: String, password: String?) throws {
-        guard let interface = CWWiFiClient.shared().interface() else { throw WiFiError.unavailable }
-        let found = try interface.scanWaitingIfBusy().filter { $0.ssid == name }
-        guard let network = found.max(by: { $0.rssiValue < $1.rssiValue }) else { throw WiFiError.rescan }
-        var credential = password
-        if credential == nil, let ssid = network.ssidData {
-            var saved: NSString?
-            if CWKeychainFindWiFiPassword(.user, ssid, &saved) == 0 { credential = saved as String? }
+    public func join(name: String, password: String?) async throws {
+        var found = (try? await Self.scanAsync(ssid: Data(name.utf8)))?.filter { $0.ssid == name } ?? []
+        if found.isEmpty {
+            found = try await Self.scanAsync(ssid: nil).filter { $0.ssid == name }
         }
-        try associate(interface, to: network, password: credential, typed: password != nil)
+        guard let network = found.max(by: { $0.rssiValue < $1.rssiValue }) else { throw WiFiError.rescan }
+        let credential: String? = if let password { password } else {
+            (try? await Self.onWLAN {
+                guard let ssid = network.ssidData else { return nil }
+                var saved: NSString?
+                return CWKeychainFindWiFiPassword(.user, ssid, &saved) == 0 ? (saved as String?) : nil
+            }) ?? nil
+        }
+        _ = try await associate(to: network, password: credential, typed: password != nil)
+    }
+    /// Non-blocking scan with busy retry on the dedicated WLAN queue (never blocks Swift's cooperative pool).
+    private nonisolated static func scanAsync(ssid: Data?, attempts: Int = 5) async throws -> Set<CWNetwork> {
+        for attempt in 1...attempts {
+            do {
+                return try await onWLAN {
+                    guard let interface = CWWiFiClient.shared().interface() else { throw WiFiError.unavailable }
+                    return try interface.scanForNetworks(withSSID: ssid)
+                }
+            } catch where WiFiScanBusy.matches(error) {
+                if attempt == attempts { throw WiFiScanBusy() }
+                try await Task.sleep(for: .milliseconds(350))
+            }
+        }
+        throw WiFiScanBusy()
     }
     /// CoreWLAN can fail an association with a transient error (`tmpErr`, a timeout) while macOS is still switching
-    /// networks, then join anyway a moment later. Give it a few seconds before calling it a failure, and say what
-    /// went wrong in plain words rather than CoreWLAN's code.
-    private func associate(_ interface: CWInterface, to network: CWNetwork, password: String?, typed: Bool) throws {
+    /// networks, then join anyway a moment later. Fast-fail on non-transient errors (e.g. wrong password) instead of
+    /// sleeping 6 seconds, and poll asynchronously at 120ms granularity off the cooperative thread pool.
+    private func associate(to network: CWNetwork, password: String?, typed: Bool) async throws -> String? {
         let name = network.ssid
-        do { try interface.associate(to: network, password: password) } catch {
-            for _ in 0..<12 {
-                if name != nil, interface.ssid() == name { return }
-                Thread.sleep(forTimeInterval: 0.5)
+        let secured = !network.supportsSecurity(.none)
+        let assocError: (any Error)? = try await Self.onWLAN {
+            guard let interface = CWWiFiClient.shared().interface() else { throw WiFiError.unavailable }
+            do {
+                try interface.associate(to: network, password: password)
+                return nil
+            } catch {
+                return error
             }
-            throw WiFiJoinError(name: name ?? "", underlying: error as NSError, secured: !network.supportsSecurity(.none), hadPassword: password != nil, typed: typed)
         }
-        for _ in 0..<6 {
-            if name != nil, interface.ssid() == name { return }
-            Thread.sleep(forTimeInterval: 0.5)
+        if let assocError {
+            let joinError = WiFiJoinError(name: name ?? "", underlying: assocError as NSError, secured: secured, hadPassword: password != nil, typed: typed)
+            // Check once immediately; non-transient errors (like wrong password) fail right away without a 6s sleep.
+            if let bssid = await Self.confirmSSID(name) { return bssid }
+            guard joinError.transient else { throw joinError }
+            for _ in 0..<30 {
+                if Task.isCancelled { break }
+                try? await Task.sleep(for: .milliseconds(150))
+                if let bssid = await Self.confirmSSID(name) { return bssid }
+            }
+            throw joinError
+        }
+        if let bssid = await Self.confirmSSID(name) { return bssid }
+        for _ in 0..<25 {
+            if Task.isCancelled { break }
+            try? await Task.sleep(for: .milliseconds(120))
+            if let bssid = await Self.confirmSSID(name) { return bssid }
         }
         throw WiFiError.notConnected
+    }
+    private nonisolated static func confirmSSID(_ name: String?) async -> String? {
+        guard let name else { return nil }
+        return (try? await onWLAN { () -> String? in
+            guard let interface = CWWiFiClient.shared().interface(), interface.ssid() == name else { return nil }
+            return interface.bssid() ?? ""
+        }) ?? nil
     }
     static func band(_ band: CWChannelBand?) -> String {
         switch band { case .band2GHz: "2.4 GHz"; case .band5GHz: "5 GHz"; case .band6GHz: "6 GHz"; default: "Unknown" }
     }
-    public func disconnect() throws {
-        guard let interface = CWWiFiClient.shared().interface() else { throw WiFiError.unavailable }
-        interface.disassociate()
-        guard interface.ssid() == nil else { throw WiFiError.notDisconnected }
+    public func disconnect() async throws {
+        try await Self.onWLAN {
+            guard let interface = CWWiFiClient.shared().interface() else { throw WiFiError.unavailable }
+            interface.disassociate()
+            guard interface.ssid() == nil else { throw WiFiError.notDisconnected }
+        }
     }
     public func forget(_ name: String) async throws {
-        guard let interface = CWWiFiClient.shared().interface()?.interfaceName else { throw WiFiError.unavailable }
+        let interface: String = try await Self.onWLAN {
+            guard let name = CWWiFiClient.shared().interface()?.interfaceName else { throw WiFiError.unavailable }
+            return name
+        }
         try await NetworkTools.forgetWiFi(name, interface: interface)
     }
-    public func power(_ on: Bool) throws {
-        guard let interface = CWWiFiClient.shared().interface() else { throw WiFiError.unavailable }
-        try interface.setPower(on)
+    public func power(_ on: Bool) async throws {
+        try await Self.onWLAN {
+            guard let interface = CWWiFiClient.shared().interface() else { throw WiFiError.unavailable }
+            try interface.setPower(on)
+        }
     }
 }
 /// macOS turns a scan away with EBUSY while another one is running on the radio: its own Wi-Fi menu's, Location

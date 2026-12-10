@@ -1,15 +1,25 @@
 import Foundation
 import CryptoKit
 import CoreFoundation
+import os
 
 public enum TeamsJSON {
+    private static let isoLock = NSLock()
+    private nonisolated(unsafe) static let isoFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f
+    }()
+    private nonisolated(unsafe) static let isoWhole: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime]; return f
+    }()
+    private static func parseISO8601(_ text: String) -> Date? {
+        isoLock.lock(); defer { isoLock.unlock() }
+        return isoFractional.date(from: text) ?? isoWhole.date(from: text)
+    }
+
     public static func encoder() -> JSONEncoder { let e = JSONEncoder(); e.keyEncodingStrategy = .convertToSnakeCase; e.dateEncodingStrategy = .iso8601; e.outputFormatting = [.sortedKeys]; return e }
     public static func decoder() -> JSONDecoder { let d = JSONDecoder(); d.keyDecodingStrategy = .convertFromSnakeCase; d.dateDecodingStrategy = .custom { decoder in
         let text = try decoder.singleValueContainer().decode(String.self)
-        let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: text) { return date }
-        formatter.formatOptions = [.withInternetDateTime]
-        if let date = formatter.date(from: text) { return date }
+        if let date = parseISO8601(text) { return date }
         throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Invalid ISO8601 date"))
     }; return d }
     public static func base64url(_ string: String) -> Data? { let s = string.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/"); return Data(base64Encoded: s + String(repeating: "=", count: (4 - s.count % 4) % 4)) }
@@ -110,16 +120,47 @@ public struct TeamsBlockRule: Codable, Sendable, Equatable { public var kind: St
 public struct TeamsPreset: Codable, Sendable, Equatable { public var id: String; public var name: String; public var rules: [TeamsBlockRule] }
 public struct TeamsLockedSettings: Codable, Sendable, Equatable { public var blockRules: [TeamsBlockRule]? }
 public enum TeamsRuleEnforcement {
+    private struct CacheState {
+        var token: String?
+        var forced: [String] = []
+        var policyData: Data?
+        var selectedPreset: String?
+        var blocked: [String] = []
+        var blockedSet: Set<String> = []
+    }
+    private static let cache = OSAllocatedUnfairLock<CacheState>(initialState: CacheState())
     /// Shared by app, CLI and filter configuration generation. Unknown rule kinds never become arbitrary actions.
     public static func blockedApps(defaults: UserDefaults = .standard) -> [String] {
-        guard TeamsManagedPreferences.string("TeamToken", defaults: defaults) != nil else { return [] }
-        let forced = defaults.objectIsForced(forKey: "TeamsBlockedBundleIDs") ? defaults.stringArray(forKey: "TeamsBlockedBundleIDs") ?? [] : []
-        // Server presets are an optional employee choice; only MDM forced preferences are a lock authority.
-        let data = defaults.data(forKey: "teams.appliedPolicy")
-        let policy = data.flatMap { try? TeamsJSON.decoder().decode(TeamsPolicy.self, from: $0) }
-        let selected = defaults.string(forKey: "teams.selectedPreset")
-        let presetRules = policy?.presets?.first(where: { $0.id == selected })?.rules ?? []
-        return Array(Set(forced + presetRules.filter { $0.kind == "block_app" }.map(\.bundleId))).filter { $0.count <= 255 && $0.contains(".") }
+        resolve(defaults: defaults).blocked
+    }
 
+    /// O(1) membership check variant of `blockedApps(defaults:)`.
+    public static func blockedAppSet(defaults: UserDefaults = .standard) -> Set<String> {
+        resolve(defaults: defaults).blockedSet
+    }
+
+    private static func resolve(defaults: UserDefaults) -> (blocked: [String], blockedSet: Set<String>) {
+        guard let token = TeamsManagedPreferences.string("TeamToken", defaults: defaults) else { return ([], []) }
+        let forced = defaults.objectIsForced(forKey: "TeamsBlockedBundleIDs") ? defaults.stringArray(forKey: "TeamsBlockedBundleIDs") ?? [] : []
+        let data = defaults.data(forKey: "teams.appliedPolicy")
+        let selected = defaults.string(forKey: "teams.selectedPreset")
+        if defaults === UserDefaults.standard,
+           let hit = cache.withLock({ state -> ([String], Set<String>)? in
+               guard state.token == token, state.forced == forced, state.policyData == data, state.selectedPreset == selected else { return nil }
+               return (state.blocked, state.blockedSet)
+           }) {
+            return hit
+        }
+        // Server presets are an optional employee choice; only MDM forced preferences are a lock authority.
+        let policy = data.flatMap { try? TeamsJSON.decoder().decode(TeamsPolicy.self, from: $0) }
+        let presetRules = policy?.presets?.first(where: { $0.id == selected })?.rules ?? []
+        let set = Set((forced + presetRules.filter { $0.kind == "block_app" }.map(\.bundleId)).filter { $0.count <= 255 && $0.contains(".") })
+        let list = Array(set)
+        if defaults === UserDefaults.standard {
+            cache.withLock {
+                $0 = CacheState(token: token, forced: forced, policyData: data, selectedPreset: selected, blocked: list, blockedSet: set)
+            }
+        }
+        return (list, set)
     }
 }

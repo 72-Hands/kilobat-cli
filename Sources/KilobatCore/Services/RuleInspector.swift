@@ -126,9 +126,10 @@ public struct RuleInspector: @unchecked Sendable {
         if context.handBlocked.isEmpty { context.handBlocked = Set(preferences.blockedHosts ?? []) }
         if preferences.profile == .travel, metered, preferences.autoHotspot { context.autoTravel = true }
         if preferences.focusPausesUpdaters == true { context.focusPausesUpdaters = true }
-        self.init(policy: FilterPolicy(FilterController.policy(preferences, budgetReached: budgetReached, quotaReached: quotaReached, metered: metered,
-                                                              killSwitch: killSwitch, protection: protection)),
-                  index: index, context: context)
+        var resolved = FilterPolicy(FilterController.policy(preferences, budgetReached: budgetReached, quotaReached: quotaReached, metered: metered,
+                                                            killSwitch: killSwitch, protection: protection))
+        resolved.resolveRequiredVPN(live: killSwitch)
+        self.init(policy: resolved, index: index, context: context)
     }
 
     /// The trace alone, for callers that keep it compact (a log row) and explain it later with `explain`.
@@ -309,11 +310,11 @@ public struct RuleInspector: @unchecked Sendable {
             case .callMode?:
                 return (String(localized: "Call mode", comment: "Rule inspector source"),
                         String(localized: "\(name) is held while you’re on a call", comment: "Rule inspector"),
-                        RuleChange(.callMode, String(localized: "Settings › Calls, streaming & Awake › Call mode", comment: "Rule inspector: where to change it")))
+                        RuleChange(.callMode, String(localized: "Settings › Calls, games & streaming › Call mode", comment: "Rule inspector: where to change it")))
             case .stream?:
                 return (String(localized: "Going live", comment: "Rule inspector source: holds while streaming"),
                         String(localized: "\(name) is held while you stream", comment: "Rule inspector"),
-                        RuleChange(.stream, String(localized: "Settings › Calls, streaming & Awake › Streaming", comment: "Rule inspector: where to change it")))
+                        RuleChange(.stream, String(localized: "Settings › Calls, games & streaming › Streaming", comment: "Rule inspector: where to change it")))
             case nil:
                 return (String(localized: "Timed rule", comment: "Rule inspector source"),
                         rule.allowed ? String(localized: "\(name) is allowed until \(time(rule.expires))", comment: "Rule inspector")
@@ -323,11 +324,11 @@ public struct RuleInspector: @unchecked Sendable {
         case .budget:
             return (String(localized: "Data budget", comment: "Rule inspector source"),
                     String(localized: "this network’s data budget is used up, which stops new connections", comment: "Rule inspector"),
-                    RuleChange(.budget, String(localized: "Settings › Data & budgets", comment: "Rule inspector: where to change it"), command: "kilobat limit"))
+                    RuleChange(.budget, String(localized: "Settings › Networks", comment: "Rule inspector: where to change it"), command: "kilobat limit"))
         case .quota(let key):
             return (String(localized: "App limit", comment: "Rule inspector source"),
                     String(localized: "\(context.name(key)) used up its data limit for now", comment: "Rule inspector"),
-                    RuleChange(.quotas, String(localized: "Settings › Data & budgets › App limits", comment: "Rule inspector: where to change it"), command: "kilobat quota \(key) --remove"))
+                    RuleChange(.quotas, String(localized: "Settings › Networks › All networks › App limits", comment: "Rule inspector: where to change it"), command: "kilobat quota \(key) --remove"))
         case .updaterPaused(let helper):
             let text = context.focusPausesUpdaters && !context.metered
                 ? String(localized: "\(helper) is an updater, paused while your Focus is on", comment: "Rule inspector")

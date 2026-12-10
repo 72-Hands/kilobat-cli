@@ -22,8 +22,38 @@ public extension TrafficStore {
     }
 
     func packStatus(_ pack: DataPack, now: Date = Date()) -> DataPackStatus {
-        DataPacks.status(pack, packs: dataPacks, usage: allowanceUsage, names: { self.networkName(of: $0) },
-                         pending: networkKey == "unknown" ? nil : (networkKey, pendingBytes), now: now)
+        observeAllowanceUsage()
+        access(keyPath: \.preferences)
+        access(keyPath: \.networkName)
+        access(keyPath: \.networkSessions)
+        let calendar = Calendar.current
+        let countsFrom = pack.countsFrom(calendar: calendar)
+        let upper = min(now, pack.finish)
+        let windowStart = max(now.addingTimeInterval(-DataPacks.paceDays * 86_400), pack.start)
+        let recentLower = windowStart == pack.start ? countsFrom : max(windowStart, countsFrom)
+        let base: PackBaseCache
+        if let cached = cachedPackBase[pack.id],
+           cached.pack == pack, cached.countsFrom == countsFrom, cached.upper > countsFrom,
+           upper >= cached.upper, upper <= cached.nextAfterUpper,
+           recentLower > cached.prevBeforeRecent, recentLower <= cached.firstInRecent {
+            base = cached
+        } else {
+            let computed = DataPacks.baseTotalsSorted(pack, packs: dataPacks, usage: sortedAllowanceUsage(),
+                                                      names: { self.networkName(of: $0) }, now: now, calendar: calendar)
+            base = PackBaseCache(pack: pack, countsFrom: countsFrom, mac: computed.mac, since: computed.since, recent: computed.recent,
+                                 upper: upper, nextAfterUpper: computed.nextAfterUpper,
+                                 prevBeforeRecent: computed.prevBeforeRecent, firstInRecent: computed.firstInRecent)
+            cachedPackBase[pack.id] = base
+        }
+        var mac = base.mac, since = base.since, recent = base.recent
+        let pending = pendingBytes
+        if pending > 0, networkKey != "unknown", now <= pack.finish, upper > countsFrom,
+           DataPacks.ownsPending(pack, key: networkKey, name: networkName, at: now, packs: dataPacks, calendar: calendar) {
+            if now >= countsFrom { mac += pending }
+            if let correction = pack.correction, now >= max(correction.after, countsFrom) { since += pending }
+            if now >= recentLower { recent += pending }
+        }
+        return DataPacks.buildStatus(pack, mac: mac, since: since, recent: recent, now: now, calendar: calendar)
     }
 
     /// Every pack's status, running and upcoming first, then the newest finished ones.

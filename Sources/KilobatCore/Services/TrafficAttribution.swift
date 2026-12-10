@@ -31,20 +31,23 @@ enum TrafficAttribution {
                      physical: (String) -> Bool, coreDeviceLink: ByteCount? = nil) -> ProcessFlow? {
         // A process that has since exited has no start time; one with a start time where the last sample had none is new.
         let same = previous.map { $0.traffic.process == process.process && (started == nil || $0.started == started) } ?? false
-        let old: [String: ConnectionTraffic]
         var flow = ProcessFlow()
         if same, let previous {
             let before = previous.traffic
             flow.total = ByteCount(received: process.received >= before.received ? process.received - before.received : 0,
                                    sent: process.sent >= before.sent ? process.sent - before.sent : 0)
-            old = merged(before.connections)
         } else if let started, started > lastSample {
             flow.total = ByteCount(received: process.received, sent: process.sent)
-            old = [:]
         } else { return nil }
         let limit = ceiling * max(1, elapsed)
         if Double(flow.total.received) > limit { flow.total.received = 0 }
         if Double(flow.total.sent) > limit { flow.total.sent = 0 }
+        // Fast path: ~90% of processes moved 0 bytes since the last sample; skip building both connection dictionaries!
+        if flow.total.total == 0 { return flow }
+        // Even when bytes moved, skip merging dictionaries if no connection is non-internet (unless CoreDevice corroboration is needed).
+        let needsConnections = coreDeviceLink != nil || process.connections.contains(where: { $0.route != .internet })
+        guard needsConnections else { return flow }
+        let old: [String: ConnectionTraffic] = (same ? previous.map { merged($0.traffic.connections) } : nil) ?? [:]
         var direct = ByteCount()
         for (id, connection) in merged(process.connections) {
             if connection.route == .internet && coreDeviceLink == nil { continue }

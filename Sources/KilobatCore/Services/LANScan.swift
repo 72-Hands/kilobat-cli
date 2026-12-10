@@ -15,12 +15,17 @@ public enum LANScan {
         public let router: String?
     }
 
+    private static let sweepQueue = DispatchQueue(label: "co.seifi.kilobat.lan-sweep", qos: .utility, attributes: .concurrent)
+
     /// Sweeps when asked, reads the neighbour cache on the router's interface (`interface` when the cache doesn't have
     /// the router yet), and names the devices `known` doesn't contain. With `described`, it also browses Bonjour and
     /// asks UPnP who is there, fetching the UPnP descriptions of devices not in `described` (eight at most).
     /// `widest` is the widest block swept around this Mac, as a prefix length: 24 for the usual look, down to
     /// `widestSweep` when the person asks for the whole network.
     public static func run(gateway: String?, interface fallback: String?, sweep: Bool, widest: Int = 24, known: Set<String>, described: Set<String>? = nil) async -> Result {
+        // Start Bonjour and SSDP discovery immediately so their 2-3s listen windows overlap with the ARP sweep and settle.
+        async let announced: [BonjourService] = described == nil ? [] : BonjourBrowse.run()
+        async let replies: [SSDPDiscovery.Reply] = described == nil ? [] : SSDPDiscovery.search()
         var rows = await ExpertTools.devices()
         guard let interface = gateway.flatMap({ gateway in rows.first { $0.address == gateway }?.interface }) ?? fallback else { return Result(rows: rows, sightings: [], router: nil) }
         if sweep, let subnet = subnet(interface: interface) {
@@ -30,19 +35,24 @@ public enum LANScan {
         }
         var sightings = sightings(rows, interface: interface, own: ownMACs())
         let router = gateway.flatMap { gateway in rows.first { $0.address == gateway }.flatMap { MACAddress.normalized($0.mac) } }
-        let unnamed = sightings.indices.filter { !known.contains(sightings[$0].mac) }.prefix(12)
-        async let announced: [BonjourService] = described == nil ? [] : BonjourBrowse.run()
-        async let replies: [SSDPDiscovery.Reply] = described == nil ? [] : SSDPDiscovery.search()
+        let unnamed = Array(sightings.indices.filter { !known.contains(sightings[$0].mac) }.prefix(12))
+        // Resolve up to 4 hostnames at a time with bounded concurrency instead of artificial sleep staggers.
         await withTaskGroup(of: (Int, String?).self) { group in
-            for (offset, index) in unnamed.enumerated() {
+            var next = 0
+            let concurrency = min(4, unnamed.count)
+            while next < concurrency {
+                let index = unnamed[next]; next += 1
                 let address = sightings[index].address
-                group.addTask {
-                    // A few at a time, so a new router's whole household doesn't start dozens of lookups at once.
-                    try? await Task.sleep(for: .milliseconds(250 * (offset / 4)))
-                    return (index, await hostname(for: address, router: gateway))
+                group.addTask { (index, await hostname(for: address, router: gateway)) }
+            }
+            while let (index, name) = await group.next() {
+                sightings[index].hostname = name
+                if next < unnamed.count {
+                    let nextIndex = unnamed[next]; next += 1
+                    let address = sightings[nextIndex].address
+                    group.addTask { (nextIndex, await hostname(for: address, router: gateway)) }
                 }
             }
-            for await (index, name) in group { sightings[index].hostname = name }
         }
         if let described {
             let services = BonjourBrowse.byAddress(await announced), ssdp = await replies
@@ -136,21 +146,24 @@ public enum LANScan {
         }
     }
 
-    /// One empty datagram to each address's discard port, about 4 ms apart.
+    /// One empty datagram to each address's discard port, about 4 ms apart, off the Swift cooperative thread pool.
     static func touch(_ hosts: [String]) async {
-        await Task.detached(priority: .utility) {
-            let descriptor = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-            guard descriptor >= 0 else { return }
-            defer { close(descriptor) }
-            for host in hosts {
-                var address = sockaddr_in(); address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); address.sin_family = sa_family_t(AF_INET); address.sin_port = UInt16(9).bigEndian
-                guard inet_pton(AF_INET, host, &address.sin_addr) == 1 else { continue }
-                _ = withUnsafePointer(to: &address) { pointer in
-                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(descriptor, nil, 0, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        await withCheckedContinuation { continuation in
+            sweepQueue.async {
+                let descriptor = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+                guard descriptor >= 0 else { continuation.resume(); return }
+                defer { close(descriptor) }
+                for host in hosts {
+                    var address = sockaddr_in(); address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); address.sin_family = sa_family_t(AF_INET); address.sin_port = UInt16(9).bigEndian
+                    guard inet_pton(AF_INET, host, &address.sin_addr) == 1 else { continue }
+                    _ = withUnsafePointer(to: &address) { pointer in
+                        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(descriptor, nil, 0, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+                    }
+                    usleep(4000)
                 }
-                usleep(4000)
+                continuation.resume()
             }
-        }.value
+        }
     }
 
     /// This Mac's own hardware addresses, which the cache lists as permanent entries.
@@ -173,12 +186,15 @@ public enum LANScan {
     }
 
     /// The name a device goes by: the router's DNS name for its lease, else its Bonjour name. Asks the router and
-    /// the local network's multicast DNS only, never the DNS servers beyond them.
+    /// the local network's multicast DNS concurrently, never the DNS servers beyond them.
     public static func hostname(for address: String, router: String?) async -> String? {
         guard ExpertTools.validHost(address) else { return nil }
-        if let router, ExpertTools.validHost(router),
-           let name = DeviceNames.readable(await dig(["-x", address, "@" + router, "+short", "+time=1", "+tries=1"])) { return name }
-        return DeviceNames.readable(await dig(["-x", address, "-p", "5353", "@224.0.0.251", "+short", "+time=1", "+tries=1"]))
+        let validRouter = router.flatMap { ExpertTools.validHost($0) ? $0 : nil }
+        async let routerName: String? = validRouter != nil
+            ? DeviceNames.readable(await dig(["-x", address, "@" + validRouter!, "+short", "+time=1", "+tries=1"])) : nil
+        async let mdnsName: String? = DeviceNames.readable(await dig(["-x", address, "-p", "5353", "@224.0.0.251", "+short", "+time=1", "+tries=1"]))
+        if let name = await routerName { return name }
+        return await mdnsName
     }
 
     private static func dig(_ arguments: [String]) async -> String? {

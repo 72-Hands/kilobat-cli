@@ -319,6 +319,61 @@ import Testing
         #expect(traffic.history.first?.ended == "Went quiet" && traffic.history.first?.end == busy)
     }
 
+    @Test func catalogRecognisesVersionedClaudeAndAntigravity() {
+        var nativeClaude = AppTraffic(id: "process:2.1.328", name: "2.1.328", processIDs: [801])
+        nativeClaude.executablePath = "/Users/me/.local/share/claude/versions/2.1.328"
+        #expect(AgentCatalog.agent(for: nativeClaude) == "Claude Code")
+
+        var agy = AppTraffic(id: "process:antigravity", name: "antigravity", processIDs: [802])
+        agy.executablePath = "/Users/me/.t3/tools/antigravity-acp/darwin-arm64/versions/abc/antigravity"
+        #expect(AgentCatalog.agent(for: agy) == "Antigravity")
+
+        // Desktop host apps stay excluded from CLI agent keep-awake.
+        var t3 = AppTraffic(id: "owner:/Applications/T3 Code (Beta).app", name: "T3 Code (Beta)", processIDs: [803])
+        t3.bundlePath = "/Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta)"
+        #expect(AgentCatalog.agent(for: t3) == nil)
+    }
+
+    @Test func cpuWorkStartsAndHoldsAnUnhookedAgentBehindAProxy() {
+        let processes = FakeProcesses()
+        // An Antigravity agent (730) inside T3 Code whose network traffic is hidden behind a local proxy,
+        // plus an idle second instance (731) and a child tool process (732).
+        processes.children = [730: [732]]; processes.alive = [730, 731, 732]
+        let sessions = store(quietMinutes: 3, processes: processes), start = Date()
+        sessions.keepAwakeForAgents = true
+        let identity = AgentIdentity(id: "antigravity", name: "Antigravity")
+        let roots = [
+            AgentProcessTree.Root(pid: 730, start: start, agent: identity, path: "/Users/me/.t3/tools/antigravity-acp/versions/v1/antigravity", cwd: nil, hostApp: "T3 Code"),
+            AgentProcessTree.Root(pid: 731, start: start, agent: identity, path: "/Users/me/.t3/tools/antigravity-acp/versions/v1/antigravity", cwd: nil, hostApp: "T3 Code")
+        ]
+        // Tick 1 records the CPU baseline: idle processes never wake the Mac.
+        sessions.tick(apps: [], agentRoots: roots, interval: 2, now: start)
+        sessions.tick(apps: [], agentRoots: roots, interval: 2, now: start + 2)
+        #expect(sessions.agents.isEmpty && !sessions.holdingAwake)
+
+        // Child tool bursts CPU with zero direct network bytes: starts the run and holds awake.
+        var now = start + 4
+        processes.burn([732], cores: 0.25)
+        sessions.tick(apps: [], agentRoots: roots, interval: 2, now: now)
+        #expect(sessions.agents["Antigravity"]?.label == "Antigravity in T3 Code" && sessions.holdingForAgents && sessions.holdingAwake)
+
+        // Intermittent bursts every 60s (simulating LLM wait + tool run behind a proxy) keep holding awake past quietMinutes.
+        for step in 1...4 {
+            let target = start + 4 + Double(step * 60)
+            while now < target { now += 2; sessions.tick(apps: [], agentRoots: roots, interval: 2, now: now) }
+            processes.burn([730], cores: 0.2)
+            now += 2; sessions.tick(apps: [], agentRoots: roots, interval: 2, now: now)
+            #expect(sessions.holdingForAgents && sessions.holdingAwake)
+        }
+
+        // After quietMinutes of no CPU and no traffic, the run ends cleanly.
+        let lastBurst = now
+        while sessions.agents["Antigravity"] != nil && now < lastBurst + 400 {
+            now += 2; sessions.tick(apps: [], agentRoots: roots, interval: 2, now: now)
+        }
+        #expect(sessions.agents.isEmpty && !sessions.holdingAwake)
+    }
+
     @Test func installOriginComesFromThePath() {
         let home = "/Users/me"
         let npm = AgentInstall.describe(home + "/.nvm/versions/node/v22.3.0/lib/node_modules/@openai/codex/vendor/aarch64-apple-darwin/codex/codex", home: home,

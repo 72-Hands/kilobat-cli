@@ -63,6 +63,13 @@ public struct ExitPath: Codable, Sendable, Equatable {
 
     /// False when the route check failed for a reason other than there being no IPv6 route.
     public var ipv6RouteKnown: Bool?
+    /// The tunnel was found from routes narrower than the default (0/1 and 128.0/1, or a fan of them), as TUN-mode
+    /// proxies and some VPNs set them. Nil when the default route or both halves of IPv4 already said so.
+    public var splitRoutes: Bool?
+    /// The program that owns the tunnel when Kilobat can name it, such as mihomo started by Kumo.
+    public var owner: TunnelOwner?
+    /// The tunnel's gateway sits in 198.18.0.0/15, the fake-IP range of Clash-family proxies and sing-box.
+    public var fakeIP: Bool?
 
     public init(date: Date = Date(), interface: String?, tunnel: Bool? = nil, connected: [String] = [], publicAddress: PublicAddress? = nil, port: String? = nil) {
         self.date = date; self.interface = interface; self.port = port
@@ -78,6 +85,19 @@ public struct ExitPath: Codable, Sendable, Equatable {
         interface = carrier; tunnel = true; port = nil
     }
 
+    /// The whole route table's answer: a tunnel that carries most of a family's public addresses, by split routes the
+    /// default route doesn't show, carries that family. IPv4 and IPv6 are followed apart.
+    mutating func follow(_ reading: TunnelRoutes.Reading) {
+        if let carrier = reading.ipv4, !tunnel, interface != nil {
+            interface = carrier.interface; tunnel = true; port = nil; splitRoutes = true
+        }
+        if let carrier = reading.ipv6, ipv6Interface.map({ !TrafficRoute.tunnelInterface(Substring($0)) }) ?? true {
+            ipv6Interface = carrier.interface; ipv6RouteKnown = true
+            if carrier.split { splitRoutes = true }
+        }
+        if reading.fakeIPGateway { fakeIP = true }
+    }
+
     public var vpn: VPN {
         if tunnel {
             return ipv6RouteKnown == false || ipv6Interface.map({ !TrafficRoute.tunnelInterface(Substring($0)) }) == true ? .partial : .full
@@ -86,7 +106,26 @@ public struct ExitPath: Codable, Sendable, Equatable {
     }
     /// The VPN's name when macOS lists exactly one connected; with several, which one carries the route isn't known.
     /// VPN apps that don't register with macOS's VPN list, such as NordVPN, are named from the one VPN app running.
-    public var vpnName: String? { connected.count == 1 ? connected[0] : connected.isEmpty ? vpnApp : nil }
+    public var vpnName: String? { connected.count == 1 ? connected[0] : connected.isEmpty ? vpnApp ?? owner?.name : nil }
+    /// A proxy's TUN carries the traffic, not a VPN macOS lists: mihomo, sing-box, Surge. Its own network stack answers
+    /// apps on the Mac, so ping and TCP handshakes through it don't time the path to the internet.
+    public var throughProxy: Bool {
+        (tunnel || ipv6Interface.map { TrafficRoute.tunnelInterface(Substring($0)) } == true) && connected.isEmpty && vpnApp == nil && owner?.proxy == true
+    }
+    /// What carries the traffic, by name, when a tunnel does: "mihomo (Kumo)", "Tailscale". Nil when traffic leaves directly.
+    public var via: String? { tunnel || ipv6Interface.map({ TrafficRoute.tunnelInterface(Substring($0)) }) == true ? vpnName : nil }
+    /// "IPv4 through mihomo (Kumo) · IPv6 direct": each family's way out, when a tunnel carries one but not the other.
+    public var familyLine: String? {
+        let v6 = ipv6Interface.map { TrafficRoute.tunnelInterface(Substring($0)) }
+        guard tunnel || v6 == true else { return nil }
+        let name = vpnName ?? interface ?? ipv6Interface ?? ""
+        switch (tunnel, v6) {
+        case (true, false?): return String(localized: "IPv4 through \(name) · IPv6 direct", comment: "Where traffic leaves: IPv4 goes through a tunnel such as mihomo (Kumo), IPv6 doesn't")
+        case (false, true?): return String(localized: "IPv6 through \(name) · IPv4 direct", comment: "Where traffic leaves: IPv6 goes through a tunnel, IPv4 doesn't")
+        case (true, nil): return String(localized: "IPv4 through \(name) · no IPv6", comment: "Where traffic leaves: IPv4 goes through a tunnel; the network has no IPv6 route")
+        default: return String(localized: "IPv4 and IPv6 through \(name)", comment: "Where traffic leaves: both go through a tunnel such as mihomo (Kumo)")
+        }
+    }
     /// The one known VPN app running while a tunnel carries traffic and macOS lists no VPN as connected.
     public var vpnApp: String?
     /// IPv6 leaves outside the tunnel that carries IPv4.
@@ -94,6 +133,9 @@ public struct ExitPath: Codable, Sendable, Equatable {
     /// Traffic goes through the VPN: the default route is a tunnel and IPv6 doesn't go around it. Unlike `vpn`, an IPv6
     /// route that couldn't be checked doesn't count against it; the kill switch keeps that stricter reading.
     public var throughVPN: Bool { tunnel && !ipv6Outside }
+    /// The VPN carries everything by the kill switch's own rule (the default route or both halves of IPv4): a tunnel found
+    /// only from narrower split routes isn't one the filter would let through, so the kill switch never counts on it.
+    public var killSwitchCarrier: Bool { vpn == .full && splitRoutes != true }
     /// A read that shows no tunnel right after one that did: worth a second look before saying the VPN is off.
     public static func lostTunnel(previous: ExitPath?, current: ExitPath) -> Bool { previous?.tunnel == true && !current.tunnel }
     /// A flag for an ISO country code, such as 🇯🇵 for JP.
@@ -104,6 +146,7 @@ public struct ExitPath: Codable, Sendable, Equatable {
     /// "utun3 (Tailscale)", "Wi-Fi (en0)", or the interface alone.
     public var interfaceLabel: String {
         guard let interface else { return String(localized: "no default route") }
+        if tunnel, throughProxy, let name = vpnName { return "\(interface) · \(name)" }
         if tunnel { return vpnName.map { "\(interface) (\($0))" } ?? String(localized: "\(interface) (a VPN or tunnel)") }
         // Some ports already carry the device: "Ethernet Adapter (en3)".
         return port.map { $0.contains("(\(interface))") ? $0 : "\($0) (\(interface))" } ?? interface
@@ -113,7 +156,9 @@ public struct ExitPath: Codable, Sendable, Equatable {
     public var summary: String {
         guard interface != nil else { return String(localized: "No default route: this Mac isn't sending traffic to the internet.") }
         var parts = [String(localized: "Traffic leaves through \(interfaceLabel)")]
-        if vpn == .partial {
+        if tunnel, ipv6Outside, let ipv6Interface {
+            parts.append(String(localized: "IPv6 leaves directly through \(connectedPorts?[ipv6Interface] ?? ipv6Interface)", comment: "Where traffic leaves: IPv6 skips the tunnel; the argument is an interface such as Wi-Fi or en0"))
+        } else if vpn == .partial, !tunnel {
             parts.append(vpnName.map { String(localized: "\($0) is connected but the default route doesn't use it, so only some destinations go through it") }
                          ?? String(localized: "a VPN is connected but the default route doesn't use it, so only some destinations go through it"))
         }
@@ -159,12 +204,14 @@ public struct ExitPath: Codable, Sendable, Equatable {
         async let route6 = CommandRunner.run("/sbin/route", ["-n", "get", "-inet6", "default"], timeout: 3)
         async let services = CommandRunner.run("/usr/sbin/scutil", ["--nc", "list"], timeout: 3)
         async let hardware = ports ? CommandRunner.run("/usr/sbin/networksetup", ["-listallhardwareports"], timeout: 3).output : ""
+        async let routes = TunnelRoutes.current()
         let list = await services.output
         var path = ExitPath(interface: DiagnosticProbe.matches(#"interface:\s+(\S+)"#, in: await route.output).first, connected: connectedVPNs(list))
         path.follow(ipv4Carrier: KillSwitchPolicy.ipv4CarrierName())
         let ipv6 = await route6
         path.ipv6Interface = DiagnosticProbe.matches(#"interface:\s+(\S+)"#, in: ipv6.output).first
         path.ipv6RouteKnown = (path.ipv6Interface != nil || ipv6DefaultMissing(status: ipv6.status, output: ipv6.output)) && KillSwitchPolicy.ipv6Covered()
+        path.follow(await routes)
         if ports {
             let names = hardwarePorts(await hardware)
             if !path.tunnel, let interface = path.interface { path.port = names[interface] }
@@ -180,6 +227,8 @@ public struct ExitPath: Codable, Sendable, Equatable {
         }
         if path.connected.isEmpty, path.tunnel || path.ipv6Interface.map({ TrafficRoute.tunnelInterface(Substring($0)) }) == true {
             path.vpnApp = await MainActor.run { VPNApps.running(disconnected: VPNApps.disconnected(list)) }
+            // A proxy core or a VPN's own process names the tunnel when macOS lists no VPN for it.
+            if path.vpnApp == nil { path.owner = TunnelOwner.find(TunnelOwner.processTable(), fakeIP: path.fakeIP == true) }
         }
         if lookup, path.interface != nil { path.publicAddress = try? await publicAddress() }
         return (path, list)
@@ -230,7 +279,7 @@ public struct ExitPath: Codable, Sendable, Equatable {
         guard let previous else { return [] }
         var changes: [(kind: String, detail: String)] = []
         if previous.vpn != vpn {
-            switch vpn {
+            switch tunnel ? .full : vpn {
             case .full: changes.append(("VPN on", String(localized: "Traffic now leaves through \(interfaceLabel).")))
             case .partial:
                 let route = interface ?? String(localized: "the network")

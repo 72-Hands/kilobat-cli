@@ -226,12 +226,19 @@ extension SavedPreferences {
     /// The JSON keys this version writes: each stored property's name (the Codable conformance is synthesised).
     static let knownKeys: Set<String> = Set(Mirror(reflecting: SavedPreferences()).children.compactMap(\.label))
 
+    static func foreignKeys(in existing: Data?) -> [String: Any] {
+        guard let existing, let old = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] else { return [:] }
+        return old.filter { !Self.knownKeys.contains($0.key) }
+    }
+
     /// The bytes to write. Top-level keys of `existing` (the file being replaced) that this version doesn't know are
     /// carried over untouched: a newer Kilobat put them there, and this copy must not drop them by saving.
     func dataForDisk(over existing: Data?) throws -> Data {
+        try dataForDisk(foreign: Self.foreignKeys(in: existing))
+    }
+
+    func dataForDisk(foreign: [String: Any]) throws -> Data {
         let own = try JSONEncoder().encode(forDisk)
-        guard let existing, let old = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] else { return own }
-        let foreign = old.filter { !Self.knownKeys.contains($0.key) }
         guard !foreign.isEmpty, var merged = try JSONSerialization.jsonObject(with: own) as? [String: Any] else { return own }
         merged.merge(foreign) { mine, _ in mine }
         return try JSONSerialization.data(withJSONObject: merged, options: [.sortedKeys])

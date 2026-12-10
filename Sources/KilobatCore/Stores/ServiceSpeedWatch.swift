@@ -13,7 +13,6 @@ import Observation
     /// The target being tested, and the last test's error.
     public private(set) var testing: String?
     public private(set) var testError: String?
-    /// Off in Lite: nothing is kept.
     public var enabled = true
 
     /// Names apps asked for by address, from the network filter while it runs.
@@ -72,7 +71,7 @@ import Observation
             let changed = network?.key != next?.key
             if changed { networkGeneration = UUID() }
             network = next
-            guard network != nil else { refresh(); return }
+            guard network != nil else { if changed { refresh() }; return }
             if changed { refresh() }
         }
         // "Tonight" and "today" age, and an hour-old finding may no longer hold.
@@ -120,7 +119,10 @@ import Observation
         refreshed = now
         // A saved "current" key belongs to the last recorded transfer, not necessarily this network.
         // Keep it for historical CLI queries, but never use it to populate the live interface.
-        guard enabled, let network else { report = nil; lastFinding = nil; capacityTestDate = nil; return }
+        guard enabled, let network else {
+            if report != nil { report = nil }
+            lastFinding = nil; capacityTestDate = nil; return
+        }
         let key = network.key, tests = speedTests()
         capacityTestDate = tests.last { $0.networkKey == key && $0.networkChanged != true }?.result.date
         var currentLog = log
@@ -180,7 +182,8 @@ import Observation
 
     private func save() {
         guard let file else { return }
-        try? JSONEncoder().encode(log).write(to: file, options: .atomic)
+        let snapshot = log
+        BackgroundStoreWriter.schedule(to: file) { try JSONEncoder().encode(snapshot) }
     }
 
     #if DEBUG

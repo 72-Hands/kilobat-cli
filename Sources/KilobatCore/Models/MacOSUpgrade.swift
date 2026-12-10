@@ -73,10 +73,13 @@ public struct HourlyCheck: Codable, Sendable, Equatable {
     public let lossPercent: Double?
     /// The macOS version the checks ran on, when Kilobat knew it.
     public var macOS: String?
+    /// How most of the hour's checks reached the internet: "direct", or the tunnel's name such as "mihomo (Kumo)".
+    /// Nil on hours from before Kilobat recorded it, when that isn't known.
+    public var path: String?
 
-    public init(hour: Date, networkKey: String, networkName: String, checks: Int, internetMs: Double?, routerMs: Double?, dnsMs: Double?, lossPercent: Double?, macOS: String? = nil) {
+    public init(hour: Date, networkKey: String, networkName: String, checks: Int, internetMs: Double?, routerMs: Double?, dnsMs: Double?, lossPercent: Double?, macOS: String? = nil, path: String? = nil) {
         self.hour = hour; self.networkKey = networkKey; self.networkName = networkName; self.checks = checks
-        self.internetMs = internetMs; self.routerMs = routerMs; self.dnsMs = dnsMs; self.lossPercent = lossPercent; self.macOS = macOS
+        self.internetMs = internetMs; self.routerMs = routerMs; self.dnsMs = dnsMs; self.lossPercent = lossPercent; self.macOS = macOS; self.path = path
     }
 
     /// Each hour's samples on each network, oldest first.
@@ -86,14 +89,19 @@ public struct HourlyCheck: Codable, Sendable, Equatable {
         }
         return groups.map { key, group in
             HourlyCheck(hour: key.hour, networkKey: key.network, networkName: group.last?.networkName ?? "", checks: group.count,
-                        internetMs: SupportReport.median(group.compactMap { $0.internet.average }),
+                        internetMs: SupportReport.median(group.compactMap { $0.line?.average }),
                         routerMs: SupportReport.median(group.compactMap { $0.router?.average }),
                         dnsMs: SupportReport.median(group.compactMap(\.dnsMilliseconds)),
-                        lossPercent: SupportReport.mean(group.compactMap { $0.internet.lossPercent }),
-                        macOS: macOS(key.hour))
+                        lossPercent: SupportReport.mean(group.compactMap { $0.pingUnanswered ? nil : $0.measured.lossPercent }),
+                        macOS: macOS(key.hour), path: Self.path(group))
         }.sorted { ($0.hour, $0.networkKey) < ($1.hour, $1.networkKey) }
     }
     private struct HourKey: Hashable { let hour: Date; let network: String }
+    /// The way most of the checks went: "direct" or the tunnel's name.
+    static func path(_ samples: [DiagnosticSnapshot]) -> String? {
+        let paths = samples.map { $0.via ?? SpeedTestContext.direct }
+        return Dictionary(grouping: paths) { $0 }.max { ($0.value.count, $1.key) < ($1.value.count, $0.key) }?.key
+    }
 }
 
 /// "It was fine before the update", as measurements: the same network's checks, drops and speed tests in the days
@@ -142,7 +150,7 @@ public struct MacOSUpgradeComparison: Codable, Sendable, Equatable {
     /// The latest macOS change in the last `within` days, compared over `days` days on each side, on `network` when
     /// it has checks on both sides, else on the network with the most. Nil when there's no recent upgrade.
     public static func make(timeline: [MacOSRelease], hourly: [HourlyCheck], events: [NetworkEvent], speedTests: [SavedSpeedTest],
-                            network preferred: String? = nil, now: Date = Date(), days: Int = 7, within: Int = 30) -> MacOSUpgradeComparison? {
+                            network preferred: String? = nil, path current: String? = nil, now: Date = Date(), days: Int = 7, within: Int = 30) -> MacOSUpgradeComparison? {
         guard timeline.count >= 2, let index = timeline.indices.last(where: { $0 > 0 && timeline[$0].date <= now }),
               now.timeIntervalSince(timeline[index].date) <= Double(within) * 86_400 else { return nil }
         let from = timeline[index - 1].version, to = timeline[index].version, pivot = timeline[index].date
@@ -151,11 +159,23 @@ public struct MacOSUpgradeComparison: Codable, Sendable, Equatable {
         func inBefore(_ date: Date) -> Bool { date >= start && date < pivot }
         func inAfter(_ date: Date) -> Bool { date >= pivot && date <= end }
         // A tag that disagrees with the side means the dates can't be trusted for it.
-        let beforeHours = hourly.filter { inBefore($0.hour) && ($0.macOS == nil || $0.macOS == from) }
-        let afterHours = hourly.filter { inAfter($0.hour) && ($0.macOS == nil || $0.macOS == to) }
+        var beforeHours = hourly.filter { inBefore($0.hour) && ($0.macOS == nil || $0.macOS == from) }
+        var afterHours = hourly.filter { inAfter($0.hour) && ($0.macOS == nil || $0.macOS == to) }
         let usable = speedTests.filter { $0.networkChanged != true }
-        let beforeTests = usable.filter { inBefore($0.result.date) && ($0.macOS == nil || $0.macOS == from) }
-        let afterTests = usable.filter { inAfter($0.result.date) && ($0.macOS == nil || $0.macOS == to) }
+        var beforeTests = usable.filter { inBefore($0.result.date) && ($0.macOS == nil || $0.macOS == from) }
+        var afterTests = usable.filter { inAfter($0.result.date) && ($0.macOS == nil || $0.macOS == to) }
+        // A tunnel or proxy changes every number: the sides compare only checks and tests that took the same way out,
+        // so a different proxy, node or exit is never read as the update's doing. A side whose way is unknown can't match
+        // a known one that went through a tunnel.
+        // `current` is the way out now, such as "mihomo (Kumo)": prefer it over older hours that may have been recorded
+        // as "direct" before proxy detection existed, so untagged pre-update tests never compare against a tunnel.
+        if let way = current ?? Self.majority(afterHours.map(\.path) + afterTests.map(\.path)) {
+            func same(_ path: String?) -> Bool { path == way || (path == nil && way == SpeedTestContext.direct) }
+            beforeHours = beforeHours.filter { same($0.path) }; afterHours = afterHours.filter { same($0.path) }
+            let afterExit = Self.majority(afterTests.filter { same($0.path) }.map { $0.result.context?.vpn == nil ? nil : $0.result.server })
+            func sameTest(_ test: SavedSpeedTest) -> Bool { same(test.path) && (afterExit == nil || test.result.server == afterExit) }
+            beforeTests = beforeTests.filter(sameTest); afterTests = afterTests.filter(sameTest)
+        }
 
         // The network: one with something on both sides, the one asked for first.
         func weight(_ key: String) -> (Int, Int) {
@@ -189,6 +209,11 @@ public struct MacOSUpgradeComparison: Codable, Sendable, Equatable {
         let before = side(from, beforeHours, tests(beforeTests), inBefore), after = side(to, afterHours, tests(afterTests), inAfter)
         return MacOSUpgradeComparison(from: from, to: to, upgraded: pivot, days: days, networkKey: key, networkName: name,
                                       before: before, after: after, changes: changes(before, after))
+    }
+
+    /// The value most of a list has, ignoring unknowns; nil when nothing is known.
+    static func majority(_ values: [String?]) -> String? {
+        Dictionary(grouping: values.compactMap { $0 }) { $0 }.max { ($0.value.count, $1.key) < ($1.value.count, $0.key) }?.key
     }
 
     /// Hours of checks a side needs before its latency, DNS, loss and drops count.

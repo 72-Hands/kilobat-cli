@@ -57,40 +57,44 @@ public struct UPnPDescription: Codable, Sendable, Equatable {
 /// on the local network.
 public enum SSDPDiscovery {
     /// One reply: who sent it, where its description is, and what it answered for.
-    public struct Reply: Sendable, Equatable {
+    public struct Reply: Sendable, Equatable, Hashable {
         public let address: String
         public let location: String?
         public let target: String?
         public init(address: String, location: String?, target: String?) { self.address = address; self.location = location; self.target = target }
     }
 
-    /// Replies to one multicast M-SEARCH within `seconds`, at most 200.
+    private static let socketQueue = DispatchQueue(label: "co.seifi.kilobat.ssdp", qos: .utility, attributes: .concurrent)
+
+    /// Replies to one multicast M-SEARCH within `seconds`, at most 200. Runs off the Swift cooperative pool.
     public static func search(seconds: Double = 2) async -> [Reply] {
-        await Task.detached(priority: .utility) {
-            let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-            guard fd >= 0 else { return [] }
-            defer { close(fd) }
-            var timeout = timeval(tv_sec: 0, tv_usec: 250_000)
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-            var address = sockaddr_in(); address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); address.sin_family = sa_family_t(AF_INET); address.sin_port = in_port_t(1900).bigEndian
-            inet_pton(AF_INET, "239.255.255.250", &address.sin_addr)
-            let message = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n"
-            for _ in 0..<2 {
-                _ = message.withCString { text in withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(fd, text, strlen(text), 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } } }
+        await withCheckedContinuation { continuation in
+            socketQueue.async {
+                let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+                guard fd >= 0 else { continuation.resume(returning: []); return }
+                defer { close(fd) }
+                var timeout = timeval(tv_sec: 0, tv_usec: 250_000)
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+                var address = sockaddr_in(); address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); address.sin_family = sa_family_t(AF_INET); address.sin_port = in_port_t(1900).bigEndian
+                inet_pton(AF_INET, "239.255.255.250", &address.sin_addr)
+                let message = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n"
+                for _ in 0..<2 {
+                    _ = message.withCString { text in withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(fd, text, strlen(text), 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } } }
+                }
+                var replies: [Reply] = [], seen: Set<Reply> = [], buffer = [UInt8](repeating: 0, count: 2048)
+                let deadline = Date().addingTimeInterval(seconds)
+                while Date() < deadline, replies.count < 200 {
+                    var from = sockaddr_in(), length = socklen_t(MemoryLayout<sockaddr_in>.size)
+                    let count = withUnsafeMutablePointer(to: &from) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(fd, &buffer, buffer.count, 0, $0, &length) } }
+                    guard count > 0 else { continue }
+                    var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                    guard inet_ntop(AF_INET, &from.sin_addr, &text, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
+                    let reply = parse(String(decoding: buffer.prefix(count), as: UTF8.self), from: String(cString: text))
+                    if seen.insert(reply).inserted { replies.append(reply) }
+                }
+                continuation.resume(returning: replies)
             }
-            var replies: [Reply] = [], buffer = [UInt8](repeating: 0, count: 2048)
-            let deadline = Date().addingTimeInterval(seconds)
-            while Date() < deadline, replies.count < 200 {
-                var from = sockaddr_in(), length = socklen_t(MemoryLayout<sockaddr_in>.size)
-                let count = withUnsafeMutablePointer(to: &from) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(fd, &buffer, buffer.count, 0, $0, &length) } }
-                guard count > 0 else { continue }
-                var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-                guard inet_ntop(AF_INET, &from.sin_addr, &text, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
-                let reply = parse(String(decoding: buffer.prefix(count), as: UTF8.self), from: String(cString: text))
-                if !replies.contains(reply) { replies.append(reply) }
-            }
-            return replies
-        }.value
+        }
     }
 
     /// An M-SEARCH reply's LOCATION and ST headers.

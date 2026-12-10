@@ -9,14 +9,23 @@ enum ProxyCLI {
 
     static func run(_ args: [String]) async throws {
         var args = args
-        if let index = args.firstIndex(of: "--controller") {
-            guard index + 1 < args.count else { throw CLIError(usage) }
-            var secret: String?
-            if let s = args.firstIndex(of: "--secret"), s + 1 < args.count { secret = args[s + 1]; args.removeSubrange(s...(s + 1)) }
-            let controllerIndex = args.firstIndex(of: "--controller")!
-            manual = ClashAPI(controller: args[controllerIndex + 1], secret: secret)
-            args.removeSubrange(controllerIndex...(controllerIndex + 1))
+        var controller: String?
+        var secret: String?
+        var filtered: [String] = []
+        var i = 0
+        while i < args.count {
+            if args[i] == "--controller" {
+                guard i + 1 < args.count, !args[i + 1].hasPrefix("--") else { throw CLIError(usage) }
+                controller = args[i + 1]; i += 2
+            } else if args[i] == "--secret" {
+                guard i + 1 < args.count, !args[i + 1].hasPrefix("--") else { throw CLIError(usage) }
+                secret = args[i + 1]; i += 2
+            } else {
+                filtered.append(args[i]); i += 1
+            }
         }
+        args = filtered
+        if let controller { manual = ClashAPI(controller: controller, secret: secret) }
         let json = args.contains("--json"), rest = args.filter { $0 != "--json" }
         if rest.first == "vpn" {
             switch rest.dropFirst().first {

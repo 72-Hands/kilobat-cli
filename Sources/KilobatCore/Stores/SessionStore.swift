@@ -121,14 +121,20 @@ public enum AgentState: String, Codable, Sendable {
     }
 }
 
-/// AI coding agents, recognised by process or app name.
+/// AI coding agents, recognised by process, executable path or name.
 public enum AgentCatalog {
-    static let names = ["claude": "Claude Code", "claude code": "Claude Code", "codex": "Codex", "cursor-agent": "Cursor Agent",
-                        "gemini": "Gemini CLI", "aider": "Aider", "opencode": "OpenCode", "goose": "Goose", "amp": "Amp",
-                        "droid": "Factory Droid", "qwen": "Qwen Code", "copilot": "Copilot CLI", "crush": "Crush", "cline": "Cline"]
+    static let names: [String: String] = {
+        var map = Dictionary(uniqueKeysWithValues: AgentIdentifier.commands.map { ($0.key, $0.value.name) })
+        for identity in AgentIdentifier.commands.values { map[identity.name.lowercased()] = identity.name }
+        return map
+    }()
     public static func agent(for app: AppTraffic) -> String? {
-        let process = app.id.hasPrefix("process:") ? String(app.id.dropFirst(8)).lowercased() : ""
-        return names[process] ?? names[app.name.lowercased()]
+        let process = app.id.hasPrefix("process:") ? String(app.id.dropFirst(8)) : ""
+        if let hit = names[process.lowercased()] ?? names[app.name.lowercased()] { return hit }
+        if let agent = AgentIdentifier.identify(path: app.executablePath ?? app.bundlePath, name: process.isEmpty ? app.name : process), !agent.app {
+            return agent.name
+        }
+        return nil
     }
     /// The name Kilobat shows for an agent named by a hook or a process: claude → Claude Code.
     public static func name(_ raw: String) -> String? { names[raw.lowercased()] }
@@ -146,7 +152,7 @@ public enum AgentCatalog {
     public private(set) var watchedRate: Double = 0
     /// How long the watched traffic has stayed below the quiet threshold.
     public private(set) var quietSince: Date?
-    public var keepAwakeForAgents: Bool { didSet { defaults.set(keepAwakeForAgents, forKey: "awake.agents") } }
+    public var keepAwakeForAgents: Bool { didSet { defaults.set(keepAwakeForAgents, forKey: "awake.agents"); updateAssertion() } }
     /// Off by default: an agent waiting for an answer can wait with the Mac asleep.
     public var keepAwakeWhileWaiting: Bool { didSet { defaults.set(keepAwakeWhileWaiting, forKey: "awake.waiting"); updateAssertion() } }
     /// Off by default: with it on, working agent runs and lid-closed awake sessions keep going with the lid shut, through Kilobat's power helper.
@@ -284,6 +290,18 @@ public enum AgentCatalog {
     public var holdingAwake: Bool { assertion != nil || frontmostAssertion != nil }
     public var holdingFrontmost: Bool { frontmostAssertion != nil }
     public var busyAgents: [WorkSession] { agents.values.sorted { $0.start < $1.start } }
+    /// Agent runs currently holding the Mac awake: working runs, plus waiting runs when "While an agent waits for you" is on.
+    public var awakeAgents: [WorkSession] {
+        guard keepAwakeForAgents else { return [] }
+        return busyAgents.filter {
+            switch $0.state { case .waitingForYou?: keepAwakeWhileWaiting; case .stalled?: false; default: true }
+        }
+    }
+    public var holdingForAgents: Bool { !awakeAgents.isEmpty }
+    /// "While plugged in" is enabled, on AC power, and not paused for this plug-in (whether leading or stacked under a manual hold).
+    public var holdingForPower: Bool { awakeOnPower && onAC == true && !powerSuppressed }
+    /// "While plugged in" is enabled and on AC power, but turned off until the next unplug.
+    public var powerPaused: Bool { awakeOnPower && onAC == true && powerSuppressed }
 
     public func start(_ mode: AwakeMode, now: Date = Date()) { begin(mode, byPower: false, now: now) }
     private func begin(_ mode: AwakeMode, byPower: Bool, now: Date) {
@@ -292,6 +310,13 @@ public enum AgentCatalog {
         samples = []; quietSince = nil
         awake = WorkSession(kind: .awake, title: byPower ? Self.pluggedInTitle : mode.title, start: now, batteryStart: PowerState.read().batteryPercent, lastActive: now)
         updateAssertion(now: now); requestAlertsIfNeeded()
+    }
+    /// Ends only a manual session (timer, indefinite, or downloads), leaving frontmost watches and automatic rules
+    /// intact — and handing back to "While plugged in" if the Mac is on AC power and not paused.
+    public func stopManual(now: Date = Date()) {
+        guard mode != nil, !awakeByPower else { return }
+        finish(reason: "Turned off", now: now)
+        startForPower(now: now)
     }
     /// Turning it off ends the awake session and the frontmost condition; agent runs keep their own setting.
     /// A plugged-in session turned off stays off until the adapter is plugged in again.
@@ -361,11 +386,11 @@ public enum AgentCatalog {
         updateAssertion(now: now)
     }
 
-    /// Called every couple of seconds with the latest per-app traffic.
-    public func tick(apps: [AppTraffic], interval: TimeInterval, now: Date = Date()) {
+    /// Called every couple of seconds with the latest per-app traffic and any live CLI agent processes discovered on the Mac.
+    public func tick(apps: [AppTraffic], agentRoots: [AgentProcessTree.Root] = [], interval: TimeInterval, now: Date = Date()) {
         let power = readPower()
         updateFrontmost(now: now, power: power)
-        trackAgents(apps, interval: interval, power: power, now: now)
+        trackAgents(apps, agentRoots: agentRoots, interval: interval, power: power, now: now)
         if var session = awake, let mode {
             let watched: [AppTraffic]
             // An app's helpers (Chrome Helper, Steam Helper) are named after it and move its data.
@@ -446,27 +471,61 @@ public enum AgentCatalog {
 
     public func clearHistory() { history = []; persist() }
 
-    private func trackAgents(_ apps: [AppTraffic], interval: TimeInterval, power: PowerState, now: Date) {
+    private func trackAgents(_ apps: [AppTraffic], agentRoots: [AgentProcessTree.Root], interval: TimeInterval, power: PowerState, now: Date) {
         var byAgent: [String: [AppTraffic]] = [:]
-        for app in apps { if let agent = AgentCatalog.agent(for: app) { byAgent[agent, default: []].append(app) } }
+        var rootPIDsByAgent: [String: [Int32]] = [:]
+        var rootInfoByPID: [Int32: AgentProcessTree.Root] = [:]
+        for app in apps {
+            if let agent = AgentCatalog.agent(for: app) {
+                byAgent[agent, default: []].append(app)
+                if app.id.hasPrefix("process:") { rootPIDsByAgent[agent, default: []].append(contentsOf: app.processIDs) }
+            }
+        }
+        for root in agentRoots where !root.agent.app && probe.alive(root.pid) {
+            let agent = root.agent.name
+            rootPIDsByAgent[agent, default: []].append(root.pid)
+            rootInfoByPID[root.pid] = root
+        }
+        for (agent, pids) in rootPIDsByAgent { rootPIDsByAgent[agent] = Array(Set(pids)) }
+        let allAgents = Set(byAgent.keys).union(rootPIDsByAgent.keys)
         // Helpers an agent launches (npm, git, curl, python) count towards its run: only its own, not every curl on the Mac.
-        for (agent, roots) in byAgent {
-            let family = probe.family(roots.flatMap(\.processIDs))
+        for agent in allAgents {
+            let roots = byAgent[agent] ?? []
+            let family = probe.family(roots.flatMap(\.processIDs) + (rootPIDsByAgent[agent] ?? []))
             let helpers = apps.filter { AgentCatalog.agent(for: $0) == nil && $0.processIDs.contains(where: family.contains) }.map { $0.only(family) }
             byAgent[agent] = roots + helpers
         }
         let quiet = Double(quietMinutes * 60)
         var members: [String: [AppTraffic]] = [:], started: Set<String> = []
-        for (agent, entries) in byAgent {
+        var times: [Int32: UInt64] = [:]
+        for agent in allAgents.sorted() {
+            let entries = byAgent[agent] ?? []
+            let rootPIDs = rootPIDsByAgent[agent] ?? []
             let runs = agents.filter { $0.value.title == agent }.map(\.key)
             if runs.isEmpty {
-                // Without hooks, the agent's traffic is the run.
-                let alive = entries.contains { $0.processIDs.contains(where: probe.alive) }
-                if alive, entries.reduce(0, { $0 + $1.rate }) >= Self.agentActiveRate {
+                // Without hooks, either the agent's network traffic or CPU work (e.g. local builds or traffic via a local proxy) starts a run.
+                let alive = rootPIDs.contains(where: probe.alive) || entries.contains { $0.processIDs.contains(where: probe.alive) }
+                let trafficActive = entries.reduce(0, { $0 + $1.rate }) >= Self.agentActiveRate
+                let usage = alive && !rootPIDs.isEmpty ? cpu(probe.family(rootPIDs), interval: interval, into: &times) : [:]
+                let cpuTotal = usage.values.reduce(0, +)
+                let cpuActive = cpuTotal >= Self.busyCores
+                if alive, trafficActive || cpuActive {
                     var run = WorkSession(kind: .agent, title: agent, start: now, batteryStart: power.batteryPercent, peakThermal: power.thermal, lastActive: now, state: .working)
-                    if let pid = entries.first(where: { $0.id.hasPrefix("process:") })?.processIDs.first {
-                        if let path = probe.path(pid) { run.describe(AgentInstall.describe(path)) }
-                        run.hostApp = probe.hostApp(pid, agent: agent)
+                    if cpuActive {
+                        run.lastCPU = now
+                        cpuWindows[agent] = [(now, cpuTotal * interval)]
+                    }
+                    // Prefer the busiest root when starting from CPU so hostApp/install reflect the active instance.
+                    let busiestRoot = rootPIDs.max { lhs, rhs in
+                        let l = probe.family([lhs]).reduce(0.0) { $0 + (usage[$1] ?? 0) }
+                        let r = probe.family([rhs]).reduce(0.0) { $0 + (usage[$1] ?? 0) }
+                        return l < r
+                    }
+                    let chosenPID = (cpuActive ? busiestRoot : nil) ?? entries.first(where: { $0.id.hasPrefix("process:") })?.processIDs.first ?? rootPIDs.first
+                    if let pid = chosenPID {
+                        let path = rootInfoByPID[pid]?.path ?? probe.path(pid)
+                        if let path { run.describe(AgentInstall.describe(path)) }
+                        run.hostApp = rootInfoByPID[pid]?.hostApp ?? probe.hostApp(pid, agent: agent)
                     }
                     agents[agent] = run; started.insert(agent)
                     requestAlertsIfNeeded()
@@ -488,7 +547,6 @@ public enum AgentCatalog {
                 for (target, pids) in shares { members[target, default: []].append(entry.only(pids)) }
             }
         }
-        var times: [Int32: UInt64] = [:]
         for key in Array(agents.keys) where !started.contains(key) {
             guard var run = agents[key] else { continue }
             let entries = members[key] ?? [], rate = entries.reduce(0) { $0 + $1.rate }
@@ -496,7 +554,9 @@ public enum AgentCatalog {
             if rate >= Self.agentActiveRate { run.lastActive = now }
             // CPU counts as work too, so a long local build or test run isn't called quiet. Only a hooked run's own
             // process tree, or a command-line agent's: an app's process also draws its window.
-            let roots = run.hooks == true ? pids[key].map { [$0] } ?? [] : entries.filter { $0.id.hasPrefix("process:") && AgentCatalog.agent(for: $0) != nil }.flatMap(\.processIDs)
+            let roots: [Int32] = run.hooks == true
+                ? pids[key].map { [$0] } ?? []
+                : Array(Set(entries.filter { $0.id.hasPrefix("process:") && AgentCatalog.agent(for: $0) != nil }.flatMap(\.processIDs) + (rootPIDsByAgent[run.title] ?? [])))
             let usage = cpu(probe.family(roots), interval: interval, into: &times)
             let cpuNow = usage.values.reduce(0, +) >= Self.busyCores
             if cpuNow { run.lastCPU = now }
@@ -518,8 +578,10 @@ public enum AgentCatalog {
             }
             agents[key] = run
             guard run.hooks == true else {
-                if !entries.contains(where: { $0.processIDs.contains(where: probe.alive) }) { finishAgent(key, reason: "Exited", now: now) }
-                else if now.timeIntervalSince(run.lastActive) >= quiet && !cpuBusy { finishAgent(key, reason: "Went quiet", now: now) }
+                let stillAlive = roots.contains(where: probe.alive) || entries.contains { $0.processIDs.contains(where: probe.alive) }
+                let lastWork = max(run.lastActive, run.lastCPU ?? run.start)
+                if !stillAlive { finishAgent(key, reason: "Exited", now: now) }
+                else if now.timeIntervalSince(lastWork) >= quiet && !cpuBusy { finishAgent(key, reason: "Went quiet", now: now) }
                 continue
             }
             if let since = finishing[key] {
@@ -654,7 +716,10 @@ public enum AgentCatalog {
         if reason == "Timer ended" || reason == "Went quiet" { startForPower(now: now) }
         if !["Turned off", "Replaced", "Unplugged"].contains(reason) {
             let title = reason == "Went quiet" && holdingAwake ? session.title : reason == "Went quiet" ? String(localized: "Done. Your Mac can sleep again") : String(localized: "Awake timer ended")
-            alert(title, String(localized: "Stayed awake \(session.summary)"), session: session)
+            let body = holdingAwake
+                ? String(localized: "Stayed awake \(session.summary) · still kept awake")
+                : String(localized: "Stayed awake \(session.summary)")
+            alert(title, body, session: session)
         }
     }
 
@@ -665,10 +730,8 @@ public enum AgentCatalog {
     }
 
     private func updateAssertion(now: Date = Date()) {
-        let working = busyAgents.filter {
-            switch $0.state { case .waitingForYou?: keepAwakeWhileWaiting; case .stalled?: false; default: true }
-        }
-        let agentsWant = keepAwakeForAgents && !working.isEmpty, wanted = mode != nil || agentsWant
+        let working = awakeAgents
+        let wanted = mode != nil || !working.isEmpty
         let display = keepDisplayOn
         if wanted && (assertion == nil || displayHeld != display) {
             let reason = awakeTitle.map { "Kilobat: " + $0 } ?? "Kilobat: " + Array(Set(working.map(\.title))).sorted().joined(separator: ", ") + " working"

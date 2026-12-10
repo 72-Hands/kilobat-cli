@@ -4,10 +4,24 @@ import CoreWLAN
 import Observation
 
 public enum NetworkTools {
+    /// Strips AppleScript's raw "0:117: execution error: ... (-1)" wrapper from an administrator failure.
+    public static func cleanScriptError(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = text.range(of: "execution error: ") { text = String(text[range.upperBound...]) }
+        if let open = text.range(of: " (-", options: .backwards), text.hasSuffix(")") {
+            let digits = text[open.upperBound..<text.index(before: text.endIndex)]
+            if !digits.isEmpty && digits.allSatisfy(\.isNumber) { text = String(text[..<open.lowerBound]) }
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     @discardableResult static func administrator(_ command: String, prompt: String? = nil) async throws -> String {
         func quoted(_ text: String) -> String { "\"" + text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
         let result = await CommandRunner.run("/usr/bin/osascript", ["-e", "do shell script \(quoted(command))\(prompt.map { " with prompt " + quoted($0) } ?? "") with administrator privileges"], timeout: 120)
-        guard result.status == 0 else { throw DiagnosticError(result.output.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        guard result.status == 0 else {
+            if result.output.contains("-128") { throw CancellationError() }
+            throw DiagnosticError(cleanScriptError(result.output))
+        }
         return result.output
     }
     public static func flushDNS() async throws {
@@ -115,9 +129,7 @@ public struct LowLatencyHold: Codable, Sendable, Equatable {
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
     public static func isUp() async -> Bool? {
-        let result = await CommandRunner.run("/sbin/ifconfig", ["awdl0"])
-        guard result.status == 0 else { return nil }
-        return NearbyRadios.parseInterface(result.output)?.up
+        NearbyRadios.awdlInterfaceUp()
     }
     public func enable(seconds: TimeInterval? = 900, app: (pid: Int32, name: String)? = nil) async {
         guard !busy, !active else { return }
@@ -170,6 +182,9 @@ public struct LowLatencyHold: Codable, Sendable, Equatable {
                     if let hold = self.hold, hold.ending(now: Date(), appRunning: hold.appPID.map(LowLatencyHold.alive) ?? true) != nil { self.release() }
                 }
             }
+        } catch is CancellationError {
+            release()
+            if await Self.isUp() != false { LowLatencyHold.clearMarker() }
         } catch {
             release(); self.error = error.localizedDescription
             if await Self.isUp() != false { LowLatencyHold.clearMarker() }
@@ -200,6 +215,7 @@ public struct LowLatencyHold: Codable, Sendable, Equatable {
     }
     public func restore() async {
         do { try await NetworkTools.administrator("/sbin/ifconfig awdl0 up"); await disable() }
+        catch is CancellationError { return }
         catch { self.error = error.localizedDescription }
     }
     /// Turns AWDL back on with an administrator prompt, for a pause nothing is watching any more.

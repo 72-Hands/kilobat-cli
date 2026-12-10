@@ -175,11 +175,19 @@ public enum ApprovalGrouping {
         var order: [String] = []
         var built: [String: ApprovalGroup] = [:]
         for approval in pending where approval.site == nil {
-            let known = explainer.process(name: approval.process, path: approval.path, identifier: approval.app)
             let apple = isApple(approval)
+            let candidate = explainer.process(name: approval.process, path: approval.path, identifier: approval.app)
+            // Never trust a built-in description or macOS feature on process name/identifier alone: Apple entries need
+            // an Apple-anchored signature, and third-party entries need a valid developer-signed binary.
+            let known: ExplainerProcess? = candidate.flatMap { entry in
+                if ApprovalFeatures.feature(for: entry.slug) != nil || entry.maker == "Apple" || entry.ids.contains(where: { $0.hasPrefix("com.apple.") }) {
+                    return apple ? entry : nil
+                }
+                return approval.signatureValid && approval.team != nil ? entry : nil
+            }
             let bundle = approval.path.flatMap(ProcessOwnership.outerApplication(in:))
             let id: String, group: ApprovalGroup
-            if let known, let feature = ApprovalFeatures.feature(for: known.slug) {
+            if apple, let known, let feature = ApprovalFeatures.feature(for: known.slug) {
                 id = "feature:" + feature.id
                 group = ApprovalGroup(id: id, title: feature.title, summary: feature.summary, breaks: feature.breaks, verdict: nil, feature: feature,
                                       apple: apple, bundlePath: nil, ownerBundleID: nil, members: [])
@@ -254,8 +262,29 @@ public enum ApprovalGuide {
         for member in group.members { decide(member, allowed: allowed, duration: duration, store: store) }
         guard duration != .once else { return [] }
         let keys = group.ruleKeys(explainer: explainer)
-        for key in keys where !waiting.contains(key) {
-            if duration == .hour { store.setTemporary(key, allowed: allowed, minutes: 60) } else { store.setAllowed(key, allowed) }
+        let extraKeys = keys.filter { !waiting.contains($0) }
+        if !extraKeys.isEmpty {
+            // Batch all extra rule writes into a single preferences mutation instead of N disk saves + N filter syncs.
+            let teamsBlocked = allowed ? TeamsRuleEnforcement.blockedAppSet() : []
+            var prefs = store.preferences
+            let profileKey = prefs.profile.rawValue
+            let expires = Date().addingTimeInterval(60 * 60)
+            var changed = false
+            for key in extraKeys where !teamsBlocked.contains(key) {
+                changed = true
+                if duration == .hour {
+                    var temp = prefs.temporaryRules ?? [:]
+                    temp["\(profileKey)|\(key)"] = TemporaryRule(allowed: allowed, expires: expires)
+                    prefs.temporaryRules = temp
+                } else {
+                    var rules = prefs.rules[profileKey] ?? [:]
+                    rules[key] = allowed
+                    prefs.rules[profileKey] = rules
+                    let temporaryKey = "\(profileKey)|\(key)"
+                    prefs.temporaryRules?.removeValue(forKey: temporaryKey)
+                }
+            }
+            if changed { store.preferences = prefs }
         }
         return keys
     }

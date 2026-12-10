@@ -258,15 +258,19 @@ public final class ProtectionIndex: @unchecked Sendable {
             return found
         }
         if let host, !host.isEmpty {
-            let bytes = Array(host.utf8)
+            let utf8 = host.utf8
             if HostName.isAddress(host) {
-                if let found = lists(Self.key(bytes)) { return Match(entry: host, lists: found) }
+                if let found = lists(Self.key(utf8)) { return Match(entry: host, lists: found) }
             } else {
                 // Each suffix with at least one dot: a.evil.example, evil.example; never example alone.
-                var start = 0
-                while let dot = bytes[start...].firstIndex(of: 46) {
-                    if let found = lists(Self.key(bytes[start...])) { return Match(entry: String(decoding: bytes[start...], as: UTF8.self), lists: found) }
-                    start = dot + 1
+                var start = utf8.startIndex
+                while let dot = utf8[start...].firstIndex(of: 46) {
+                    let slice = utf8[start...]
+                    if let found = lists(Self.key(slice)) {
+                        let matched = start == utf8.startIndex ? host : String(decoding: slice, as: UTF8.self)
+                        return Match(entry: matched, lists: found)
+                    }
+                    start = utf8.index(after: dot)
                 }
             }
         }
@@ -373,12 +377,41 @@ public enum ProtectionCheck {
     /// Apple's and Kilobat's own domains: Apple system services and Kilobat's updates never meet a list's false positive.
     static let neverBlocked = ["apple.com", "icloud.com", "icloud-content.com", "mzstatic.com", "apple-cloudkit.com", "cdn-apple.com", "aaplimg.com",
                                "apple-dns.net", "apple-dns.cn", "apple.news", "me.com", "itunes.com", "kilobat.app"]
+    private static let neverBlockedEntries: [(host: String, suffix: String)] = neverBlocked.map { ($0, "." + $0) }
 
     static func exempt(_ host: String?, address: String?, settings: ProtectionSettings) -> Bool {
         if HostName.isLocal(host, address: address) { return true }
         if settings.allows(host) || settings.allows(address) { return true }
         guard let host else { return false }
-        return neverBlocked.contains { host == $0 || host.hasSuffix("." + $0) }
+        return neverBlockedEntries.contains { host == $0.host || host.hasSuffix($0.suffix) }
+    }
+
+    static func threatNormalized(host: String?, address: String?, settings: ProtectionSettings, index: ProtectionIndex?, agent: () -> AgentOwner?) -> ProtectionDetail? {
+        guard settings.threats || settings.agentGuard else { return nil }
+        if let index, let match = index.match(host: host, address: address, in: ProtectionCategory.threats) {
+            if settings.threats { return detail(match, agent: agent()) }
+            if let owner = agent() { return detail(match, agent: owner) }
+        }
+        guard settings.agentGuard else { return nil }
+        if let host, !HostName.isAddress(host), let kind = AgentHostRules.share(host), let owner = agent() {
+            return ProtectionDetail(kind: .agentGuard, list: kind, host: host, agent: owner.agent.name, agentPID: owner.pid, process: owner.process, agentHostApp: owner.hostApp)
+        }
+        if let host, HostName.isAddress(host), let owner = agent() {
+            return ProtectionDetail(kind: .agentGuard, list: "raw IP address", host: host, agent: owner.agent.name, agentPID: owner.pid, process: owner.process, agentHostApp: owner.hostApp)
+        }
+        return nil
+    }
+
+    static func subscribedNormalized(host: String?, address: String?, settings: ProtectionSettings, index: ProtectionIndex?) -> (entry: String, list: String)? {
+        guard settings.blocklists, let index else { return nil }
+        guard let match = index.match(host: host, address: address, in: [.blocklist]), let list = match.lists.first else { return nil }
+        return (match.entry, list.name)
+    }
+
+    static func trackerNormalized(host: String?, settings: ProtectionSettings, index: ProtectionIndex?) -> ProtectionDetail? {
+        guard settings.trackers, let index, let host else { return nil }
+        guard let match = index.match(host: host, in: [.tracker]) else { return nil }
+        return detail(match, agent: nil)
     }
 
     static func names(_ flow: FilterPolicy.Flow) -> (host: String?, address: String?) {
@@ -398,37 +431,24 @@ public enum ProtectionCheck {
         guard settings.threats || settings.agentGuard else { return nil }
         let (host, address) = names(flow)
         guard host != nil || address != nil, !exempt(host, address: address, settings: settings) else { return nil }
-        if let index, let match = index.match(host: host, address: address, in: ProtectionCategory.threats) {
-            if settings.threats { return detail(match, agent: agent()) }
-            if let owner = agent() { return detail(match, agent: owner) }
-        }
-        guard settings.agentGuard else { return nil }
-        if let host, !HostName.isAddress(host), let kind = AgentHostRules.share(host), let owner = agent() {
-            return ProtectionDetail(kind: .agentGuard, list: kind, host: host, agent: owner.agent.name, agentPID: owner.pid, process: owner.process, agentHostApp: owner.hostApp)
-        }
-        // Only when the destination was asked for by address: a name Kilobat couldn't see is not a raw IP.
-        if let host, HostName.isAddress(host), let owner = agent() {
-            return ProtectionDetail(kind: .agentGuard, list: "raw IP address", host: host, agent: owner.agent.name, agentPID: owner.pid, process: owner.process, agentHostApp: owner.hostApp)
-        }
-        return nil
+        return threatNormalized(host: host, address: address, settings: settings, index: index, agent: agent)
     }
 
     /// Trackers, after the person's own allow rules.
     public static func tracker(_ flow: FilterPolicy.Flow, settings: ProtectionSettings, index: ProtectionIndex?) -> ProtectionDetail? {
-        guard settings.trackers, let index else { return nil }
+        guard settings.trackers, index != nil else { return nil }
         let (host, address) = names(flow)
-        guard let host, !exempt(host, address: address, settings: settings), let match = index.match(host: host, in: [.tracker]) else { return nil }
-        return detail(match, agent: nil)
+        guard host != nil || address != nil, !exempt(host, address: address, settings: settings) else { return nil }
+        return trackerNormalized(host: host, settings: settings, index: index)
     }
 
     /// Blocklists subscribed to by URL, for every app: the matched entry and the list's name. The local network,
     /// Apple's and Kilobat's own domains and allowed sites stay out of reach, so a list's mistake can't break macOS.
     public static func subscribed(_ flow: FilterPolicy.Flow, settings: ProtectionSettings, index: ProtectionIndex?) -> (entry: String, list: String)? {
-        guard settings.blocklists, let index else { return nil }
+        guard settings.blocklists, index != nil else { return nil }
         let (host, address) = names(flow)
-        guard host != nil || address != nil, !exempt(host, address: address, settings: settings),
-              let match = index.match(host: host, address: address, in: [.blocklist]), let list = match.lists.first else { return nil }
-        return (match.entry, list.name)
+        guard host != nil || address != nil, !exempt(host, address: address, settings: settings) else { return nil }
+        return subscribedNormalized(host: host, address: address, settings: settings, index: index)
     }
 
     /// Only for the rule inspector: the site the person allowed ("Allow this site") that keeps a host one of the lists

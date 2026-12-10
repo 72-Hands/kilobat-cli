@@ -134,19 +134,21 @@ public final class RouterSession: RouterTransport, @unchecked Sendable {
         }
     }
 
-    /// As `send`, reading at most `limit` bytes of the body: more is refused while it arrives, not after.
+    /// As `send`, reading at most `limit` bytes of the body in network chunks: more is refused while it arrives, not after.
     public func send(_ request: URLRequest, limit: Int) async throws -> (Data, HTTPURLResponse) {
         guard let host = request.url?.host, RouterAddress.isLocal(host, loopback: loopback) else { throw RouterAPIError.notLocal }
+        let collector = BoundedCollector(limit: limit)
         do {
-            let (bytes, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse else { throw RouterAPIError.unexpected("not HTTP") }
-            if response.expectedContentLength > Int64(limit) { bytes.task.cancel(); throw RouterAPIError.unexpected("reply too large") }
-            var data = Data()
-            for try await byte in bytes {
-                data.append(byte)
-                if data.count > limit { bytes.task.cancel(); throw RouterAPIError.unexpected("reply too large") }
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    let task = session.dataTask(with: request)
+                    collector.start(task: task, continuation: continuation)
+                    task.delegate = collector
+                    task.resume()
+                }
+            } onCancel: {
+                collector.cancel()
             }
-            return (data, http)
         } catch let error as URLError {
             if request.url?.scheme == "https", let seen = fingerprint, seen != pin, !trustAny,
                [.cancelled, .serverCertificateUntrusted, .serverCertificateHasUnknownRoot, .secureConnectionFailed].contains(error.code) {
@@ -154,6 +156,76 @@ public final class RouterSession: RouterTransport, @unchecked Sendable {
             }
             throw RouterAPIError.unreachable(error.localizedDescription)
         }
+    }
+}
+
+/// Chunked URLSessionDataDelegate replacing per-byte AsyncBytes iteration while enforcing an exact byte cap.
+private final class BoundedCollector: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let limit: Int
+    private let lock = NSLock()
+    private var data = Data()
+    private var response: HTTPURLResponse?
+    private var task: URLSessionDataTask?
+    private var continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
+    private var overflowed = false
+
+    init(limit: Int) { self.limit = limit }
+
+    func start(task: URLSessionDataTask, continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>) {
+        lock.withLock { self.task = task; self.continuation = continuation }
+    }
+
+    func cancel() {
+        let active = lock.withLock { task }
+        active?.cancel()
+    }
+
+    private func finish(_ result: Result<(Data, HTTPURLResponse), Error>) {
+        let cont: CheckedContinuation<(Data, HTTPURLResponse), Error>? = lock.withLock {
+            let c = continuation; continuation = nil; task = nil; return c
+        }
+        cont?.resume(with: result)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            finish(.failure(RouterAPIError.unexpected("not HTTP")))
+            return
+        }
+        if response.expectedContentLength > Int64(limit) {
+            lock.withLock { overflowed = true }
+            completionHandler(.cancel)
+            finish(.failure(RouterAPIError.unexpected("reply too large")))
+            return
+        }
+        lock.withLock {
+            self.response = http
+            if response.expectedContentLength > 0 { data.reserveCapacity(Int(response.expectedContentLength)) }
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        let exceeded: Bool = lock.withLock {
+            if overflowed { return true }
+            if data.count + chunk.count > limit { overflowed = true; return true }
+            data.append(chunk)
+            return false
+        }
+        if exceeded {
+            dataTask.cancel()
+            finish(.failure(RouterAPIError.unexpected("reply too large")))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let (body, http, didOverflow) = lock.withLock { (data, response, overflowed) }
+        if didOverflow { finish(.failure(RouterAPIError.unexpected("reply too large"))); return }
+        if let error { finish(.failure(error)); return }
+        guard let http else { finish(.failure(RouterAPIError.unexpected("not HTTP"))); return }
+        finish(.success((body, http)))
     }
 }
 

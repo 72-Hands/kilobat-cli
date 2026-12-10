@@ -226,7 +226,7 @@ public extension SupportReport {
     }
 
     internal static var batSVG: String {
-        ##"<svg viewBox="0 0 26 22" width="22" height="19" aria-hidden="true"><path fill="#7a5cf0" d="M2 5 Q6 10 10 8 V2 L13 6 L16 2 V8 Q20 10 24 5 L25 17 Q22 13 20 16 Q17 13 16 18 L13 21 L10 18 Q9 13 6 16 Q4 13 1 17Z"/></svg>"##
+        ##"<svg viewBox="12 16 76 73" width="22" height="19" aria-hidden="true"><path fill="none" stroke="#7a5cf0" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" d="M50 86Q55 76 59 71A12.5 12.5 0 0 1 82 69C85 56 85 41 83 25C78 40 69 49 61 49C51 49 41 40 41 19Q45.5 25 50 28.5Q54.5 25 59 19C59 40 49 49 39 49C31 49 22 40 17 25C15 41 15 56 18 69A12.5 12.5 0 0 1 41 71Q45 76 50 86Z"/></svg>"##
     }
 
     /// Hourly medians as two lines, with outages shaded across the hours they touched.

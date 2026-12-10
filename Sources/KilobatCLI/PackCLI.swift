@@ -111,7 +111,7 @@ import KilobatCore
             let added = result["added"] as? [String: Any]
             lines.append("✓ Added \(added?["name"] as? String ?? "the pack"): \(TrafficFormat.bytes(added?["sizeBytes"] as? UInt64 ?? 0)) for \(added?["days"] as? Int ?? 0) days.")
             for name in result["ended"] as? [String] ?? [] { lines.append("  Ended \(name), which counted the same networks.") }
-            lines.append("  The networks it counts are metered now. Set alerts and holding uploads in Kilobat Settings › Data & budgets › Prepaid packs (Pro).")
+            lines.append("  The networks it counts are metered now. Set alerts and holding uploads in Kilobat Settings › Networks › All networks › Prepaid packs (Pro).")
         case .correct: lines.append("✓ Corrected \((result["corrected"] as? [String: Any])?["name"] as? String ?? "the pack") to the carrier’s figure.")
         case .end: lines.append("✓ Ended \(result["endedPack"] as? String ?? "the pack"). It stays in the history.")
         case .status: break

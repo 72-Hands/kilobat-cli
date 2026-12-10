@@ -65,7 +65,8 @@ import Observation
     private func tick(_ diagnostics: DiagnosticStore) async {
         let now = Date()
         guard !diagnostics.sleeping, let output = BluetoothAudioProbe.output(), output.playing else {
-            check = nil; lastBytes = nil
+            if check != nil { check = nil }
+            lastBytes = nil
             observe(playing: false, lineUp: false, now: now)
             return
         }

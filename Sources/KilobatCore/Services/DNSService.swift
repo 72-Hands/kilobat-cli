@@ -29,7 +29,10 @@ public enum DNSService {
         }
         let escaped = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
         let result = await CommandRunner.run("/usr/bin/osascript", ["-e", "do shell script \"\(escaped)\" with administrator privileges"], timeout: 120)
-        guard result.status == 0 else { throw DiagnosticError(result.output.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        guard result.status == 0 else {
+            if result.output.contains("-128") { throw CancellationError() }
+            throw DiagnosticError(NetworkTools.cleanScriptError(result.output))
+        }
         let check = await CommandRunner.run("/usr/sbin/networksetup", ["-getdnsservers", service])
         guard check.status == 0 else { throw DiagnosticError("DNS was applied, but the new configuration could not be read. Check System Settings.") }
         if DNSHelperRequest.verifiedServers(check.output) != choice.servers {

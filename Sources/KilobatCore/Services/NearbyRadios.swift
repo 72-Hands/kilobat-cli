@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import Observation
 
@@ -154,11 +155,30 @@ public enum NearbyRadios {
         if name.hasPrefix("airplay") { return "AirPlay" }
         return process
     }
+    /// Checks whether `awdl0` exists and has `IFF_UP` via `getifaddrs()` without spawning `/sbin/ifconfig`.
+    public static func awdlInterfaceUp() -> Bool? {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let first = head else { return nil }
+        defer { freeifaddrs(head) }
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let ptr = cursor {
+            let item = ptr.pointee
+            cursor = item.ifa_next
+            if let name = item.ifa_name, strcmp(name, "awdl0") == 0 {
+                return (item.ifa_flags & UInt32(IFF_UP)) != 0
+            }
+        }
+        return nil
+    }
+
     public enum AWDLUsers: Sendable { case whenUp, whenActive, never }
     /// `users`: the on-demand callers list who uses the link whenever it is up (`.whenUp`); watchers that only act on an
     /// active link ask `.whenActive`, and those that only need the link's state `.never`, so lsof doesn't run for nothing.
     public static func awdlStatus(users: AWDLUsers = .whenUp) async -> AWDLStatus {
-        await awdlStatus(users: users, interface: { await CommandRunner.run("/sbin/ifconfig", ["awdl0"]) }, sockets: { await CommandRunner.run("/usr/sbin/lsof", ["-nP", "-i6", "+c", "0", "-F", "pcn"], timeout: 5) })
+        // Fast path via getifaddrs: if awdl0 is absent or down, skip spawning /sbin/ifconfig completely.
+        guard let up = awdlInterfaceUp() else { return AWDLStatus(available: false, up: false, active: false) }
+        guard up else { return AWDLStatus(available: true, up: false, active: false) }
+        return await awdlStatus(users: users, interface: { await CommandRunner.run("/sbin/ifconfig", ["awdl0"]) }, sockets: { await CommandRunner.run("/usr/sbin/lsof", ["-nP", "-i6", "+c", "0", "-F", "pcn"], timeout: 5) })
     }
     static func awdlStatus(users mode: AWDLUsers, interface: () async -> CommandResult, sockets: () async -> CommandResult) async -> AWDLStatus {
         let interface = await interface()

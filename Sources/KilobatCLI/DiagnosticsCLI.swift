@@ -7,7 +7,8 @@ enum DiagnosticsCLI {
         switch args[0] {
         case "diagnose":
             guard args.dropFirst().allSatisfy({ $0 == "--json" }) else { throw CLIError("Use diagnose [--json].") }
-            let snapshot = await DiagnosticProbe().snapshot()
+            let path = await ExitPath.current()
+            let snapshot = await DiagnosticProbe().snapshot(path: path)
             let ssid = snapshot.radio.ssid == nil ? await WiFiCLI.appSSID() : nil
             if args.contains("--json") { print(String(decoding: try diagnoseJSON(snapshot, ssid: ssid, ipv6: await IPv6Probe.summary()), as: UTF8.self)) }
             else {
@@ -100,8 +101,14 @@ enum DiagnosticsCLI {
     // The --json shapes below are shared with `kilobat mcp`, so agents see the same fields either way.
     /// `ssid` fills in the name macOS hides from the CLI, as the running app reports it.
     static func diagnoseJSON(_ snapshot: DiagnosticSnapshot, ssid: String? = nil, ipv6: IPv6Summary? = nil) throws -> Data {
-        try encode(DiagnosticOutput(measurements: snapshot, ssid: snapshot.radio.ssid ?? ssid, health: snapshot.health.rawValue, advice: snapshot.advice, signalScore: snapshot.radio.score, signalNoiseRatio: snapshot.radio.snr,
-                                    routerLatencyMs: snapshot.router?.average, internetLatencyMs: snapshot.internet.average, internetJitterMs: snapshot.internet.jitter, ipv6: ipv6))
+        let brief = HealthBrief.reading(snapshot, ipv6: ipv6.flatMap { $0.confirmed ? $0.verdict : nil })
+        return try encode(DiagnosticOutput(measurements: snapshot, ssid: snapshot.radio.ssid ?? ssid, health: snapshot.health.rawValue,
+                                    verdict: brief.verdict, verdictTone: brief.tone.name, lead: brief.lead.map { Finding($0) }, also: brief.also.map { Finding($0) },
+                                    advice: snapshot.advice, signalScore: snapshot.radio.score, signalNoiseRatio: snapshot.radio.snr,
+                                    routerLatencyMs: snapshot.router?.average, internetLatencyMs: snapshot.measured.average, internetJitterMs: snapshot.measured.jitter,
+                                    internetLossPercent: snapshot.pingUnanswered && !snapshot.pingBypassed ? nil : snapshot.measured.lossPercent,
+                                    internetMeasuredBy: snapshot.pingBypassed ? "https" : "ping", via: snapshot.via, proxy: snapshot.viaProxy == true,
+                                    proxyAddsMs: snapshot.proxyAdds, lineLatencyMs: snapshot.line?.average, pingPassesTunnel: snapshot.pingBypassed ? false : nil, ipv6: ipv6))
     }
     /// Scan results with unmeasured noise, channel and band as null, so agents never compute SNR against 0 dBm.
     static func scanJSON(_ networks: [NearbyNetwork]) throws -> Data {
@@ -131,17 +138,42 @@ enum DiagnosticsCLI {
         return try encoder.encode(value)
     }
     private static func printJSON<T: Encodable>(_ value: T) throws { print(String(decoding: try encode(value), as: UTF8.self)) }
+    /// One of Health's findings as the app words it: the title, its evidence and its tone.
+    private struct Finding: Encodable {
+        let title: String, evidence: String, tone: String
+        init(_ issue: HealthIssue) { title = issue.title; evidence = issue.evidence; tone = issue.tone.name }
+    }
     private struct DiagnosticOutput: Encodable {
         let measurements: DiagnosticSnapshot
         let ssid: String?
         let health: String
+        /// The app's one verdict for this reading, such as "Healthy", "Slow" or "Internet down", and its colour:
+        /// good, note, actionable or outage (red only for no internet).
+        let verdict: String
+        let verdictTone: String
+        /// The likeliest cause, and up to two more, as Health's card shows them.
+        let lead: Finding?
+        let also: [Finding]
         let advice: [String]
         let signalScore: Int?
         let signalNoiseRatio: Int?
         let routerLatencyMs: Double?
         let internetLatencyMs: Double?
         let internetJitterMs: Double?
-        /// The IPv6 verdict and the six facts behind it; never an address.
+        /// Share of failed probes from the reading that answered; null when ping is blocked but HTTPS works.
+        let internetLossPercent: Double?
+        /// "https" through a proxy's tunnel, where ping times nothing; "ping" otherwise.
+        let internetMeasuredBy: String
+        /// The tunnel the probes went through, such as "mihomo (Kumo)"; null when direct.
+        let via: String?
+        let proxy: Bool
+        /// What the proxy hop adds to a round trip: HTTPS through it against TCP around it.
+        let proxyAddsMs: Double?
+        /// The line's own latency: around the proxy when one carries traffic.
+        let lineLatencyMs: Double?
+        /// False when a proxy's tunnel carries the traffic and ping isn't a reading of the path.
+        let pingPassesTunnel: Bool?
+        /// The IPv6 verdict and the facts behind it; never an address.
         let ipv6: IPv6Summary?
     }
     private struct ScanOutput: Encodable {

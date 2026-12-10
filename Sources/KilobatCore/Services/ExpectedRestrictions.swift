@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// A read-only guide of what public reports say is restricted in a country.
 /// The file is a snapshot. Kilobat does not scan test lists, and it does not fetch this file in the background.
@@ -137,12 +138,36 @@ public enum ExpectedRestrictions {
         return file
     }
 
+    private struct CachedGuide: Sendable {
+        let overridePath: String?
+        let path: String
+        let modified: Date?
+        let size: Int64
+        let file: File
+    }
+    private static let guideCache = OSAllocatedUnfairLock<CachedGuide?>(initialState: nil)
+
     /// The snapshot on disk. Missing and unreadable files throw. Nothing is downloaded.
     public static func load() throws -> File {
+        let overridePath = ProcessInfo.processInfo.environment["KILOBAT_RESTRICTIONS"]
+        if let cached = guideCache.withLock({ $0 }), cached.overridePath == overridePath {
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: cached.path),
+               (attrs[.modificationDate] as? Date) == cached.modified,
+               (attrs[.size] as? NSNumber)?.int64Value == cached.size {
+                return cached.file
+            }
+        }
         guard let url = locate() else {
             throw ExpectedRestrictionsError("Kilobat has no restrictions guide. It ships with the app as restrictions-latest.json.")
         }
-        return try read(url)
+        let file = try read(url)
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let entry = CachedGuide(overridePath: overridePath, path: url.path,
+                                modified: attrs?[.modificationDate] as? Date,
+                                size: (attrs?[.size] as? NSNumber)?.int64Value ?? -1,
+                                file: file)
+        guideCache.withLock { $0 = entry }
+        return file
     }
 
     public static func read(_ url: URL) throws -> File {

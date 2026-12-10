@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// What a service's public status page says right now, read into one shape whatever the page's format.
 /// Kilobat only repeats the page: it never calls something down unless the page says so.
@@ -461,16 +462,26 @@ public enum ServiceStatusParser {
 
     // MARK: Helpers
 
+    private struct LockedISO: @unchecked Sendable { let formatter: ISO8601DateFormatter }
+    private static let isoFractional: OSAllocatedUnfairLock<LockedISO> = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return OSAllocatedUnfairLock(initialState: LockedISO(formatter: f))
+    }()
+    private static let isoPlain: OSAllocatedUnfairLock<LockedISO> = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return OSAllocatedUnfairLock(initialState: LockedISO(formatter: f))
+    }()
+
     static func date(_ text: String?) -> Date? {
         guard let text, !text.isEmpty else { return nil }
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: text) { return date }
-        formatter.formatOptions = [.withInternetDateTime]
-        if let date = formatter.date(from: text) { return date }
+        if let date = isoFractional.withLock({ $0.formatter.date(from: text) }) { return date }
+        if let date = isoPlain.withLock({ $0.formatter.date(from: text) }) { return date }
         // Microsoft writes seven fractional digits, which ISO8601DateFormatter refuses.
         if let dot = text.firstIndex(of: "."), let zone = text[dot...].firstIndex(where: { $0 == "+" || $0 == "-" || $0 == "Z" }) {
-            return formatter.date(from: String(text[..<dot]) + String(text[zone...]))
+            let trimmed = String(text[..<dot]) + String(text[zone...])
+            return isoPlain.withLock { $0.formatter.date(from: trimmed) }
         }
         return nil
     }

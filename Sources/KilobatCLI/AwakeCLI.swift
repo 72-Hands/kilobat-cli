@@ -256,7 +256,7 @@ import KilobatCore
 
     /// Asks the app for a lid hold owned by this process; the app's answer says why when it can't.
     static func holdLid(until: Date, reason: String) async throws -> LidLease {
-        let setup = "Turn on “Allow running with the lid closed” in Kilobat › Settings › Calls, streaming & Awake › Awake & agents."
+        let setup = "Turn on “Allow running with the lid closed” in Kilobat › Settings › Calls, games & streaming › Awake & agents."
         guard AppRelay.appRunning else { throw CLIError("--lid-closed needs the Kilobat app running. Open it, then: " + setup) }
         guard let data = await AppRelay.ask(LidRelayRequest.hold(until: until, owner: getpid(), reason: reason).action, timeout: .seconds(4)),
               let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -351,16 +351,19 @@ import KilobatCore
     static func conditions(holdUntil: Date? = nil) async -> [String: Any] {
         async let path = currentPath()
         async let exit = ExitPath.current()
-        async let ping = DiagnosticProbe.ping("1.1.1.1", count: 4, interval: 0.25)
+        async let pinged = DiagnosticProbe.ping("1.1.1.1", count: 4, interval: 0.25)
         async let assertions = CommandRunner.run("/usr/bin/pmset", ["-g", "assertions"], timeout: 3)
         async let answer = AppRelay.ask("connection", timeout: .seconds(3))
-        let (link, internet, power) = (await path, await ping, PowerState.read())
+        let exitRead = await exit
+        // Through a proxy's tunnel ping times nothing: HTTPS through it stands in.
+        let internet = exitRead.throughProxy ? await PathProbe.https(count: 3) : await pinged
+        let (link, power) = (await path, PowerState.read())
         let app = await answer.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
         let store = TrafficStore(startMonitoring: false), cost = WiFiCLI.currentCost(store, app: app), metered = cost.metered(os: link.expensive)
         // Paused only while the app's network filter enforces it.
         let updatersPaused = UpdaterPause.active(store.preferences, metered: metered) && app?["filteringActive"] as? Bool == true
-        let exitPath = await exit
-        let vpn = exitPath.tunnel ? exitPath.interface : nil
+        let exitPath = exitRead
+        let vpn = exitPath.tunnel && !exitPath.throughProxy ? exitPath.interface : nil
         let killSwitch = ProxyCLI.killSwitch(app)
         let reasons = Array(Set(DiagnosticProbe.matches(#"named: "(Kilobat[^"]*)""#, in: await assertions.output))).sorted()
 
@@ -371,16 +374,18 @@ import KilobatCore
         if updatersPaused { advice.append("Kilobat pauses app and system updaters here; apps that update from inside themselves still can.") }
         if link.constrained { advice.append("Low Data Mode is on: keep transfers small.") }
         if link.connected, let average = internet.average {
-            if (internet.lossPercent ?? 0) >= 5 || average > 150 { advice.append("Unstable internet (\(Int(average)) ms, \(Int(internet.lossPercent ?? 0))% loss): expect slow transfers and retries.") }
+            if (internet.lossPercent ?? 0) >= 5 || average > (exitRead.throughProxy ? DiagnosticSnapshot.slowProxy : 150) { advice.append("Unstable internet (\(Int(average)) ms, \(Int(internet.lossPercent ?? 0))% loss): expect slow transfers and retries.") }
         } else if link.connected { advice.append("The internet didn’t answer a ping; some networks block it. If requests fail, run diagnose_connection.") }
-        if let vpn { advice.append("Traffic goes through a VPN (\(exitPath.vpnName.map { "\($0), \(vpn)" } ?? vpn)); some hosts may be blocked or slower.") }
+        if exitPath.throughProxy, let via = exitPath.via { advice.append("Traffic goes through a proxy (\(via))\(exitPath.ipv6Outside ? "; IPv6 goes direct" : ""); latency is timed over HTTPS through it, as ping doesn't pass it.") }
+        else if let vpn { advice.append("Traffic goes through a VPN (\(exitPath.vpnName.map { "\($0), \(vpn)" } ?? vpn)); some hosts may be blocked or slower.") }
         else if exitPath.vpn == .partial { advice.append("\(exitPath.vpnName ?? "A VPN") is connected but the default route doesn't use it; only some destinations go through it.") }
         if !power.onAC { advice.append("On battery" + (power.batteryPercent.map { " at \($0)%" } ?? "") + ((power.batteryPercent ?? 100) < 25 ? ": plug in before a long run." : ".")) }
         if power.lowPowerMode { advice.append("Low Power Mode is on: builds and transfers run slower.") }
         if ["serious", "critical"].contains(power.thermal) { advice.append("The Mac is running hot (\(power.thermal)): heavy work will be throttled.") }
         if advice.isEmpty { advice.append("Good conditions: online, unmetered, on power.") }
 
-        let vpnFields: [String: Any] = ["vpn": vpn != nil, "vpnInterface": vpn ?? NSNull(), "vpnName": exitPath.vpnName ?? NSNull(), "vpnConnected": exitPath.connected]
+        let vpnFields: [String: Any] = ["vpn": vpn != nil, "vpnInterface": vpn ?? NSNull(), "vpnName": exitPath.throughProxy ? NSNull() : exitPath.vpnName ?? NSNull(), "vpnConnected": exitPath.connected,
+                                        "via": exitPath.via ?? NSNull(), "proxy": exitPath.throughProxy, "internetMeasuredBy": exitPath.throughProxy ? "https" : "ping"]
         return cost.fields(os: link.expensive).merging(vpnFields) { $1 }.merging(["connected": link.connected, "network": link.kind, "interface": link.interface ?? NSNull(), "lowDataMode": link.constrained,
                 "internetLatencyMs": internet.average.map { WiFiCLI.tenths($0) } ?? NSNull(), "internetLossPercent": internet.lossPercent ?? NSNull(),
                 "power": ["batteryPercent": power.batteryPercent ?? NSNull(), "onAC": power.onAC, "thermal": power.thermal, "lowPowerMode": power.lowPowerMode] as [String: Any],

@@ -46,21 +46,37 @@ public final class DiagnosticStore: NSObject, @preconcurrency CLLocationManagerD
     public let portalAlternative = PortalAlternative()
     /// Router check-up: whether the router has been getting slower over days, from the checks below.
     public let router = RouterWatch()
-    /// Off in Lite, which has no router check-up: then no check is kept for it.
-    public var watchesRouter = true
     /// Which mesh node or access point the Mac is on, and whether a much closer one is in range.
     public let nodes = NodeWatch()
-    /// Off in Lite, which doesn't scan in the background.
-    public var watchesNodes = true
     /// Fastest DNS: quiet resolver runs per network and, when the person turns it on (Pro), the switch on joining.
     public let fastestDNS = FastestDNSWatch()
-    /// Off in Lite, which has neither the panel nor Kilobat's helper.
-    public var watchesDNS = true
     /// This Mac's network ports' byte total at the previous check, for telling quiet checks from busy ones.
     private var lastPortBytes: (bytes: UInt64, date: Date)?
     @ObservationIgnored private(set) var networkRevision = 0
     public var snapshot: DiagnosticSnapshot? {
         didSet { if snapshot?.networkKey != oldValue?.networkKey { networkRevision &+= 1 } }
+    }
+    /// The worst finding Health lists under its headline, as Health last drew it, and the network it was for.
+    public private(set) var findingsLevel: ConnectionHealth?
+    @ObservationIgnored private var findingsNetwork: String?
+    /// Health reports what it lists, so the popover's header and Health's headline say the same thing.
+    public func reportFindings(_ level: ConnectionHealth?) {
+        guard level != findingsLevel || findingsNetwork != snapshot?.networkKey else { return }
+        findingsLevel = level; findingsNetwork = snapshot?.networkKey
+    }
+    /// The worst finding Health lists under Also seen, on the network it was drawn for: what the brief can't see itself.
+    public var listedFindings: ConnectionHealth? {
+        guard let snapshot, findingsNetwork == snapshot.networkKey else { return nil }
+        return findingsLevel
+    }
+    /// The app's Health brief, as the three-step reading: set once by the app, so the header, Health and the Overview card
+    /// read one verdict. Without it (tests, the CLI's store) the reading and the listed findings decide.
+    @ObservationIgnored public var briefHealth: (@MainActor () -> ConnectionHealth?)?
+    /// The one verdict the header, Health and the Overview card show. Nil before the first check.
+    public var verdict: ConnectionHealth? {
+        guard let snapshot else { return nil }
+        if let briefHealth, let health = briefHealth() { return health }
+        return HealthVerdict.combine(snapshot.health, findings: listedFindings)
     }
     public let survey = SurveyJournal()
     /// Each network's devices with the person's names and answers, for the Devices tab and new-device alerts.
@@ -127,7 +143,7 @@ public final class DiagnosticStore: NSObject, @preconcurrency CLLocationManagerD
     public var signalHistory: [Double] = []
     public var bestScore = 0
     public var speakDirections = false
-    private let speech = AVSpeechSynthesizer()
+    @ObservationIgnored private lazy var speech = AVSpeechSynthesizer()
     private var lastSpoken = Date.distantPast
     private var lastDirection = ""
     private var surfaces: [UUID: (radar: Bool, menuBar: Bool)] = [:]
@@ -205,8 +221,6 @@ public final class DiagnosticStore: NSObject, @preconcurrency CLLocationManagerD
     private var diagnosticTask: Task<Void, Never>?
     private var speedTask: Task<Void, Never>?
     private var notifications: [NSObjectProtocol] = []
-    /// Off in Lite: the wake watch runs a lookup and a web request after each wake.
-    public var watchesWakes = true
     /// When the Mac went to sleep and the interface it was using, for the next wake's stage timing.
     private var sleptAt: Date?
     /// Sleeps so far, so a check that a sleep caught can tell.
@@ -283,7 +297,6 @@ public final class DiagnosticStore: NSObject, @preconcurrency CLLocationManagerD
     }
     /// Times each step of the connection coming back, then keeps it in the journal with the network it came back on.
     private func didWake(_ woke: Date) {
-        guard watchesWakes else { return }
         let interface = sleptInterface, slept = sleptAt
         wakeTask?.cancel()
         wakeTask = Task { [weak self] in
@@ -438,7 +451,7 @@ public final class DiagnosticStore: NSObject, @preconcurrency CLLocationManagerD
         if offline { IdleCounters.bump("check offline") }
         let before = Self.portBytes(), started = Date(), slept = sleepCount
         let beforePath = pathRevision
-        var sample = await probe.snapshot(checkPortal: false, offline: offline)
+        var sample = await probe.snapshot(checkPortal: false, offline: offline, path: exitPath)
         // A check the Mac slept through timed out on the frozen probes: it is dropped, and the woken network checked at once.
         guard slept == sleepCount else { diagnosing = false; promptCheck = true; lastCheck = .distantPast; checkPause?.cancel(); return }
         let after = Self.portBytes(), finished = Date()
@@ -466,10 +479,11 @@ public final class DiagnosticStore: NSObject, @preconcurrency CLLocationManagerD
                                                         sinceBytes: since?.0, sinceSeconds: since?.1)
             lastPortBytes = after.map { ($0, finished) }
             // A device's own Wi-Fi has no internet by design: nothing there to judge a router, mesh or DNS by.
-            let device = sample.setupNetwork != nil
-            if watchesRouter && !device { await router.observe(sample, busy: busy, interval: gap) }
-            if watchesNodes && !device { await nodes.observe(sample, locationAllowed: locationAllowed) }
-            if watchesDNS && !device { await fastestDNS.observe(dnsContext(sample, secondary: other, busy: busy)) }
+            if sample.setupNetwork == nil {
+                await router.observe(sample, busy: busy, interval: gap)
+                await nodes.observe(sample, locationAllowed: locationAllowed)
+                await fastestDNS.observe(dnsContext(sample, secondary: other, busy: busy))
+            }
             if automaticTrace, let incident = journal.events.last(where: { $0.kind == "Unreachable" && $0.end == nil }), tracedIncident != incident.id {
                 tracedIncident = incident.id
                 Task { [weak self] in
@@ -672,6 +686,7 @@ public final class DiagnosticStore: NSObject, @preconcurrency CLLocationManagerD
         guard !flushingDNS else { return }
         flushingDNS = true; defer { flushingDNS = false }
         do { try await NetworkTools.flushDNS(); notice = String(localized: "DNS cache flushed."); await diagnose() }
+        catch is CancellationError { return }
         catch { self.error = error.localizedDescription }
     }
     /// The person's pick in Health › DNS. Network DNS over Kilobat's own switch is Undo: back through the helper,
@@ -691,7 +706,8 @@ public final class DiagnosticStore: NSObject, @preconcurrency CLLocationManagerD
             try await DNSService.set(choice, service: service)
             notice = choice.isNetwork ? String(localized: "\(service) now uses Network DNS.") : String(localized: "\(service) now uses \(choice.name) for DNS.")
             await diagnose()
-        } catch { self.error = error.localizedDescription }
+        } catch is CancellationError { return }
+        catch { self.error = error.localizedDescription }
     }
     public var textReport: String {
         guard let snapshot else { return String(localized: "No diagnostic sample yet. Run a check first.") }
@@ -705,21 +721,33 @@ public final class DiagnosticStore: NSObject, @preconcurrency CLLocationManagerD
         let signal = radio.rssi.map { $0.formatted() + " dBm" } ?? unavailable, noise = radio.noise.map { $0.formatted() + " dBm" } ?? unavailable, snr = radio.snr.map { $0.formatted() + " dB" } ?? unavailable
         let rate = radio.transmitMbps.map { String(format: "%.0f Mbps", locale: Locale.current, $0) } ?? unavailable
         let channel = radio.channel.map { $0.formatted() } ?? unavailable, band = radio.band ?? String(localized: "Unknown band")
-        let router = sample.gateway ?? String(localized: "Unknown"), loss = sample.internet.lossPercent.map { $0.formatted(.percent.scale(1)) } ?? unavailable
+        let router = sample.gateway ?? String(localized: "Unknown")
         let resolvers = sample.dnsServers.joined(separator: ", ")
         let portal = sample.captivePortal.map { $0 ? String(localized: "Suspected", comment: "A captive portal") : String(localized: "Not detected", comment: "A captive portal") } ?? String(localized: "Unknown")
         var lines = [String(localized: "Kilobat · Network diagnostic"), ISO8601DateFormatter().string(from: sample.date),
-                     String(localized: "Health: \(health)"), String(localized: "Network: \(network)"),
+                     String(localized: "Health: \(health)"), String(localized: "Verdict: \(HealthBrief.reading(sample).verdict)", comment: "Diagnostic report line: Health's one verdict, such as Healthy or Slow"),
+                     String(localized: "Network: \(network)"),
                      String(localized: "Signal: \(signal)"),
                      String(localized: "Noise: \(noise)"),
                      String(localized: "SNR: \(snr)"),
                      String(localized: "Transmit rate: \(rate)"),
                      String(localized: "Channel: \(channel) · \(band)"),
-                     String(localized: "Router: \(router) · \(ms(sample.router?.average))"),
-                     String(localized: "Internet ICMP (1.1.1.1): \(ms(sample.internet.average))"), String(localized: "Jitter: \(ms(sample.internet.jitter))"),
-                     String(localized: "Packet loss: \(loss)"),
-                     String(localized: "DNS lookup (example.com): \(ms(sample.dnsMilliseconds))"), String(localized: "Resolvers: \(resolvers)"),
-                     String(localized: "Captive portal: \(portal)")]
+                     String(localized: "Router: \(router) · \(ms(sample.router?.average))")]
+        if sample.pingBypassed, let via = sample.via {
+            // Ping through a proxy's tunnel times nothing: HTTPS through it, and the line around it, instead.
+            let failed = sample.https.flatMap { $0.lossPercent }.map { $0.formatted(.percent.scale(1)) } ?? unavailable
+            lines += [String(localized: "Path: through \(via)"),
+                      String(localized: "Internet HTTPS through \(via): \(ms(sample.https?.average)) · \(failed) failed"),
+                      String(localized: "Line around it (TCP to \(sample.direct?.host ?? "—")): \(ms(sample.direct?.average)) · jitter \(ms(sample.direct?.jitter))"),
+                      String(localized: "Ping doesn’t pass through \(via); not counted as loss.")]
+        } else {
+            if let via = sample.via { lines.append(String(localized: "Path: through \(via)")) }
+            let measured = sample.measured
+            lines += [String(localized: "Internet ICMP (\(measured.host)): \(ms(measured.average))"), String(localized: "Jitter: \(ms(measured.jitter))"),
+                      sample.pingUnanswered ? String(localized: "Packet loss: ping blocked, HTTPS works") : String(localized: "Packet loss: \(measured.lossPercent.map { $0.formatted(.percent.scale(1)) } ?? unavailable)")]
+        }
+        lines += [String(localized: "DNS lookup (example.com): \(ms(sample.dnsMilliseconds))"), String(localized: "Resolvers: \(resolvers)"),
+                  String(localized: "Captive portal: \(portal)")]
         if let speed {
             let down = String(format: "%.1f", locale: Locale.current, speed.downloadMbps), up = String(format: "%.1f", locale: Locale.current, speed.uploadMbps), bufferbloat = speed.bufferbloat
             lines += [String(localized: "Speed: \(down) Mbps down / \(up) Mbps up"), String(localized: "Bufferbloat: \(bufferbloat) · added latency \(ms(speed.addedLatency))")]

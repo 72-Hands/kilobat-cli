@@ -450,9 +450,9 @@ public enum AgentConnector {
         let fm = FileManager.default
         do {
             try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let permissions = (try? fm.attributesOfItem(atPath: url.path))?[.posixPermissions]
             // A settings file that is a link (to a dotfiles repo, say) is written where the link points.
             let target = url.resolvingSymlinksInPath()
+            let permissions = (try? fm.attributesOfItem(atPath: target.path))?[.posixPermissions]
             var text = value.serialized()
             // Keep the file's own ending: Claude writes its files without a final newline.
             if let old = try? Data(contentsOf: target), let last = old.last, last != UInt8(ascii: "\n") { text.removeLast() }

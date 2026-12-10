@@ -21,4 +21,54 @@ struct WiFiChoiceTests {
         #expect(join.transient)
         #expect(!join.needsPassword)
     }
+
+    @MainActor @Test func theLatestClickWaitsForTheRadioAndSkipsOlderJoins() async {
+        let queue = WiFiJoinQueue()
+        func network(_ name: String) -> WiFiChoice {
+            WiFiChoice(id: name, name: name, signal: -60, band: "5 GHz",
+                       secured: true, enterprise: false, weakSecurity: false, known: true)
+        }
+        let first = network("First"), second = network("Second"), hotspot = network("Hotspot")
+        let (events, receipt) = AsyncStream<String>.makeStream()
+        var observer = events.makeAsyncIterator()
+        var release: CheckedContinuation<Void, Never>?
+        queue.submit(first) {
+            await withCheckedContinuation { continuation in
+                release = continuation
+                receipt.yield("CoreWLAN started")
+            }
+            #expect(Task.isCancelled)
+            return (WiFiJoinAttempt(name: first.name), CancellationError())
+        } finished: { _ in
+            Issue.record("A superseded join should not replace the requested network's result")
+        }
+        #expect(queue.active?.id == first.id)
+        #expect(await observer.next() == "CoreWLAN started")
+
+        queue.submit(second) {
+            Issue.record("Only the latest waiting network should start")
+            return (WiFiJoinAttempt(name: second.name), nil)
+        } finished: { _ in }
+        queue.submit(hotspot) {
+            #expect(!Task.isCancelled)
+            receipt.yield("Hotspot started")
+            return (WiFiJoinAttempt(name: hotspot.name), nil)
+        } finished: { outcome in
+            #expect(outcome.network.id == hotspot.id)
+            receipt.finish()
+        }
+        queue.submit(hotspot) {
+            Issue.record("An extra click should not start a duplicate join")
+            return (WiFiJoinAttempt(name: hotspot.name), nil)
+        } finished: { _ in }
+
+        #expect(queue.active?.id == first.id)
+        #expect(queue.waiting?.id == hotspot.id)
+        #expect(queue.outcome == nil)
+        release?.resume()
+        #expect(await observer.next() == "Hotspot started")
+        #expect(await observer.next() == nil)
+        #expect(queue.active == nil && queue.waiting == nil)
+        #expect(queue.outcome?.network.id == hotspot.id)
+    }
 }

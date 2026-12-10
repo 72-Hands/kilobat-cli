@@ -12,7 +12,6 @@ import Observation
     public private(set) var report: HotspotThrottleReport?
     public private(set) var detecting = false
     public private(set) var detectError: String?
-    /// Off in Lite: nothing is kept.
     public var enabled = true
 
     @ObservationIgnored public var hostnames: () -> [String: String] = { [:] }

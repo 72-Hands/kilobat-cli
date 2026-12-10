@@ -78,16 +78,19 @@ public enum CaptivePortal {
         return nil
     }
 
+    private static let hintRegex = try! NSRegularExpression(pattern: #"(?i)\b(\d{1,4})[\s-]*(hours?|hrs?|minutes?|mins?)\b"#)
+    private static let htmlTagRegex = try! NSRegularExpression(pattern: #"<[^<>]+>"#)
+
     /// A length the sign-in page states, such as "1 hour of free Wi-Fi" or "60 minutes per session", in minutes.
     /// English only, and only when the page names exactly one length near a word about access; a price list of
     /// plans names several and gives nil.
     public static func hint(in body: String) -> Int? {
-        let text = body.replacingOccurrences(of: #"<[^<>]+>"#, with: " ", options: .regularExpression)
-        guard let regex = try? NSRegularExpression(pattern: #"(?i)\b(\d{1,4})[\s-]*(hours?|hrs?|minutes?|mins?)\b"#) else { return nil }
+        let full = NSRange(body.startIndex..., in: body)
+        let text = htmlTagRegex.stringByReplacingMatches(in: body, range: full, withTemplate: " ")
         let context = ["session", "access", "free", "internet", "wifi", "wi-fi", "valid", "expire", "limit", "connect", "online", "browsing"]
         var found = Set<Int>()
         let range = NSRange(text.startIndex..., in: text)
-        for match in regex.matches(in: text, range: range) {
+        for match in hintRegex.matches(in: text, range: range) {
             guard let numberRange = Range(match.range(at: 1), in: text), let unitRange = Range(match.range(at: 2), in: text),
                   let number = Int(text[numberRange]), let whole = Range(match.range, in: text) else { continue }
             let minutes = text[unitRange].lowercased().hasPrefix("h") ? number * 60 : number
@@ -133,26 +136,74 @@ public enum CaptivePortal {
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         // A proxy would answer for the check page itself; the check is about this network.
         config.connectionProxyDictionary = [:]
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
+        let reader = PortalReader(limit: 65_536)
+        let session = URLSession(configuration: config, delegate: reader, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
         // The ordinary user agent, not macOS's own: some sign-in pages answer its sheet differently from a browser.
         let request = URLRequest(url: endpoint.url)
-        do {
-            let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirects())
-            guard let http = response as? HTTPURLResponse else { return (.failed, "") }
-            // Only the start is read: an endless answer would otherwise collect in memory until the resource timeout.
-            // A body cut short still says "portal" with its status and what came.
-            var data = Data()
-            do { for try await byte in bytes { data.append(byte); if data.count >= 65_536 { break } } } catch {}
-            bytes.task.cancel()
-            let body = String(decoding: data, as: UTF8.self)
-            return (classify(endpoint, status: http.statusCode, body: body, location: http.value(forHTTPHeaderField: "Location")), body)
-        } catch { return (.failed, "") }
+        let (http, data): (HTTPURLResponse?, Data) = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let task = session.dataTask(with: request)
+                reader.start(task: task, continuation: continuation)
+                task.resume()
+            }
+        } onCancel: {
+            reader.cancel()
+        }
+        guard let http else { return (.failed, "") }
+        let body = String(decoding: data, as: UTF8.self)
+        return (classify(endpoint, status: http.statusCode, body: body, location: http.value(forHTTPHeaderField: "Location")), body)
     }
 }
 
-/// Stops at the first answer, so a redirect's Location is the sign-in page rather than followed.
-private final class NoRedirects: NSObject, URLSessionTaskDelegate, Sendable {
+/// Chunked reader for captive portal checks: refuses redirects and stops as soon as `limit` bytes arrive.
+private final class PortalReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let limit: Int
+    private let lock = NSLock()
+    private var data = Data()
+    private var response: HTTPURLResponse?
+    private var task: URLSessionDataTask?
+    private var continuation: CheckedContinuation<(HTTPURLResponse?, Data), Never>?
+
+    init(limit: Int) { self.limit = limit }
+
+    func start(task: URLSessionDataTask, continuation: CheckedContinuation<(HTTPURLResponse?, Data), Never>) {
+        lock.withLock { self.task = task; self.continuation = continuation }
+    }
+
+    func cancel() {
+        let active = lock.withLock { task }
+        active?.cancel()
+    }
+
+    private func finish() {
+        let (cont, http, body): (CheckedContinuation<(HTTPURLResponse?, Data), Never>?, HTTPURLResponse?, Data) = lock.withLock {
+            let c = continuation; continuation = nil; task = nil; return (c, response, data)
+        }
+        cont?.resume(returning: (http, body))
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest) async -> URLRequest? { nil }
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        lock.withLock { self.response = response as? HTTPURLResponse }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        let done: Bool = lock.withLock {
+            let remaining = limit - data.count
+            if remaining > 0 { data.append(chunk.prefix(remaining)) }
+            return data.count >= limit
+        }
+        if done { dataTask.cancel(); finish() }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        finish()
+    }
 }

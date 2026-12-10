@@ -22,6 +22,9 @@ import Observation
     @ObservationIgnored private var lastPrune = Date.distantPast
     @ObservationIgnored private var previewing = false
     @ObservationIgnored public var calendar = Calendar.current
+    /// Nothing on screen shows destination history: rows keep recording, views aren't told until visible.
+    @ObservationIgnored public var viewsAreHidden: () -> Bool = { false }
+    @ObservationIgnored private var heldBack = false
 
     /// `directory` nil keeps everything in memory, as the tests do.
     public init(directory: URL? = nil, now: Date = Date()) {
@@ -37,19 +40,22 @@ import Observation
     public func consume(_ snapshot: TrafficSnapshot) {
         let now = snapshot.timestamp
         guard !previewing else { return }
+        let quiet = viewsAreHidden()
+        if !quiet && heldBack { heldBack = false; withMutation(keyPath: \.records) {} }
         if now.timeIntervalSince(lastPrune) >= 3_600 {
             lastPrune = now
             if DestinationHistory.prune(&records, now: now, calendar: calendar) { index = [:]; dirty = true }
         }
         guard allowed(), let settings = settings(), settings.isOn else {
-            previous = [:]
+            if !previous.isEmpty { previous = [:] }
             persist(now: now)
             return
         }
-        let names = names()
+        var namesCache: [String: String]?
         var seen: [String: (connections: [String: (UInt64, UInt64)], at: Date)] = [:]
         var changed = false
         for process in snapshot.processes where !process.connections.isEmpty {
+            guard let app = resolve(process), settings.keeps(app) else { continue }
             let key = "\(process.pid)|\(process.process)"
             var connections: [String: (UInt64, UInt64)] = [:]
             for connection in process.connections where connection.route != .local {
@@ -57,20 +63,27 @@ import Observation
                 connections[connection.id] = (old.0 + connection.received, old.1 + connection.sent)
             }
             seen[key] = (connections, now)
-            guard let before = previous[key], let app = resolve(process), settings.keeps(app) else { continue }
+            guard let before = previous[key] else { continue }
+            let hostMap: [String: String]
+            if let cached = namesCache { hostMap = cached } else { let fetched = names(); namesCache = fetched; hostMap = fetched }
             for (id, bytes) in connections {
                 let old = before.connections[id]
                 let received = old.map { bytes.0 >= $0.0 ? bytes.0 - $0.0 : bytes.0 } ?? bytes.0
                 let sent = old.map { bytes.1 >= $0.1 ? bytes.1 - $0.1 : bytes.1 } ?? bytes.1
                 guard received + sent > 0, let endpoint = AgentNetworkLogStore.endpoint(id) else { continue }
-                let host = names[endpoint.address].flatMap(HostName.normalize) ?? endpoint.address
+                let host = hostMap[endpoint.address].flatMap(HostName.normalize) ?? endpoint.address
                 DestinationHistory.add(app: app.name, host: host, address: endpoint.address, received: received, sent: sent, at: now,
                                        to: &_records, index: &index, calendar: calendar)
                 changed = true
             }
         }
-        previous = previous.filter { now.timeIntervalSince($0.value.at) < 30 }.merging(seen) { $1 }
-        if changed { dirty = true; withMutation(keyPath: \.records) {} }
+        if !previous.isEmpty || !seen.isEmpty {
+            previous = previous.filter { now.timeIntervalSince($0.value.at) < 30 }.merging(seen) { $1 }
+        }
+        if changed {
+            dirty = true
+            if quiet { heldBack = true } else { withMutation(keyPath: \.records) {} }
+        }
         persist(now: now)
     }
 

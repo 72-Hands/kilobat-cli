@@ -230,12 +230,40 @@ import Observation
 
 /// `ping` once a second for as long as a call lasts; a reply later than a second counts as lost, as the call feels it.
 public actor PingStream {
+    private final class ProcessHandle: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        var isRunning: Bool { lock.withLock { process?.isRunning == true } }
+        func set(_ process: Process?) {
+            let previous: Process? = lock.withLock {
+                let old = self.process
+                self.process = process
+                return old
+            }
+            Self.cleanup(previous)
+        }
+        func stop() {
+            let current: Process? = lock.withLock {
+                let old = self.process
+                self.process = nil
+                return old
+            }
+            Self.cleanup(current)
+        }
+        private static func cleanup(_ process: Process?) {
+            guard let process else { return }
+            (process.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+            if process.isRunning { process.terminate() }
+        }
+    }
+
     private let target: String, start: Date
     private let resolve: @Sendable (String) async throws -> String
-    private var process: Process?
+    private let command: @Sendable (String) -> (String, [String])
+    private let handle = ProcessHandle()
     private var started = false
     private var stopped = false
-    public var isRunning: Bool { process?.isRunning == true }
+    public var isRunning: Bool { handle.isRunning }
     private var pings: [CallSamples.Ping] = []
     /// How many pings a live readout keeps; nil keeps every one, as reports need.
     private let keep: Int?
@@ -244,26 +272,41 @@ public actor PingStream {
     public static func address(_ address: String, start: Date) -> PingStream { PingStream(target: address, start: start, resolve: { $0 }, keep: 900) }
     /// Seconds from the call's start to the first ping; each ping's time comes from its sequence number, since a lost one is only reported later.
     private var offset = 0.0
-    init(target: String, start: Date, resolve: @escaping @Sendable (String) async throws -> String = StutterTest.host(for:), keep: Int? = nil) {
-        self.target = target; self.start = start; self.resolve = resolve; self.keep = keep
+    init(target: String, start: Date, resolve: @escaping @Sendable (String) async throws -> String = StutterTest.host(for:), keep: Int? = nil,
+         command: @escaping @Sendable (String) -> (String, [String]) = { ("/sbin/ping", ["-n", "-i", "1", "-W", "1000", $0]) }) {
+        self.target = target; self.start = start; self.resolve = resolve; self.keep = keep; self.command = command
+    }
+
+    deinit {
+        handle.stop()
     }
 
     public func start() async {
         guard !started, !stopped else { return }
         started = true
         guard let host = try? await resolve(target), !stopped else { return }
+        let (executable, arguments) = command(host)
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/sbin/ping")
-        process.arguments = ["-n", "-i", "1", "-W", "1000", host]
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
         let pipe = Pipe()
-        process.standardOutput = pipe; process.standardError = Pipe()
+        // Nothing reads ping's errors; a pipe for them would fill and stop ping for good.
+        process.standardOutput = pipe; process.standardError = FileHandle.nullDevice
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let text = String(decoding: handle.availableData, as: UTF8.self)
-            guard let self, !text.isEmpty else { return }
+            let data = handle.availableData
+            // An empty read is EOF (or the stream was released): unhook immediately to avoid busy-spinning.
+            guard !data.isEmpty, let self else { handle.readabilityHandler = nil; return }
+            let text = String(decoding: data, as: UTF8.self)
             Task { await self.ingest(text) }
         }
         offset = Date().timeIntervalSince(start)
-        do { try process.run(); self.process = process } catch { self.process = nil }
+        do {
+            try process.run()
+            handle.set(process)
+        } catch {
+            pipe.fileHandleForReading.readabilityHandler = nil
+            handle.set(nil)
+        }
     }
 
     /// The pings so far, for a live readout; the stream keeps going.
@@ -271,9 +314,7 @@ public actor PingStream {
 
     @discardableResult public func stop() -> [CallSamples.Ping] {
         stopped = true
-        (process?.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
-        if isRunning { process?.terminate() }
-        process = nil
+        handle.stop()
         return pings.sorted { $0.at < $1.at }
     }
 

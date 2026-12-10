@@ -20,6 +20,18 @@ extension ConnectionHealth {
         }
     }
 }
+/// One verdict from the connection's reading and the findings listed under it, so no surface says "Healthy" over a
+/// caution or a rose finding.
+public enum HealthVerdict {
+    /// The worse of the two. A fine finding alone never turns an unknown reading into a good one.
+    public static func combine(_ health: ConnectionHealth, findings: ConnectionHealth?) -> ConnectionHealth {
+        func rank(_ value: ConnectionHealth) -> Int { switch value { case .unknown: -1; case .good: 0; case .degraded: 1; case .poor: 2 } }
+        guard let findings, findings != .unknown else { return health }
+        if health == .unknown { return findings == .good ? .unknown : findings }
+        return rank(findings) > rank(health) ? findings : health
+    }
+}
+
 public struct RadioSample: Codable, Sendable, Equatable {
     public var bssid: String? = nil
     public let ssid: String?
@@ -43,7 +55,8 @@ public struct RadioSample: Codable, Sendable, Equatable {
     public var radioOff: Bool? = nil
     public var securityInfo: WiFiLink.Security? { security.flatMap(WiFiLink.security(named:)) }
     public var snr: Int? { guard let rssi, let noise else { return nil }; return rssi - noise }
-    public var score: Int? { rssi.map { min(100, max(0, ($0 + 90) * 2)) } }
+    public var score: Int? { rssi.map(SignalQuality.score) }
+    public var quality: SignalQuality? { score.map(SignalQuality.init(score:)) }
     public var health: ConnectionHealth {
         guard let rssi else { return .unknown }
         if rssi < -75 || (snr ?? 30) < 15 { return .poor }
@@ -51,6 +64,15 @@ public struct RadioSample: Codable, Sendable, Equatable {
         return .good
     }
 }
+/// Signal as one 0–100 score and a word, from the dBm: −90 dBm is 0, −40 dBm and stronger 100. Radar leads with it, and
+/// Rooms and Health's tile read the same reading, so a room and the radar never disagree.
+public enum SignalQuality: Sendable, Equatable {
+    case excellent, good, fair, poor
+    public static func score(_ rssi: Int) -> Int { min(100, max(0, (rssi + 90) * 2)) }
+    public init(score: Int) { self = score >= 80 ? .excellent : score >= 60 ? .good : score >= 40 ? .fair : .poor }
+    public init(rssi: Int) { self.init(score: Self.score(rssi)) }
+}
+
 public struct NearbyNetwork: Identifiable, Codable, Sendable {
     public let id: String
     public let ssid: String
@@ -136,23 +158,53 @@ public struct DiagnosticSnapshot: Codable, Sendable {
     public var httpReachable: Bool? = nil
     /// The Wi-Fi interface's addresses when the check ran; nil in samples from before Kilobat read them.
     public var radioAddress: LinkAddressState? = nil
+    /// What carried the internet probes, by name: "mihomo (Kumo)", "Tailscale". Nil when they went direct, and in
+    /// samples from before Kilobat read it.
+    public var via: String? = nil
+    /// That was a proxy's TUN, whose own stack answers or drops ping: `https` and `direct` time the path instead.
+    public var viaProxy: Bool? = nil
+    /// HTTPS round trips through the path apps use, request out to first byte back; taken while a proxy carries traffic.
+    public var https: PingResult? = nil
+    /// TCP handshakes bound to the physical interface, around the tunnel: the line on its own.
+    public var direct: PingResult? = nil
     var activeRadioHealth: ConnectionHealth? { wiredInterface == nil ? radio.health : nil }
     public enum Reach: Sendable { case up, down, unknown }
     /// Saved before the second probes were kept: judged as it was then, so history doesn't change its verdicts.
     var singleProbe: Bool { secondary == nil && httpReachable == nil }
-    /// Whether anything past the router answered. Down only when every probe was tried and failed.
+    /// Ping isn't a reading of this path: a proxy's TUN carried it, and HTTPS was timed instead.
+    public var pingBypassed: Bool { viaProxy == true && https != nil }
+    /// Whether anything past the router answered. Down only when every probe was tried and failed. Through a proxy,
+    /// what apps reach over HTTPS decides: a reply to ping from the proxy's own stack says nothing.
     public var reachability: Reach {
+        if pingBypassed, let https {
+            if https.average != nil || httpReachable == true { return .up }
+            return httpReachable == false ? .down : .unknown
+        }
         if internet.average != nil || secondary?.average != nil || httpReachable == true { return .up }
         if singleProbe { return (internet.lossPercent ?? 0) >= 20 ? .down : .unknown }
         return secondary != nil && httpReachable == false ? .down : .unknown
     }
-    /// The ping to read latency, jitter and loss from: the first target, or the second when the first sent nothing back.
+    /// The reading for latency, jitter and loss: HTTPS through a proxy; else the first ping target, or the second when
+    /// the first sent nothing back.
     public var measured: PingResult {
+        if pingBypassed, let https { return https }
         if internet.average == nil, let secondary, secondary.average != nil { return secondary }
         return internet
     }
+    /// The line's own latency and jitter, for judging the connection: around the proxy when one carries traffic, as
+    /// the hop to a proxy server abroad is the proxy's distance, not a fault in the line.
+    public var line: PingResult? { pingBypassed ? direct : measured }
+    /// What the proxy hop adds to a round trip, when both sides were timed.
+    public var proxyAdds: Double? { pingBypassed ? PathProbe.added(https: https, direct: direct) : nil }
+    /// A ping target sent nothing back while the internet answered otherwise: blocked, or not passed on by a proxy.
+    /// Not loss, so the Internet tile says so instead of showing 100%.
+    public var pingUnanswered: Bool {
+        guard reachability == .up else { return false }
+        return pingBypassed ? internet.average == nil || secondary?.average == nil : internet.average == nil
+    }
     /// More than one reply lost across both targets. A single lost reply out of four is ordinary on Wi-Fi.
     var heavyLoss: Bool {
+        if pingBypassed, let https { return https.average != nil && (https.lossPercent ?? 0) >= 50 }
         if singleProbe { return (internet.lossPercent ?? 0) >= 20 }
         guard internet.average != nil else { return false }
         return (internet.lost ?? 0) + (secondary?.lost ?? 0) >= 2
@@ -161,10 +213,13 @@ public struct DiagnosticSnapshot: Codable, Sendable {
         if setupNetwork != nil { return .unknown }
         if captivePortal == true { return .poor }
         if activeRadioHealth == .poor || reachability == .down || heavyLoss { return .poor }
-        let ping = measured
-        if activeRadioHealth == .degraded || (router?.average ?? 0) > 20 || (ping.average ?? 0) > 120 || (dnsMilliseconds ?? 0) > 150 || (ping.jitter ?? 0) > 30 { return .degraded }
+        let ping = line
+        if activeRadioHealth == .degraded || (router?.average ?? 0) > 20 || (ping?.average ?? 0) > 120 || (dnsMilliseconds ?? 0) > 150 || (ping?.jitter ?? 0) > 30 { return .degraded }
+        if pingBypassed, (https?.average ?? 0) > Self.slowProxy { return .degraded }
         return reachability == .up ? .good : .unknown
     }
+    /// HTTPS through a proxy slower than this is slow to use, whatever the line does.
+    public static let slowProxy = 800.0
     public var advice: [String] {
         // A device's own Wi-Fi has no internet on purpose: that's the whole story.
         if let setupNetwork { return [setupNetwork.headline] }
@@ -174,16 +229,33 @@ public struct DiagnosticSnapshot: Codable, Sendable {
                                             : "This network may require a login. Open the login page before testing again."]
         }
         var tips: [String] = []
-        let ping = measured
+        let ping = line
         if activeRadioHealth == .poor || activeRadioHealth == .degraded { tips.append("Wi-Fi signal is weak or noisy. Use Radar to find a stronger spot, or try a different channel.") }
         if (router?.average ?? 0) > 20 { tips.append("The local link to your router is slow. Move closer, reduce competing traffic, then retest before restarting the router.") }
-        if (ping.average ?? 0) > 120 && (router?.average ?? 100) < 20 { tips.append("Your router responds quickly, but the internet path is slow. Compare another network or test again later; the upstream connection may be congested.") }
+        if (ping?.average ?? 0) > 120 && (router?.average ?? 100) < 20 { tips.append("Your router responds quickly, but the internet path is slow. Compare another network or test again later; the upstream connection may be congested.") }
         if (dnsMilliseconds ?? 0) > 150 { tips.append("DNS lookups are slow. Compare Cloudflare or Google DNS, then switch back to Network DNS if it does not help.") }
-        if (ping.jitter ?? 0) > 30 { tips.append("Internet latency varies between replies. Run a loaded speed test to see whether competing transfers make it worse.") }
-        if (ping.lossPercent ?? 0) >= 5 { tips.append("Some internet ping replies were lost. Compare router loss and repeat the test; filtering and congestion can both cause this.") }
+        if (ping?.jitter ?? 0) > 30 { tips.append("Internet latency varies between replies. Run a loaded speed test to see whether competing transfers make it worse.") }
+        if pingBypassed, let https {
+            // The proxy, named, with what it adds. Ping through it is no reading, so no ping line follows.
+            let name = via ?? "the proxy"
+            if https.average == nil {
+                tips.append("HTTPS doesn’t get through \(name). " + (direct?.average != nil ? "The line answers around it, so the proxy or its server is the cause." : "Nothing answered around it either."))
+            } else {
+                tips.append(Self.proxyLine(name: name, https: https.average, direct: direct?.average))
+                if (https.average ?? 0) > Self.slowProxy { tips.append("HTTPS through \(name) is slow. A nearer proxy server, or a direct rule for nearby sites, would help.") }
+            }
+            return tips
+        }
+        if (ping?.lossPercent ?? 0) >= 5 { tips.append("Some internet ping replies were lost. Compare router loss and repeat the test; filtering and congestion can both cause this.") }
         if internet.average == nil { tips.append("The internet ping target did not reply. Some networks block ICMP; this alone does not prove an outage.") }
         if tips.isEmpty { tips.append("No clear issue in this sample. Run a speed test to check capacity and delay under load.") }
         return tips
+    }
+    /// "Traffic goes through mihomo (Kumo). HTTPS takes 210 ms through it and 30 ms around it: the proxy adds about 180 ms."
+    static func proxyLine(name: String, https: Double?, direct: Double?) -> String {
+        let through = https.map { String(Int($0.rounded())) } ?? "?"
+        guard let direct, let https, https - direct >= 20 else { return "Traffic goes through \(name). HTTPS takes \(through) ms through it." }
+        return "Traffic goes through \(name). HTTPS takes \(through) ms through it and \(Int(direct.rounded())) ms around it: the proxy adds about \(Int((https - direct).rounded())) ms."
     }
 }
 public struct SpeedTestResult: Codable, Sendable {
@@ -473,6 +545,12 @@ public struct SpeedTestContext: Codable, Sendable, Equatable {
     public var otherBytes: Int?
     /// True when the Mac had no IPv4 default route during the test, so the IPv4 latency pings could not reply. Nil otherwise.
     public var noIPv4Route: Bool?
+    /// The way out the test took: `direct`, or the tunnel's name such as "mihomo (Kumo)". Nil on tests from before
+    /// Kilobat read split routes, when a proxy's tunnel could go unseen; such tests aren't compared with tunnelled ones.
+    public var path: String?
+    /// The tunnel was a proxy's TUN, whose own stack answers ping: the latency rows don't time the path.
+    public var proxy: Bool?
+    public static let direct = "direct"
     public init(interface: String? = nil, kind: String? = nil, vpn: String? = nil, ssid: String? = nil, band: String? = nil, channel: Int? = nil,
                 rssi: Int? = nil, transmitMbps: Double? = nil, otherBytes: Int? = nil) {
         self.interface = interface; self.kind = kind; self.vpn = vpn; self.ssid = ssid; self.band = band; self.channel = channel
@@ -484,6 +562,8 @@ public struct SpeedTestContext: Codable, Sendable, Equatable {
         let kind: String? = exit.tunnel ? "VPN" : exit.interface == nil ? nil : exit.interface == radio.interface ? "Wi-Fi" : exit.interface?.hasPrefix("en") == true ? "Ethernet" : "Other"
         self.init(interface: exit.interface, kind: kind, vpn: exit.tunnel ? exit.vpnName ?? exit.interface : nil, ssid: wifi ? radio.ssid : nil,
                   band: wifi ? radio.band : nil, channel: wifi ? radio.channel : nil, rssi: wifi ? radio.rssi : nil, transmitMbps: wifi ? radio.transmitMbps : nil)
+        path = exit.tunnel ? exit.vpnName ?? exit.interface : Self.direct
+        if exit.tunnel && exit.throughProxy { proxy = true }
     }
 }
 

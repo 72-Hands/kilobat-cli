@@ -41,10 +41,21 @@ import Observation
 
     /// Off by default: it only means something to someone who streams with OBS.
     public var enabled = UserDefaults.standard.bool(forKey: "obs.enabled") {
-        didSet { guard !previewing else { return }; UserDefaults.standard.set(enabled, forKey: "obs.enabled"); scheduleReconnect() }
+        didSet {
+            guard !previewing else { return }
+            UserDefaults.standard.set(enabled, forKey: "obs.enabled")
+            if enabled { refreshPasswordSaved(); startLoopIfNeeded() } else { loop?.cancel(); loop = nil }
+            scheduleReconnect()
+        }
     }
     public var port = UInt16(clamping: UserDefaults.standard.object(forKey: "obs.port") as? Int ?? Int(OBSProtocol.defaultPort)) {
-        didSet { guard port != oldValue else { return }; UserDefaults.standard.set(Int(port), forKey: "obs.port"); scheduleReconnect() }
+        didSet {
+            guard port != oldValue else { return }
+            UserDefaults.standard.set(Int(port), forKey: "obs.port")
+            passwordCheckedPort = nil
+            if enabled { refreshPasswordSaved() }
+            scheduleReconnect()
+        }
     }
     /// Notify after a stream that dropped frames meaningfully; clean ones only get their row.
     public var notify = UserDefaults.standard.object(forKey: "streamNotices") as? Bool ?? true {
@@ -54,8 +65,19 @@ import Observation
     public var holdApps = UserDefaults.standard.bool(forKey: "streamCallMode") {
         didSet { UserDefaults.standard.set(holdApps, forKey: "streamCallMode"); if !holdApps { release() } }
     }
-    public var hasPassword: Bool { passwordSaved }
+    public var hasPassword: Bool {
+        if passwordCheckedPort != port { refreshPasswordSaved() }
+        return passwordSaved
+    }
     private var passwordSaved = false
+    @ObservationIgnored private var passwordCheckedPort: UInt16?
+    @ObservationIgnored private var pollingEnabled = false
+
+    private func refreshPasswordSaved() {
+        passwordCheckedPort = port
+        let saved = password(port) != nil
+        if passwordSaved != saved { passwordSaved = saved }
+    }
 
     @ObservationIgnored public var onReport: ((StreamReport) -> Void)?
     @ObservationIgnored public var starlink: StarlinkStore?
@@ -125,13 +147,20 @@ import Observation
     #endif
 
     public func start(traffic: TrafficStore, diagnostics: DiagnosticStore, polling: Bool = true) {
-        guard loop == nil else { return }
         self.traffic = traffic; self.diagnostics = diagnostics
+        pollingEnabled = polling
         guard polling else { return }
-        passwordSaved = password(port) != nil
+        if enabled {
+            refreshPasswordSaved()
+            startLoopIfNeeded()
+        }
+    }
+
+    private func startLoopIfNeeded() {
+        guard pollingEnabled, enabled, loop == nil else { return }
         loop = Task { [weak self] in
             while !Task.isCancelled {
-                guard let self else { return }
+                guard let self, self.enabled else { return }
                 await self.tick()
                 try? await Task.sleep(for: .seconds(self.live == nil ? 2 : 1), tolerance: .milliseconds(200))
             }
@@ -141,6 +170,7 @@ import Observation
     /// Saves the password in the Keychain (or removes it, empty) and connects again with it.
     public func setPassword(_ value: String) {
         OBSPassword.save(value, port: port)
+        passwordCheckedPort = port
         passwordSaved = !value.isEmpty
         scheduleReconnect()
     }

@@ -432,6 +432,30 @@ public struct RouterDraft: Sendable, Equatable {
         return now.timeIntervalSince(latest.date) < max(45, 3 * interval)
     }
 
+    /// Lightweight status report for Settings and summary headers without reading live Mac interface/traffic rates or merging devices.
+    public func statusReport(now: Date = Date()) -> HomeUsageReport {
+        let pro = allowed()
+        let network = network()
+        guard let network, let connection = connection(for: network.key) else {
+            return HomeUsageReport(state: .notConnected, network: network?.name, note: HomeUsageReport.note(kind: nil, perDevice: false, missing: []), pro: pro)
+        }
+        let poll = measuredConnection == connection.id ? latest : nil
+        let router = HomeUsageReport.Router(kind: connection.kind, name: connection.model ?? connection.kind.name, model: connection.model, firmware: connection.firmware,
+                                            address: connection.base?.host ?? connection.url, measures: poll?.perDevice == true ? "perDevice" : "wholeHome",
+                                            uptimeSeconds: poll?.uptime.map { $0 + now.timeIntervalSince(poll!.date) }, missing: poll?.missing ?? [], firmware: poll?.update, dsl: poll?.dsl)
+        let note = HomeUsageReport.note(kind: connection.kind, perDevice: poll?.perDevice ?? false, missing: poll?.missing ?? [])
+        guard network.home else { return HomeUsageReport(state: .notHome, network: network.name, router: router, note: note, pro: pro) }
+        guard pro else { return HomeUsageReport(state: .needsPro, network: network.name, router: router, note: note, pro: pro) }
+        let state: HomeUsageReport.State, error: String?
+        switch phaseConnection == connection.id ? phase : .idle {
+        case .needsAttention(let message): state = .needsAttention; error = message
+        case .failed(let message): state = poll == nil ? .error : .ok; error = message
+        case .connecting, .idle: state = poll == nil ? .connecting : .ok; error = nil
+        case .ok: state = .ok; error = nil
+        }
+        return HomeUsageReport(state: state, network: network.name, router: router, updated: poll?.date, error: error, note: note, pro: pro)
+    }
+
     public func report(now: Date = Date()) -> HomeUsageReport {
         let pro = allowed()
         let network = network()
@@ -523,8 +547,14 @@ public struct RouterDraft: Sendable, Equatable {
         lastSave = now
         ledger.prune(now: now)
         let url = folder.appendingPathComponent(Self.ledgerFile)
-        try? JSONEncoder().encode(ledger).write(to: url, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        if force {
+            BackgroundStoreWriter.flush()
+            try? JSONEncoder().encode(ledger).write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        } else {
+            let snapshot = ledger
+            BackgroundStoreWriter.schedule(to: url, permissions: 0o600) { try JSONEncoder().encode(snapshot) }
+        }
     }
 
     #if DEBUG

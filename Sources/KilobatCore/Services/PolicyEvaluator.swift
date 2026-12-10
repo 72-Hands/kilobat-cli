@@ -86,10 +86,19 @@ public struct FilterPolicy: Sendable {
     public var connectionRules: [ConnectionRule] = [] { didSet { compileConnectionRules() } }
     /// The same, newest first, with address ranges parsed once instead of for every flow.
     private var compiledRules: [CompiledConnectionRule] = []
+    private var compiledRulesByApp: [String: [(order: Int, rule: CompiledConnectionRule)]] = [:]
     private var rulesHaveRanges = false
     private mutating func compileConnectionRules() {
         compiledRules = connectionRules.reversed().map(CompiledConnectionRule.init)
-        rulesHaveRanges = compiledRules.contains { $0.range != nil }
+        var byApp: [String: [(order: Int, rule: CompiledConnectionRule)]] = [:]
+        byApp.reserveCapacity(compiledRules.count)
+        var hasRanges = false
+        for (idx, compiled) in compiledRules.enumerated() {
+            if compiled.range != nil { hasRanges = true }
+            byApp[compiled.rule.app, default: []].append((idx, compiled))
+        }
+        compiledRulesByApp = byApp
+        rulesHaveRanges = hasRanges
     }
     public var blockedEntries: [String] = [] { didSet { compileBlocklist() } }
     public var domainExceptions: [String: [String]] = [:] { didSet { compileBlocklist() } }
@@ -102,7 +111,7 @@ public struct FilterPolicy: Sendable {
     public var protection = ProtectionSettings()
 
     public var inspectsHostnames: Bool {
-        restrictedKeys.contains(where: { $0.hasPrefix("domain:") }) || hasDomainRules || protection.active || (!unrestricted && (!blockedEntries.isEmpty || connectionRules.contains { !$0.allowed }))
+        guardedKeys.contains(where: { $0.hasPrefix("domain:") }) || restrictedKeys.contains(where: { $0.hasPrefix("domain:") }) || hasDomainRules || protection.active || (!unrestricted && (!blockedEntries.isEmpty || connectionRules.contains { !$0.allowed }))
     }
 
     public init() {}
@@ -152,6 +161,22 @@ public struct FilterPolicy: Sendable {
         compileBlocklist()
         compileConnectionRules()
         compileAppRules()
+    }
+
+    /// Resolves a per-profile `requiresVPN` policy against the live VPN tunnel state, matching `FilterDataProvider`.
+    public mutating func resolveRequiredVPN(live: KillSwitchPolicy? = nil,
+                                            carrier: () -> String? = KillSwitchPolicy.ipv4CarrierName,
+                                            ipv6Covered: () -> Bool = KillSwitchPolicy.ipv6Covered) {
+        guard requiresVPN else { return }
+        if let live, live.armed {
+            killSwitch.vpnDown = live.vpnDown
+            killSwitch.tunnel = live.tunnel
+            return
+        }
+        let tunnel = carrier()
+        let covered = tunnel.map { KillSwitchPolicy.isTunnelInterface($0) && ipv6Covered() } ?? false
+        killSwitch.vpnDown = !covered
+        killSwitch.tunnel = covered ? tunnel : nil
     }
 
     /// This policy as it applies at `uptime` in `boot`. What the app worked out lapses with its lease; a configuration
@@ -403,37 +428,67 @@ public struct FilterPolicy: Sendable {
         }
         // Known threats win over every allow rule: only the local network, Apple's and Kilobat's own domains and the
         // person's "Allow this site" stay out of reach (Kilobat itself and DNS are exempt in the filter before this).
-        if let detail = ProtectionCheck.threat(flow, settings: protection, index: index, agent: agent) {
+        let needsProtection = protection.active && (index != nil || protection.agentGuard)
+        var normalizedHost: String?
+        var normalizedAddress: String?
+        var protectionExempt: Bool?
+        func ensureProtectionNames() -> Bool {
+            if let cached = protectionExempt { return !cached }
+            let (h, a) = ProtectionCheck.names(flow)
+            normalizedHost = h; normalizedAddress = a
+            let exempt = (h == nil && a == nil) || ProtectionCheck.exempt(h, address: a, settings: protection)
+            protectionExempt = exempt
+            return !exempt
+        }
+        if (protection.threats || protection.agentGuard), ensureProtectionNames(),
+           let detail = ProtectionCheck.threatNormalized(host: normalizedHost, address: normalizedAddress, settings: protection, index: index, agent: agent) {
             if apply(.block, .protection(detail)) { return decided! }
-        } else if let trace, let site = ProtectionCheck.allowedSite(flow, settings: protection, index: index) {
+        } else if let trace, needsProtection, let site = ProtectionCheck.allowedSite(flow, settings: protection, index: index) {
             trace.note(.allow, .siteAllowed(site))
         }
         if unrestricted, apply(.allow, .unrestricted) { return decided! }
         // A group block also holds for helpers first launched after it was written.
         let inherited = [flow.ownerRule, flow.agentRule, hasScopedRules ? flow.app.map(ProfileRuleIdentity.owner) : nil].compactMap { $0 }
         if let key = (inherited + domains).first(where: { rules[$0] == false }), apply(.block, .inheritedRule(key, false)) { return decided! }
-        if let app = flow.app, !compiledRules.isEmpty {
-            // The flow's address is parsed once, and only when a rule names an address or range.
-            let ip = rulesHaveRanges ? (flow.address.flatMap(AddressRange.parse) ?? flow.host.flatMap(AddressRange.parse)) : nil
-            if trace == nil {
-                if let rule = compiledRules.first(where: { $0.matches(flow, app: app, ip: ip, now: now) })?.rule {
-                    _ = apply(rule.allowed ? .allow : .block, .connectionRule(rule)); return decided!
+        if let app = flow.app, !compiledRulesByApp.isEmpty {
+            let procKeys = ProcessRuleKey.keys("process:" + flow.process)
+            var matchedBuckets: [[(order: Int, rule: CompiledConnectionRule)]] = []
+            if let direct = compiledRulesByApp[app] { matchedBuckets.append(direct) }
+            for key in procKeys where key != app {
+                if let bucket = compiledRulesByApp[key] { matchedBuckets.append(bucket) }
+            }
+            if !matchedBuckets.isEmpty {
+                // The flow's address is parsed once, and only when a rule names an address or range.
+                let ip = rulesHaveRanges ? (flow.address.flatMap(AddressRange.parse) ?? flow.host.flatMap(AddressRange.parse)) : nil
+                let candidates: [(order: Int, rule: CompiledConnectionRule)]
+                if matchedBuckets.count == 1 {
+                    candidates = matchedBuckets[0]
+                } else {
+                    candidates = matchedBuckets.flatMap { $0 }.sorted { $0.order < $1.order }
                 }
-            } else {
-                // Newest first, as the filter takes them: the first decides, the rest show as also matched.
-                for compiled in compiledRules where compiled.matches(flow, app: app, ip: ip, now: now) {
-                    _ = apply(compiled.rule.allowed ? .allow : .block, .connectionRule(compiled.rule))
+                if trace == nil {
+                    if let rule = candidates.first(where: { $0.rule.matches(flow, app: app, ip: ip, now: now) })?.rule.rule {
+                        _ = apply(rule.allowed ? .allow : .block, .connectionRule(rule)); return decided!
+                    }
+                } else {
+                    // Newest first, as the filter takes them: the first decides, the rest show as also matched.
+                    for entry in candidates where entry.rule.matches(flow, app: app, ip: ip, now: now) {
+                        _ = apply(entry.rule.rule.allowed ? .allow : .block, .connectionRule(entry.rule.rule))
+                    }
                 }
             }
         }
         if let entry = compiledBlocklist.first(flow.host, address: flow.address, app: flow.app ?? ""),
            apply(.block, .blocklist(entry)) { return decided! }
         // Lists subscribed to by URL block for every app, like the blocklist and with its per-app exceptions.
-        if let hit = ProtectionCheck.subscribed(flow, settings: protection, index: index),
+        if protection.blocklists, index != nil, ensureProtectionNames(),
+           let hit = ProtectionCheck.subscribedNormalized(host: normalizedHost, address: normalizedAddress, settings: protection, index: index),
            !compiledBlocklist.excepts(flow.host, address: flow.address, app: flow.app ?? ""),
            apply(.block, .subscribedList(entry: hit.entry, list: hit.list)) { return decided! }
         // Trackers lose to the allow rules above: Unrestricted, a destination rule and "Allow this site".
-        if let detail = ProtectionCheck.tracker(flow, settings: protection, index: index), apply(.block, .protection(detail)) { return decided! }
+        if protection.trackers, index != nil, ensureProtectionNames(),
+           let detail = ProtectionCheck.trackerNormalized(host: normalizedHost, settings: protection, index: index),
+           apply(.block, .protection(detail)) { return decided! }
         guard let app = flow.app else {
             if budgetReached, apply(.block, .budget) { return decided! }
             if decided == nil { _ = apply(.allow, .noAppRule) }

@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 import CryptoKit
 import Security
 import SystemConfiguration
@@ -120,8 +121,12 @@ public struct HouseholdPairingStatus: Equatable, Sendable {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         file = folder.appendingPathComponent("household.json")
         self.keys = keys
-        book = Self.load(file) ?? HouseholdBook()
-        if Self.load(file) == nil { save() }
+        if let loaded = Self.load(file) {
+            book = loaded
+        } else {
+            book = HouseholdBook()
+            save()
+        }
     }
 
     nonisolated public static func load(directory: URL? = nil) -> HouseholdBook? {
@@ -134,9 +139,14 @@ public struct HouseholdPairingStatus: Equatable, Sendable {
 
     /// The name other Macs see: the person's, else the computer's.
     public var name: String { book.name ?? Self.computerName }
+    nonisolated private static let computerNameCache = OSAllocatedUnfairLock<(name: String, at: Date)?>(initialState: nil)
     nonisolated public static var computerName: String {
-        let name = HouseholdNames.clean((SCDynamicStoreCopyComputerName(nil, nil) as String?) ?? "")
-        return name.isEmpty ? "Mac" : name
+        let now = Date()
+        if let cached = computerNameCache.withLock({ $0 }), now.timeIntervalSince(cached.at) < 60 { return cached.name }
+        let raw = HouseholdNames.clean((SCDynamicStoreCopyComputerName(nil, nil) as String?) ?? "")
+        let resolved = raw.isEmpty ? "Mac" : raw
+        computerNameCache.withLock { $0 = (resolved, now) }
+        return resolved
     }
 
     public var sharing: Bool {
@@ -178,9 +188,11 @@ public struct HouseholdPairingStatus: Equatable, Sendable {
         guard loop == nil else { return }
         loop = Task { [weak self] in
             while !Task.isCancelled {
-                self?.reconcile()
-                await self?.pollIfDue()
-                try? await Task.sleep(for: .seconds(1), tolerance: .milliseconds(200))
+                guard let self else { return }
+                self.reconcile()
+                await self.pollIfDue()
+                let idle = !self.book.sharing && !self.pairable && !self.wanted && self.server == nil && self.browser == nil
+                try? await Task.sleep(for: .seconds(idle ? 5 : 1), tolerance: .milliseconds(idle ? 500 : 200))
             }
         }
     }
@@ -206,7 +218,8 @@ public struct HouseholdPairingStatus: Equatable, Sendable {
         let net = network()
         if let until = pairableUntil, until <= Date(), pairing == nil { pairableUntil = nil }
         let home = net?.home == true
-        answering = home && book.sharing
+        let nextAnswering = home && book.sharing
+        if answering != nextAnswering { answering = nextAnswering }
         let listen = home && (book.sharing || pairable)
         if listen {
             let txt = pairable ? ["v": "1", "id": book.me, "p": "1", "n": name] : ["v": "1", "id": book.me]
@@ -315,7 +328,7 @@ public struct HouseholdPairingStatus: Equatable, Sendable {
 
     // MARK: Answering
 
-    private func accept(_ link: HouseholdConnection) async {
+    func accept(_ link: HouseholdConnection) async {
         defer { if session == nil || sessionLink !== link { link.cancel() } }
         guard let first = try? await link.receive(timeout: 5) else { return }
         switch first.kind {
@@ -390,6 +403,10 @@ public struct HouseholdPairingStatus: Equatable, Sendable {
         }
         var responder = HouseholdPairing.responder(me: book.me, name: name)
         let replies = responder.receive(hello)
+        if responder.finished {
+            for reply in replies { try? await link.send(reply) }
+            return
+        }
         session = responder; sessionLink = link; sessionNetwork = net
         pairing = HouseholdPairingStatus(peerName: responder.peerName ?? String(localized: "the other Mac"), phase: .connecting, incoming: true)
         for reply in replies { try? await link.send(reply) }
@@ -412,6 +429,7 @@ public struct HouseholdPairingStatus: Equatable, Sendable {
             for reply in replies { try? await link.send(reply) }
             if sessionLink === link { update() }
         }
+        if let open = session, open.finished, sessionLink === link { update() }
     }
 
     /// This Mac's person saw the same code on both Macs.

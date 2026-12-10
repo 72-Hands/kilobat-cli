@@ -73,14 +73,29 @@ public enum SpeedTest {
         let before = InterfaceCounters.read()
         try Task.checkCancellation()
         progress(streams == 1 ? String(localized: "Measuring download and loaded latency…") : String(localized: "Measuring download over \(streams) connections and loaded latency…"))
-        async let downPing = DiagnosticProbe.ping("1.1.1.1", count: 20)
-        let down = try await transfer(upload: false, cap: max(1, maximumBytes * 4 / 5), streams: streams, updates: updates)
-        let downloadLoaded = trim(await downPing, duration: down.seconds)
+        // Stop loaded-latency ping immediately when the transfer ends instead of waiting out all 20 packets (~5s tail).
+        let downPing = Task { await DiagnosticProbe.ping("1.1.1.1", count: 20) }
+        let down: (bytes: Int, seconds: Double, dataCenter: String?)
+        do {
+            down = try await transfer(upload: false, cap: max(1, maximumBytes * 4 / 5), streams: streams, updates: updates)
+        } catch {
+            downPing.cancel()
+            throw error
+        }
+        downPing.cancel()
+        let downloadLoaded = trim(await downPing.value, duration: down.seconds)
         try Task.checkCancellation()
         progress(streams == 1 ? String(localized: "Measuring upload and loaded latency…") : String(localized: "Measuring upload over \(streams) connections and loaded latency…"))
-        async let upPing = DiagnosticProbe.ping("1.1.1.1", count: 20)
-        let up = try await transfer(upload: true, cap: max(1, maximumBytes / 5), streams: streams, downloadRate: Double(down.bytes) / down.seconds, updates: updates)
-        let uploadLoaded = trim(await upPing, duration: up.seconds)
+        let upPing = Task { await DiagnosticProbe.ping("1.1.1.1", count: 20) }
+        let up: (bytes: Int, seconds: Double, dataCenter: String?)
+        do {
+            up = try await transfer(upload: true, cap: max(1, maximumBytes / 5), streams: streams, downloadRate: Double(down.bytes) / down.seconds, updates: updates)
+        } catch {
+            upPing.cancel()
+            throw error
+        }
+        upPing.cancel()
+        let uploadLoaded = trim(await upPing.value, duration: up.seconds)
         updates(SpeedTestUpdate(phase: .complete, fraction: 1, megabits: nil, bytes: down.bytes + up.bytes))
         if let before, let after = InterfaceCounters.read() { context.otherBytes = otherBytes(before: before, after: after, test: down.bytes + up.bytes) }
         var result = SpeedTestResult(date: Date(), downloadMbps: Double(down.bytes) * 8 / down.seconds / 1_000_000,
@@ -177,6 +192,12 @@ public enum SpeedTest {
         func complete(_ stream: Int, _ bytes: Int) { lock.withLock { inFlight[stream] = 0; completed += bytes } }
     }
 
+    /// Shared immutable payload reused across upload chunks instead of allocating fresh 1 MB Data buffers per POST.
+    private static let uploadPayload = Data(repeating: 0xA5, count: 1_000_000)
+    private static func uploadBody(count: Int) -> Data {
+        count <= uploadPayload.count ? uploadPayload.prefix(count) : Data(repeating: 0xA5, count: count)
+    }
+
     private static func transfer(upload: Bool, cap: Int, streams: Int, seconds limit: Double = 8, downloadRate: Double? = nil, updates: @escaping @Sendable (SpeedTestUpdate) -> Void) async throws -> (bytes: Int, seconds: Double, dataCenter: String?) {
         let sampler = SpeedSampler(), tally = Tally(cap: cap)
         let start = Date()
@@ -204,7 +225,7 @@ public enum SpeedTest {
                         }
                         let received: Int
                         do {
-                            received = try await transport.request(request, body: upload ? Data(repeating: 0xA5, count: count) : nil) { current in
+                            received = try await transport.request(request, body: upload ? uploadBody(count: count) : nil) { current in
                                 let total = tally.progress(stream, current)
                                 if let rate = sampler.sample(bytes: total) {
                                     let fraction = min(0.99, max(Date().timeIntervalSince(start) / limit, Double(total) / Double(cap)))

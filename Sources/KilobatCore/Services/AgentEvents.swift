@@ -116,7 +116,9 @@ public enum AgentEventSpool {
 
     /// Reads and removes the spool, oldest first, dropping lines that are malformed, oversize or too old.
     public static func drain(_ file: URL = file, now: Date = Date()) -> [AgentEvent] {
-        (try? locked(file) {
+        var info = stat()
+        guard stat(file.path, &info) == 0, info.st_size > 0 else { return [] }
+        return (try? locked(file) {
             guard let data = try? Data(contentsOf: file) else { return [] }
             try FileManager.default.removeItem(at: file)
             return data.split(separator: UInt8(ascii: "\n")).suffix(maxLines).compactMap { AgentEvent.decode(Data($0)) }

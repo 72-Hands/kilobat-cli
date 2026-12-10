@@ -1,5 +1,7 @@
 import Foundation
 
+private struct SendableJSON<T>: @unchecked Sendable { let value: T }
+
 /// A UniFi OS console (Cloud Gateway, Dream Machine, Cloud Key) through UniFi Network's local APIs.
 ///
 /// The official Integrations API (UniFi Network 9.3+, an API key from Settings › Control Plane › Integrations, in
@@ -42,24 +44,31 @@ public actor UniFiConsole: RouterReader {
 
     public func poll() async throws -> RouterPoll {
         _ = try await chosenSite()
+        // Establish account cookie once before launching concurrent endpoint reads.
+        if case .account = auth, cookie == nil { try await signIn() }
         var missing: [String] = []
         var clients: [String: RouterClient] = [:]
-        if case .apiKey = auth, let site {
-            for client in try await officialClients(site: site) { clients[client.mac] = client }
-        }
         let reference = siteName ?? "default"
+        let apiSite: String? = if case .apiKey = auth { site } else { nil }
+        async let officialTask: [RouterClient] = apiSite != nil ? try await officialClients(site: apiSite!) : []
+        async let staTask = getBoxedResult("/proxy/network/api/s/\(reference)/stat/sta")
+        async let deviceTask = try? await getBoxed("/proxy/network/api/s/\(reference)/stat/device")
+        for client in try await officialTask { clients[client.mac] = client }
         var counted = false
-        do {
-            let value = try await get("/proxy/network/api/s/\(reference)/stat/sta")
-            for row in Self.rows(value) {
+        switch await staTask {
+        case .success(let boxed):
+            for row in Self.rows(boxed.value) {
                 guard var client = Self.station(row) else { continue }
                 if let known = clients[client.mac] { client.name = known.name ?? client.name; client.address = client.address ?? known.address }
                 clients[client.mac] = client; counted = counted || client.counted
             }
-        } catch RouterAPIError.unexpected { missing.append("legacyAPI") }
-        catch RouterAPIError.unauthorized where clients.isEmpty == false { missing.append("legacyAPI") }
+        case .failure(RouterAPIError.unexpected): missing.append("legacyAPI")
+        case .failure(RouterAPIError.unauthorized) where !clients.isEmpty: missing.append("legacyAPI")
+        case .failure(let error): throw error
+        }
         var uptime: TimeInterval?, model: String?, firmware: String?, wan: RouterWAN?, update: RouterFirmware?
-        if let value = try? await get("/proxy/network/api/s/\(reference)/stat/device") {
+        if let boxed = await deviceTask {
+            let value = boxed.value
             for row in Self.rows(value) where ["udm", "ugw", "uxg", "ucg"].contains((row["type"] as? String) ?? "") {
                 uptime = RouterHTTP.uptime(RouterHTTP.number(row["uptime"])); model = row["model"] as? String; firmware = row["version"] as? String
                 // The controller's own flag for the gateway; the update itself stays in UniFi Network.
@@ -112,6 +121,15 @@ public actor UniFiConsole: RouterReader {
         return RouterClient(mac: mac, address: row["ip"] as? String, name: name, active: true,
                             down: RouterHTTP.bytes(field("tx_bytes")), up: RouterHTTP.bytes(field("rx_bytes")),
                             downRate: RouterHTTP.number(field("tx_bytes-r")), upRate: RouterHTTP.number(field("rx_bytes-r")))
+    }
+
+    private func getBoxed(_ path: String) async throws -> SendableJSON<Any> {
+        SendableJSON(value: try await get(path))
+    }
+
+    private func getBoxedResult(_ path: String) async -> Result<SendableJSON<Any>, Error> {
+        do { return .success(SendableJSON(value: try await get(path))) }
+        catch { return .failure(error) }
     }
 
     private func get(_ path: String, retried: Bool = false) async throws -> Any {
@@ -175,8 +193,16 @@ public struct RouterOSREST: RouterReader {
     func list(_ path: String) async throws -> [[String: Any]] { (try await get(path) as? [[String: Any]]) ?? [] }
 
     public func poll() async throws -> RouterPoll {
-        let resource = try await get("/system/resource") as? [String: Any]
-        let leases = try await list("/ip/dhcp-server/lease")
+        // Fetch independent REST endpoints concurrently to cut poll latency from ~6 RTTs to 1.
+        async let resourceTask = get("/system/resource")
+        async let leasesTask = list("/ip/dhcp-server/lease")
+        async let kidsTask = try? list("/ip/kid-control/device")
+        async let membersTask = try? list("/interface/list/member")
+        async let interfacesTask = try? list("/interface")
+        async let updateTask = try? get("/system/package/update")
+
+        let resource = try await resourceTask as? [String: Any]
+        let leases = try await leasesTask
         var clients: [String: RouterClient] = [:]
         for lease in leases {
             guard let mac = ((lease["active-mac-address"] ?? lease["mac-address"]) as? String).flatMap(MACAddress.normalized) else { continue }
@@ -185,7 +211,7 @@ public struct RouterOSREST: RouterReader {
             clients[mac] = RouterClient(mac: mac, address: address, name: name, active: (lease["status"] as? String) == "bound")
         }
         var missing: [String] = [], perDevice = false
-        if let kids = try? await list("/ip/kid-control/device"), !kids.isEmpty {
+        if let kids = await kidsTask, !kids.isEmpty {
             for row in kids {
                 guard let mac = (row["mac-address"] as? String).flatMap(MACAddress.normalized),
                       let down = Self.bytes(row["bytes-down"]), let up = Self.bytes(row["bytes-up"]) else { continue }
@@ -207,7 +233,7 @@ public struct RouterOSREST: RouterReader {
         }
         // The line: interfaces in the WAN list (the default configuration's), received is download.
         var wan: RouterWAN?
-        if let members = try? await list("/interface/list/member"), let interfaces = try? await list("/interface") {
+        if let members = await membersTask, let interfaces = await interfacesTask {
             let names = Set(members.filter { ($0["list"] as? String)?.uppercased() == "WAN" }.compactMap { $0["interface"] as? String })
             let lines = interfaces.filter { names.contains(($0["name"] as? String) ?? "") }
             if !lines.isEmpty {
@@ -217,7 +243,7 @@ public struct RouterOSREST: RouterReader {
         var poll = RouterPoll(clients: clients.values.sorted { $0.mac < $1.mac }, wan: wan, uptime: RouterHTTP.uptime((resource?["uptime"] as? String).flatMap(Self.uptime)),
                               model: resource?["board-name"] as? String, firmware: resource?["version"] as? String, perDevice: perDevice, missing: missing)
         // What RouterOS found the last time someone (or a script) ran Check For Updates; Kilobat never runs the check or an install.
-        if let package = try? await get("/system/package/update") as? [String: Any] { poll.update = Self.update(package, base: base) }
+        if let package = await updateTask as? [String: Any] { poll.update = Self.update(package, base: base) }
         return poll
     }
 
@@ -282,6 +308,7 @@ public actor OpenWrtUbus: RouterReader {
     }
 
     public func poll() async throws -> RouterPoll {
+        // First call authenticates (and re-logs in once if expired) before fanning out remaining ubus reads.
         let hints = try await call("luci-rpc", "getHostHints") ?? [:]
         var clients: [String: RouterClient] = [:]
         for (key, value) in hints {
@@ -289,15 +316,19 @@ public actor OpenWrtUbus: RouterReader {
             let address = (hint["ipaddrs"] as? [String])?.first ?? (hint["ipv4"] as? String)
             clients[mac] = RouterClient(mac: mac, address: address, name: hint["name"] as? String, active: address != nil)
         }
-        let info = try? await call("system", "info")
-        let board = try? await call("system", "board")
+        async let infoTask = try? await callBoxed("system", "info")
+        async let boardTask = try? await callBoxed("system", "board")
+        async let wanStatusTask = try? await callBoxed("network.interface.wan", "status")
+        async let nlbwTask = try? await callBoxed("file", "exec", SendableJSON(value: ["command": "/usr/libexec/nlbwmon-action", "params": ["download", "-g", "mac"]]))
+        let info = await infoTask?.value
+        let board = await boardTask?.value
         var wan: RouterWAN?
-        if let status = try? await call("network.interface.wan", "status"), let device = (status["l3_device"] ?? status["device"]) as? String,
+        if let status = await wanStatusTask?.value, let device = (status["l3_device"] ?? status["device"]) as? String,
            let stats = (try? await call("network.device", "status", ["name": device]))?["statistics"] as? [String: Any] {
             wan = RouterWAN(down: RouterHTTP.bytes(stats["rx_bytes"]), up: RouterHTTP.bytes(stats["tx_bytes"]))
         }
         var missing: [String] = [], perDevice = false
-        if let output = try? await call("file", "exec", ["command": "/usr/libexec/nlbwmon-action", "params": ["download", "-g", "mac"]]),
+        if let output = await nlbwTask?.value,
            (output["code"] as? Int) == 0, let stdout = output["stdout"] as? String, let table = Self.nlbw(Data(stdout.utf8)) {
             for (mac, bytes) in table {
                 var client = clients[mac] ?? RouterClient(mac: mac, active: false)
@@ -326,6 +357,10 @@ public actor OpenWrtUbus: RouterReader {
             result[address] = (previous.down + down, previous.up + up)
         }
         return result
+    }
+
+    private func callBoxed(_ object: String, _ method: String, _ arguments: SendableJSON<[String: Any]> = SendableJSON(value: [:])) async throws -> SendableJSON<[String: Any]?> {
+        SendableJSON(value: try await call(object, method, arguments.value))
     }
 
     /// One ubus call; nil for an empty answer. Signs in first, and again once when the session expired.

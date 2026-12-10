@@ -122,10 +122,17 @@ public struct HostLookup: Sendable {
     /// milliseconds and the views ask with every sample; such an entry changes only when it is erased or when a host
     /// it called first-time turns out to be known.
     @ObservationIgnored private var settled: [UUID: (entry: AgentLogEntry, records: Int, hosts: [(name: String, known: Bool)])] = [:]
+    @ObservationIgnored private var lastPrune = Date.distantPast
+    @ObservationIgnored private var reportVersion: UInt64 = 0
+    @ObservationIgnored private var cachedReport: (version: UInt64, running: Set<String>, entries: [AgentLogEntry])?
 
     /// Every session with at least one host, newest first, flagged.
     public var report: [AgentLogEntry] {
-        let running = runningKeys, now = Date()
+        let running = runningKeys
+        if let cached = cachedReport, cached.version == reportVersion, cached.running == running {
+            return cached.entries
+        }
+        let now = Date()
         var known = pastHosts, entries: [AgentLogEntry] = [], kept: [UUID: (entry: AgentLogEntry, records: Int, hosts: [(name: String, known: Bool)])] = [:]
         for session in sessions.sorted(by: { $0.start < $1.start }) where !session.hosts.isEmpty {
             if let cached = settled[session.id], cached.records == session.hosts.count,
@@ -142,7 +149,9 @@ public struct HostLookup: Sendable {
             known.formUnion(names)
         }
         settled = kept
-        return entries.reversed()
+        let result = Array(entries.reversed())
+        cachedReport = (reportVersion, running, result)
+        return result
     }
     /// Agents running now that have contacted something, most recently active first.
     public var running: [AgentLogEntry] {
@@ -154,7 +163,7 @@ public struct HostLookup: Sendable {
         // Running agents keep their sessions; only what they recorded so far goes.
         for index in sessions.indices { sessions[index].hosts = []; sessions[index].unmatchedSent = 0; sessions[index].unmatchedReceived = 0 }
         sessions.removeAll { $0.end != nil }
-        pastHosts = []; commandHosts = [:]; settled = [:]
+        pastHosts = []; commandHosts = [:]; settled = [:]; reportVersion &+= 1
         dirty = true; structureChanged = true; persist(now: Date(), force: true)
     }
 
@@ -169,7 +178,7 @@ public struct HostLookup: Sendable {
         case .clear(.all): names = [:]; commandHosts = [:]
         case .clear: break
         }
-        settled = [:]
+        settled = [:]; reportVersion &+= 1
         dirty = true
         if let file, !previewing {
             let saved = AgentLogFile(recording: allowed(), updated: now, sessions: sessions.filter { !$0.hosts.isEmpty || $0.end == nil }, pastHosts: pastHosts.sorted())
@@ -208,56 +217,68 @@ public struct HostLookup: Sendable {
         if timer == nil { tree.poll(now: now) }
         for root in tree.liveRoots where live[root.key] == nil {
             let session = AgentNetworkSession(key: root.key, agent: root.agent, pid: root.pid, start: root.start ?? now, cwd: root.cwd, executable: root.path, hostApp: root.hostApp)
-            sessions.append(session); live[root.key] = session.id; structureChanged = true
+            sessions.append(session); live[root.key] = session.id; structureChanged = true; reportVersion &+= 1
         }
-        let index = Dictionary(uniqueKeysWithValues: sessions.enumerated().map { ($0.element.id, $0.offset) })
-        let names = filterNames()
         var seen: [String: (received: UInt64, sent: UInt64, connections: [String: (UInt64, UInt64)], at: Date)] = [:]
-        for process in snapshot.processes {
-            guard var member = tree.owner(pid: process.pid), let id = live[member.root], let position = index[id] else { continue }
-            // A child placed at its fork may carry its parent's name until it exec'd; nettop names it after the exec (up to 15 characters).
-            if !member.process.hasPrefix(process.process) { member.process = process.process }
-            let key = AgentProcessTree.key(process.pid, member.start)
-            let before = previous[key]
-            var connections: [String: (UInt64, UInt64)] = [:]
-            for connection in process.connections {
-                let old = connections[connection.id] ?? (0, 0)
-                connections[connection.id] = (old.0 + connection.received, old.1 + connection.sent)
+        if !live.isEmpty {
+            var index: [UUID: Int] = [:]
+            index.reserveCapacity(live.count)
+            let liveIDs = Set(live.values)
+            for (offset, session) in sessions.enumerated() where liveIDs.contains(session.id) {
+                index[session.id] = offset
             }
-            seen[key] = (process.received, process.sent, connections, now)
-            // Seen first now: everything counts if it started after recording began (or is already gone), else this sets its baseline.
-            // Not "after the last sample": nettop reports a new socket a sample late, so a process can start just before one.
-            let fresh = before == nil
-            guard lastSample != nil, let firstSample, !fresh || (member.start.map { $0 >= firstSample } ?? true) else { continue }
-            // What curl or the like was asked to fetch names the addresses it then connects to; only the URLs' hosts are kept.
-            if Self.fetchers.contains(member.process), argumentsRead.insert(key).inserted, let arguments = tree.arguments(process.pid) {
-                for host in AgentHostRules.hosts(inArguments: arguments) { commandHosts[host] = now }
+            let names = filterNames()
+            for process in snapshot.processes {
+                guard var member = tree.owner(pid: process.pid), let id = live[member.root], let position = index[id] else { continue }
+                // A child placed at its fork may carry its parent's name until it exec'd; nettop names it after the exec (up to 15 characters).
+                if !member.process.hasPrefix(process.process) { member.process = process.process }
+                let key = AgentProcessTree.key(process.pid, member.start)
+                let before = previous[key]
+                var connections: [String: (UInt64, UInt64)] = [:]
+                for connection in process.connections {
+                    let old = connections[connection.id] ?? (0, 0)
+                    connections[connection.id] = (old.0 + connection.received, old.1 + connection.sent)
+                }
+                seen[key] = (process.received, process.sent, connections, now)
+                // Seen first now: everything counts if it started after recording began (or is already gone), else this sets its baseline.
+                // Not "after the last sample": nettop reports a new socket a sample late, so a process can start just before one.
+                let fresh = before == nil
+                guard lastSample != nil, let firstSample, !fresh || (member.start.map { $0 >= firstSample } ?? true) else { continue }
+                // What curl or the like was asked to fetch names the addresses it then connects to; only the URLs' hosts are kept.
+                if Self.fetchers.contains(member.process), argumentsRead.insert(key).inserted, let arguments = tree.arguments(process.pid) {
+                    for host in AgentHostRules.hosts(inArguments: arguments) { commandHosts[host] = now }
+                }
+                let totalReceived = before.map { process.received >= $0.received ? process.received - $0.received : process.received } ?? process.received
+                let totalSent = before.map { process.sent >= $0.sent ? process.sent - $0.sent : process.sent } ?? process.sent
+                var matchedReceived: UInt64 = 0, matchedSent: UInt64 = 0
+                for (id, bytes) in connections {
+                    let old = before?.connections[id]
+                    let isNew = old == nil
+                    let received = old.map { bytes.0 >= $0.0 ? bytes.0 - $0.0 : bytes.0 } ?? bytes.0
+                    let sent = old.map { bytes.1 >= $0.1 ? bytes.1 - $0.1 : bytes.1 } ?? bytes.1
+                    matchedReceived += received; matchedSent += sent
+                    guard let endpoint = Self.endpoint(id), isNew || received + sent > 0 else { continue }
+                    record(endpoint, process: member.process, received: received, sent: sent, opened: isNew, at: now, in: position, filterNames: names)
+                }
+                // Only when something moved: writing even a zero tells every view showing the log to redraw.
+                if totalReceived > matchedReceived { sampleSessions[position].unmatchedReceived += totalReceived - matchedReceived; reportVersion &+= 1 }
+                if totalSent > matchedSent { sampleSessions[position].unmatchedSent += totalSent - matchedSent; reportVersion &+= 1 }
+                if totalReceived + totalSent > 0 { dirty = true }
             }
-            let totalReceived = before.map { process.received >= $0.received ? process.received - $0.received : process.received } ?? process.received
-            let totalSent = before.map { process.sent >= $0.sent ? process.sent - $0.sent : process.sent } ?? process.sent
-            var matchedReceived: UInt64 = 0, matchedSent: UInt64 = 0
-            for (id, bytes) in connections {
-                let old = before?.connections[id]
-                let isNew = old == nil
-                let received = old.map { bytes.0 >= $0.0 ? bytes.0 - $0.0 : bytes.0 } ?? bytes.0
-                let sent = old.map { bytes.1 >= $0.1 ? bytes.1 - $0.1 : bytes.1 } ?? bytes.1
-                matchedReceived += received; matchedSent += sent
-                guard let endpoint = Self.endpoint(id), isNew || received + sent > 0 else { continue }
-                record(endpoint, process: member.process, received: received, sent: sent, opened: isNew, at: now, in: position, filterNames: names)
-            }
-            // Only when something moved: writing even a zero tells every view showing the log to redraw.
-            if totalReceived > matchedReceived { sampleSessions[position].unmatchedReceived += totalReceived - matchedReceived }
-            if totalSent > matchedSent { sampleSessions[position].unmatchedSent += totalSent - matchedSent }
-            if totalReceived + totalSent > 0 { dirty = true }
         }
         // A process keeps its counters while it runs, even through samples without it, so it is never counted again from scratch.
-        previous = previous.filter { now.timeIntervalSince($0.value.at) < 30 || tree.alive($0.key) }.merging(seen) { $1 }
-        argumentsRead = argumentsRead.filter { previous[$0] != nil }
+        if !previous.isEmpty || !seen.isEmpty {
+            previous = previous.filter { now.timeIntervalSince($0.value.at) < 30 || tree.alive($0.key) }.merging(seen) { $1 }
+            if !argumentsRead.isEmpty { argumentsRead = argumentsRead.filter { previous[$0] != nil } }
+        }
         if firstSample == nil { firstSample = now }
         lastSample = now
         endFinished(now: now)
         resolveIfNeeded(now: now)
-        prune(now: now)
+        if abs(now.timeIntervalSince(lastPrune)) >= 600 || sessions.count > Self.maxSessions {
+            lastPrune = now
+            prune(now: now)
+        }
         persist(now: now)
     }
 
@@ -294,6 +315,7 @@ public struct HostLookup: Sendable {
             sampleSessions[position].unmatchedReceived += received; sampleSessions[position].unmatchedSent += sent
         }
         dirty = true
+        reportVersion &+= 1
     }
 
     /// A connection Protection blocked for a running agent: a row marked Blocked in its session. Blocked
@@ -314,7 +336,7 @@ public struct HostLookup: Sendable {
                                                             host: address.isEmpty ? detail.host : nil, nameSource: address.isEmpty ? "filter" : nil,
                                                             first: event.date, last: event.date, connections: 1, blocked: detail.kind.rawValue, blockedBy: detail.list))
         }
-        dirty = true; structureChanged = true
+        dirty = true; structureChanged = true; reportVersion &+= 1
         persist(now: Date())
         return true
     }
@@ -345,6 +367,7 @@ public struct HostLookup: Sendable {
             structureChanged = true
             if sessions[position].hosts.isEmpty && sessions[position].unmatchedSent + sessions[position].unmatchedReceived == 0 { sessions.remove(at: position) }
             else { sessions[position].end = max(sessions[position].lastActive, sessions[position].start); dirty = true }
+            reportVersion &+= 1
         }
     }
 
@@ -391,7 +414,7 @@ public struct HostLookup: Sendable {
             for at in sessions[position].hosts.indices {
                 let address = sessions[position].hosts[at].address
                 guard let name = names[address], sessions[position].hosts[at].nameSource != name.source, sessions[position].hosts[at].nameSource != "filter" else { continue }
-                sessions[position].hosts[at].host = name.host; sessions[position].hosts[at].nameSource = name.source; dirty = true; structureChanged = true
+                sessions[position].hosts[at].host = name.host; sessions[position].hosts[at].nameSource = name.source; dirty = true; structureChanged = true; reportVersion &+= 1
             }
         }
     }
@@ -405,7 +428,7 @@ public struct HostLookup: Sendable {
         let ids = Set(gone.map(\.id))
         for summary in AgentNetworkLog.report(gone).flatMap(\.hosts) where pastHosts.count < 10_000 { pastHosts.insert(summary.host.lowercased()) }
         sessions.removeAll { ids.contains($0.id) && $0.end != nil }
-        dirty = true; structureChanged = true
+        dirty = true; structureChanged = true; reportVersion &+= 1
     }
 
     /// Within ten seconds of a new session, host or name, so `kilobat agent-log` sees a running session; byte counts
@@ -435,7 +458,7 @@ public struct HostLookup: Sendable {
     /// Sample sessions for screenshots and the debug snapshot; nothing from this Mac.
     public func preview(_ sessions: [AgentNetworkSession], running: [String] = []) {
         previewing = true
-        self.sessions = sessions; settled = [:]
+        self.sessions = sessions; settled = [:]; reportVersion &+= 1
         for key in running { if let session = sessions.first(where: { $0.key == key }) { live[key] = session.id } }
         previewRunning = Set(running)
     }

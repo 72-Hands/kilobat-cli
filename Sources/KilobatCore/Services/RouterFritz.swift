@@ -70,14 +70,22 @@ public actor FritzBox: RouterReader {
 
     public func poll() async throws -> RouterPoll {
         limited = false
+        // GetInfo runs first to establish the HTTP Digest challenge and tr64desc control URLs once.
         let info = try await optional(Self.deviceInfo, "GetInfo")
-        var clients: [RouterClient]
-        do { clients = try await hostList() }
-        catch RouterAPIError.notAllowed { limited = true; clients = try await genericHosts() }
-        catch RouterAPIError.unexpected { clients = try await genericHosts() }
-        let received = try await optional(Self.wan, "GetTotalBytesReceived")?["NewTotalBytesReceived"].flatMap { UInt64($0) }
-        let sent = try await optional(Self.wan, "GetTotalBytesSent")?["NewTotalBytesSent"].flatMap { UInt64($0) }
-        let monitor = try await optional(Self.wan, "X_AVM-DE_GetOnlineMonitor", [("NewSyncGroupIndex", "0")])
+        let installedVersion = info?["NewSoftwareVersion"]
+        // Run independent authenticated SOAP reads concurrently instead of serially across ~8 RTTs.
+        async let clientsTask = fetchClients()
+        async let receivedTask = optional(Self.wan, "GetTotalBytesReceived")
+        async let sentTask = optional(Self.wan, "GetTotalBytesSent")
+        async let monitorTask = optional(Self.wan, "X_AVM-DE_GetOnlineMonitor", [("NewSyncGroupIndex", "0")])
+        async let firmwareTask = firmware(installed: installedVersion)
+        async let dslInfoTask = optional(Self.dsl, "X_AVM-DE_GetDSLInfo")
+        async let dslDiagTask = optional(Self.dsl, "X_AVM-DE_GetDSLDiagnoseInfo")
+
+        let clients = try await clientsTask
+        let received = try await receivedTask?["NewTotalBytesReceived"].flatMap { UInt64($0) }
+        let sent = try await sentTask?["NewTotalBytesSent"].flatMap { UInt64($0) }
+        let monitor = try await monitorTask
         var rates = monitor.map(TR064.monitorRates), maxima = monitor.map(TR064.monitorMax)
         if rates?.down == nil {
             let link = try await optional(Self.wan, "GetCommonLinkProperties")
@@ -86,10 +94,10 @@ public actor FritzBox: RouterReader {
         }
         let wan = RouterWAN(down: received, up: sent, downRate: rates?.down, upRate: rates?.up, bits: 32, downMax: maxima?.down, upMax: maxima?.up)
         var poll = RouterPoll(clients: clients, wan: wan, uptime: RouterHTTP.uptime(info?["NewUpTime"].flatMap { Double($0) }),
-                              model: info?["NewModelName"], firmware: info?["NewSoftwareVersion"], perDevice: false, missing: limited ? ["rights"] : [])
-        poll.update = try await firmware(installed: info?["NewSoftwareVersion"])
-        poll.dsl = try await optional(Self.dsl, "X_AVM-DE_GetDSLInfo").flatMap(RouterDSLLine.init(info:))
-        if let metres = try await optional(Self.dsl, "X_AVM-DE_GetDSLDiagnoseInfo").flatMap(RouterDSLLine.cableFault) {
+                              model: info?["NewModelName"], firmware: installedVersion, perDevice: false, missing: limited ? ["rights"] : [])
+        poll.update = try await firmwareTask
+        poll.dsl = (try await dslInfoTask).flatMap(RouterDSLLine.init(info:))
+        if let metres = (try await dslDiagTask).flatMap(RouterDSLLine.cableFault) {
             poll.dsl = poll.dsl ?? RouterDSLLine(downKbps: 0, upKbps: 0)
             poll.dsl?.cableFaultMeters = metres
         }
@@ -117,6 +125,12 @@ public actor FritzBox: RouterReader {
     private var limited = false
 
     /// An action this user may not be allowed, or this box may not have: nil then.
+    private func fetchClients() async throws -> [RouterClient] {
+        do { return try await hostList() }
+        catch RouterAPIError.notAllowed { limited = true; return try await genericHosts() }
+        catch RouterAPIError.unexpected { return try await genericHosts() }
+    }
+
     private func optional(_ type: String, _ action: String, _ arguments: [(String, String)] = []) async throws -> [String: String]? {
         do { return try await call(type, action, arguments) }
         catch RouterAPIError.notAllowed { limited = true; return nil }
@@ -143,13 +157,36 @@ public actor FritzBox: RouterReader {
 
     func readGenericHosts() async throws -> [RouterClient] {
         guard let count = try await call(Self.hosts, "GetHostNumberOfEntries")["NewHostNumberOfEntries"].flatMap({ Int($0) }) else { return [] }
-        var clients: [RouterClient] = []
-        for index in 0..<max(0, min(count, Self.maxHosts)) {
-            let entry = try await call(Self.hosts, "GetGenericHostEntry", [("NewIndex", String(index))])
-            guard let mac = entry["NewMACAddress"].flatMap(MACAddress.normalized) else { continue }
-            clients.append(RouterClient(mac: mac, address: entry["NewIPAddress"].flatMap { $0.isEmpty ? nil : $0 }, name: entry["NewHostName"], active: entry["NewActive"] == "1"))
+        let total = max(0, min(count, Self.maxHosts))
+        guard total > 0 else { return [] }
+        // Fetch host entries with bounded concurrency (6 workers) instead of up to 200 sequential SOAP round trips.
+        return try await withThrowingTaskGroup(of: (Int, RouterClient?).self) { group in
+            var nextIndex = 0
+            let concurrency = min(6, total)
+            while nextIndex < concurrency {
+                let idx = nextIndex; nextIndex += 1
+                group.addTask {
+                    let entry = try await self.call(Self.hosts, "GetGenericHostEntry", [("NewIndex", String(idx))])
+                    guard let mac = entry["NewMACAddress"].flatMap(MACAddress.normalized) else { return (idx, nil) }
+                    return (idx, RouterClient(mac: mac, address: entry["NewIPAddress"].flatMap { $0.isEmpty ? nil : $0 }, name: entry["NewHostName"], active: entry["NewActive"] == "1"))
+                }
+            }
+            var ordered: [(Int, RouterClient)] = []
+            ordered.reserveCapacity(total)
+            while let (idx, client) = try await group.next() {
+                if let client { ordered.append((idx, client)) }
+                if nextIndex < total {
+                    let next = nextIndex; nextIndex += 1
+                    group.addTask {
+                        let entry = try await self.call(Self.hosts, "GetGenericHostEntry", [("NewIndex", String(next))])
+                        guard let mac = entry["NewMACAddress"].flatMap(MACAddress.normalized) else { return (next, nil) }
+                        return (next, RouterClient(mac: mac, address: entry["NewIPAddress"].flatMap { $0.isEmpty ? nil : $0 }, name: entry["NewHostName"], active: entry["NewActive"] == "1"))
+                    }
+                }
+            }
+            ordered.sort { $0.0 < $1.0 }
+            return ordered.map(\.1)
         }
-        return clients
     }
 
     /// One SOAP action; its out arguments by name.

@@ -114,7 +114,7 @@ struct IPv6CheckTests {
     @Test("a network without IPv6 opens no connection")
     func opensNothing() async {
         let calls = Counter()
-        let connector: IPv6Probe.Connector = { _, _ in await calls.add(); return true }
+        let connector: IPv6Probe.Connector = { _, _, _ in await calls.add(); return true }
         let none = await IPv6Probe.reading(connect: true, local: IPv6Probe.Local(ipv4Interface: "en0", ipv6Interface: nil, globalAddress: false), connector: connector)
         #expect(IPv6Check.verdict(none) == .none)
         let linkOnly = await IPv6Probe.reading(connect: true, local: IPv6Probe.Local(ipv4Interface: "en0", ipv6Interface: "en0", globalAddress: false), connector: connector)
@@ -130,16 +130,16 @@ struct IPv6CheckTests {
     func connects() async {
         let local = IPv6Probe.Local(ipv4Interface: "en0", ipv6Interface: "en0", globalAddress: true)
         func run(_ connects: @escaping @Sendable (String, Bool) -> Bool) async -> IPv6Verdict {
-            IPv6Check.verdict(await IPv6Probe.reading(connect: true, local: local, connector: { host, v6 in connects(host, v6) }))
+            IPv6Check.verdict(await IPv6Probe.reading(connect: true, local: local, connector: { host, v6, _ in connects(host, v6) }))
         }
         #expect(await run({ _, _ in true }) == .working)
         #expect(await run({ host, v6 in !v6 || host == IPv6Check.targets6[1] }) == .working)
         #expect(await run({ _, v6 in !v6 }) == .advertisedButBroken)
         #expect(await run({ _, _ in false }) == .unknown)
-        let stateOnly = await IPv6Probe.reading(connect: false, local: local, connector: { _, _ in Issue.record("connected"); return true })
+        let stateOnly = await IPv6Probe.reading(connect: false, local: local, connector: { _, _, _ in Issue.record("connected"); return true })
         #expect(stateOnly.reachable == nil && stateOnly.ipv4Reachable == nil)
         let v6Only = IPv6Probe.Local(ipv4Interface: nil, ipv6Interface: "en0", globalAddress: true)
-        let noV4 = await IPv6Probe.reading(connect: true, local: v6Only, connector: { _, v6 in v6 })
+        let noV4 = await IPv6Probe.reading(connect: true, local: v6Only, connector: { _, v6, _ in v6 })
         #expect(IPv6Check.verdict(noV4) == .ipv6Only)
     }
 

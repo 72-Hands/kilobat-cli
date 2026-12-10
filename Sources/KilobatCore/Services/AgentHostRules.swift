@@ -21,7 +21,8 @@ public enum AgentHostRules {
     static let ownService: [String: [String]] = [
         "claude": ["anthropic.com", "claude.ai", "claude.com"], "claude-desktop": ["anthropic.com", "claude.ai", "claude.com"],
         "codex": ["openai.com", "chatgpt.com"], "chatgpt": ["openai.com", "chatgpt.com", "oaiusercontent.com"],
-        "gemini": ["googleapis.com", "google.com"], "cursor": ["cursor.sh", "cursor.com", "cursorapi.com"], "cursor-agent": ["cursor.sh", "cursor.com"],
+        "gemini": ["googleapis.com", "google.com"], "antigravity": ["googleapis.com", "google.com"],
+        "cursor": ["cursor.sh", "cursor.com", "cursorapi.com"], "cursor-agent": ["cursor.sh", "cursor.com"],
         "windsurf": ["codeium.com", "windsurf.com"], "copilot": ["githubcopilot.com", "github.com"], "amp": ["ampcode.com", "sourcegraph.com"]]
 
     /// Paste sites, file shares, tunnels and request catchers, by domain.

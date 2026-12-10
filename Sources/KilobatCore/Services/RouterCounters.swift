@@ -28,35 +28,53 @@ public enum RouterCounters {
 
     public static func device(gateway: String) async -> Device? {
         guard IPv4PrivateAddress(gateway) != nil else { return nil }
-        for target in [gateway, "239.255.255.250"] {
-            for location in await search(target) where URL(string: location)?.host == gateway {
-                if let device = await device(location: location) { return device }
-            }
+        // Send M-SEARCH to the gateway directly and multicast on one socket so we don't pay two sequential 2s waits.
+        for location in await search(targets: [gateway, "239.255.255.250"], matchHost: gateway) where URL(string: location)?.host == gateway {
+            if let device = await device(location: location) { return device }
         }
         return nil
     }
 
-    /// LOCATION headers from M-SEARCH replies within two seconds.
+    private static let socketQueue = DispatchQueue(label: "co.seifi.kilobat.upnp-search", qos: .utility, attributes: .concurrent)
+
+    /// LOCATION headers from M-SEARCH replies within `seconds`. Runs off Swift's cooperative pool.
     static func search(_ target: String) async -> [String] {
-        await Task.detached {
-            let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-            guard fd >= 0 else { return [] }
-            defer { close(fd) }
-            var timeout = timeval(tv_sec: 0, tv_usec: 300_000)
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-            var address = sockaddr_in(); address.sin_family = sa_family_t(AF_INET); address.sin_port = in_port_t(1900).bigEndian
-            inet_pton(AF_INET, target, &address.sin_addr)
-            let message = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
-            _ = message.withCString { text in withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(fd, text, strlen(text), 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } } }
-            var locations: [String] = [], buffer = [UInt8](repeating: 0, count: 2048)
-            let deadline = Date().addingTimeInterval(2)
-            while Date() < deadline {
-                let count = recv(fd, &buffer, buffer.count, 0)
-                guard count > 0 else { continue }
-                if let location = locationHeader(String(decoding: buffer.prefix(count), as: UTF8.self)), !locations.contains(location) { locations.append(location) }
+        await search(targets: [target], matchHost: nil)
+    }
+
+    static func search(targets: [String], matchHost: String?, seconds: Double = 1.4) async -> [String] {
+        await withCheckedContinuation { continuation in
+            socketQueue.async {
+                let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+                guard fd >= 0 else { continuation.resume(returning: []); return }
+                defer { close(fd) }
+                var timeout = timeval(tv_sec: 0, tv_usec: 200_000)
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+                let message = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
+                for target in targets {
+                    var address = sockaddr_in(); address.sin_family = sa_family_t(AF_INET); address.sin_port = in_port_t(1900).bigEndian
+                    inet_pton(AF_INET, target, &address.sin_addr)
+                    _ = message.withCString { text in withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(fd, text, strlen(text), 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } } }
+                }
+                var locations: [String] = [], buffer = [UInt8](repeating: 0, count: 2048)
+                let deadline = Date().addingTimeInterval(seconds)
+                var quietRounds = 0
+                while Date() < deadline {
+                    let count = recv(fd, &buffer, buffer.count, 0)
+                    guard count > 0 else {
+                        if !locations.isEmpty { quietRounds += 1; if quietRounds >= 1 { break } }
+                        continue
+                    }
+                    quietRounds = 0
+                    if let location = locationHeader(String(decoding: buffer.prefix(count), as: UTF8.self)), !locations.contains(location) {
+                        locations.append(location)
+                        // Return early once the target router itself answered with a LOCATION.
+                        if let matchHost, URL(string: location)?.host == matchHost { break }
+                    }
+                }
+                continuation.resume(returning: locations)
             }
-            return locations
-        }.value
+        }
     }
 
     public static func locationHeader(_ reply: String) -> String? {

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public struct ProcessTraffic: Identifiable, Sendable {
     public let pid: Int32
@@ -141,6 +142,8 @@ public struct NetworkSession: Codable, Sendable {
     public var local: UInt64? = nil
     public var unattributed: UInt64? = nil
     public var budgetSession: UUID? = nil
+    /// When the count on this network started: first joined, or last reset. Nil for counts begun before Kilobat kept it.
+    public var since: Date? = nil
     public init(name: String, received: UInt64 = 0, sent: UInt64 = 0, identified: Bool? = nil, local: UInt64? = nil, unattributed: UInt64? = nil, budgetSession: UUID? = nil) {
         self.name = name; self.received = received; self.sent = sent; self.identified = identified; self.local = local; self.unattributed = unattributed; self.budgetSession = budgetSession
     }
@@ -291,13 +294,94 @@ public struct SavedPreferences: Codable, Equatable {
 }
 
 public enum TrafficFormat {
-    public static func bytes(_ value: UInt64) -> String {
-        if value < 1000 { return value.formatted() + " B" } // ByteCountFormatter spells these out as "617 bytes"
-        return ByteCountFormatter.string(fromByteCount: Int64(clamping: value), countStyle: .decimal)
+    private struct LocaleCache: @unchecked Sendable {
+        var localeID: String = ""
+        var decimalSeparator: String = "."
+        var isASCII: Bool = true
+        var kb: String = " KB"
+        var mb: String = " MB"
+        var gb: String = " GB"
+        var formatter: ByteCountFormatter = {
+            let f = ByteCountFormatter()
+            f.countStyle = .decimal
+            return f
+        }()
     }
-    public static func rate(_ value: Double) -> String { guard value.isFinite, value >= 0, value < Double(UInt64.max) else { return "—" }; return String(localized: "\(bytes(UInt64(value)))/s", comment: "A data rate, e.g. 3.2 MB/s") }
 
-    /// The preference behind Settings › General › "Rates in bits per second" and `kilobat settings units`.
+    private static let cache = OSAllocatedUnfairLock(initialState: LocaleCache())
+    private static let bitsState = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+    private static let bitsObserver: Void = {
+        NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: nil) { _ in
+            bitsState.withLock { $0 = nil }
+        }
+    }()
+
+    /// Localized rate template resolved once, keeping the exact catalog key "%@/s".
+    private static let rateTemplate: (prefix: String, suffix: String) = {
+        let marker = "\u{FFFC}"
+        let resolved = String(localized: "\(marker)/s", comment: "A data rate, e.g. 3.2 MB/s")
+        if let range = resolved.range(of: marker) {
+            return (String(resolved[..<range.lowerBound]), String(resolved[range.upperBound...]))
+        }
+        return ("", "/s")
+    }()
+
+    private static func suffix(from formatted: String, fallback: String) -> String {
+        guard let idx = formatted.firstIndex(where: { $0 < "0" || $0 > "9" }) else { return fallback }
+        return String(formatted[idx...])
+    }
+
+    private static func currentMetrics() -> (dec: String, isASCII: Bool, kb: String, mb: String, gb: String) {
+        let locale = Locale.current
+        let id = locale.identifier
+        return cache.withLock { state in
+            if state.localeID != id {
+                state.localeID = id
+                state.decimalSeparator = locale.decimalSeparator ?? "."
+                state.isASCII = locale.numberingSystem.identifier == "latn" || "0" == 0.formatted(.number.locale(locale))
+                if state.isASCII {
+                    state.kb = suffix(from: state.formatter.string(fromByteCount: 1_000), fallback: " KB")
+                    state.mb = suffix(from: state.formatter.string(fromByteCount: 1_000_000), fallback: " MB")
+                    state.gb = suffix(from: state.formatter.string(fromByteCount: 1_000_000_000), fallback: " GB")
+                }
+            }
+            return (state.decimalSeparator, state.isASCII, state.kb, state.mb, state.gb)
+        }
+    }
+
+    public static func bytes(_ value: UInt64) -> String {
+        let m = currentMetrics()
+        if !m.isASCII {
+            if value < 1000 { return value.formatted() + " B" }
+            return cache.withLock { $0.formatter.string(fromByteCount: Int64(clamping: value)) }
+        }
+        if value < 1_000 { return "\(value) B" }
+        if value < 999_500 {
+            return "\((value + 500) / 1_000)\(m.kb)"
+        }
+        if value < 999_950_000 {
+            let tenths = (value + 50_000) / 100_000
+            let whole = tenths / 10, frac = tenths % 10
+            return frac == 0 ? "\(whole)\(m.mb)" : "\(whole)\(m.dec)\(frac)\(m.mb)"
+        }
+        if value < 999_995_000_000 {
+            let hundredths = (value + 5_000_000) / 10_000_000
+            let whole = hundredths / 100, frac = hundredths % 100
+            if frac == 0 { return "\(whole)\(m.gb)" }
+            if frac % 10 == 0 { return "\(whole)\(m.dec)\(frac / 10)\(m.gb)" }
+            return frac < 10 ? "\(whole)\(m.dec)0\(frac)\(m.gb)" : "\(whole)\(m.dec)\(frac)\(m.gb)"
+        }
+        return cache.withLock { $0.formatter.string(fromByteCount: Int64(clamping: value)) }
+    }
+
+    public static func rate(_ value: Double) -> String {
+        guard value.isFinite, value >= 0, value < Double(UInt64.max) else { return "—" }
+        let formatted = bytes(UInt64(value))
+        if rateTemplate.prefix.isEmpty { return formatted + rateTemplate.suffix }
+        return rateTemplate.prefix + formatted + rateTemplate.suffix
+    }
+
+    /// The preference behind Settings › Menu bar › Style › Rates and `kilobat settings units`.
     public static let bitsKey = "menu.bits"
 
     /// Bytes per second written in bits, as plans and speed tests are: "640 bps", "850 kbps", "3.2 Mbps", "1.25 Gbps".
@@ -310,23 +394,58 @@ public enum TrafficFormat {
         else if bits < 999_500 { (number, digits, unit) = (bits / 1_000, 0, "kbps") }
         else if bits < 999_950_000 { (number, digits, unit) = (bits / 1_000_000, 1, "Mbps") }
         else { (number, digits, unit) = (bits / 1_000_000_000, 2, "Gbps") }
+        let isASCII = locale.numberingSystem.identifier == "latn"
+        if isASCII && number < 1_000 {
+            let dec = locale.decimalSeparator ?? "."
+            switch digits {
+            case 0:
+                return "\(Int(number.rounded())) \(unit)"
+            case 1:
+                let tenths = Int((number * 10).rounded())
+                return "\(tenths / 10)\(dec)\(tenths % 10) \(unit)"
+            default:
+                let hundredths = Int((number * 100).rounded())
+                let frac = hundredths % 100
+                return frac < 10 ? "\(hundredths / 100)\(dec)0\(frac) \(unit)" : "\(hundredths / 100)\(dec)\(frac) \(unit)"
+            }
+        }
         return number.formatted(.number.precision(.fractionLength(digits)).locale(locale)) + " " + unit
     }
 
     /// A live rate as the app shows it: bits when the person chose "Rates in bits per second", else bytes.
     /// The CLI keeps `rate(_:)`.
     public static func shownRate(_ bytesPerSecond: Double, defaults: UserDefaults = .standard) -> String {
-        defaults.bool(forKey: bitsKey) ? bitRate(bytesPerSecond) : rate(bytesPerSecond)
+        let bits: Bool
+        if defaults === UserDefaults.standard {
+            _ = bitsObserver
+            if let cached = bitsState.withLock({ $0 }) {
+                bits = cached
+            } else {
+                let value = defaults.bool(forKey: bitsKey)
+                bitsState.withLock { $0 = value }
+                bits = value
+            }
+        } else {
+            bits = defaults.bool(forKey: bitsKey)
+        }
+        return bits ? bitRate(bytesPerSecond) : rate(bytesPerSecond)
     }
 
     /// The menu bar's short form, whole numbers only: "24 Mbps" or "3 MB/s".
     public static func compactRate(_ bytesPerSecond: Double, bits: Bool) -> String {
         guard bytesPerSecond.isFinite, bytesPerSecond >= 0 else { return "—" }
-        let units = bits ? ["bps", "kbps", "Mbps", "Gbps"] : ["B/s", "KB/s", "MB/s", "GB/s"]
         var number = bytesPerSecond * (bits ? 8 : 1)
         var index = 0
-        while number >= 999.5 && index < units.count - 1 { number /= 1000; index += 1 }
-        return min(999, number).formatted(.number.precision(.fractionLength(0))) + " " + units[index]
+        while number >= 999.5 && index < 3 { number /= 1000; index += 1 }
+        let unit: String
+        if bits {
+            switch index { case 0: unit = "bps"; case 1: unit = "kbps"; case 2: unit = "Mbps"; default: unit = "Gbps" }
+        } else {
+            switch index { case 0: unit = "B/s"; case 1: unit = "KB/s"; case 2: unit = "MB/s"; default: unit = "GB/s" }
+        }
+        let rounded = Int(min(999, number).rounded())
+        if currentMetrics().isASCII { return "\(rounded) \(unit)" }
+        return min(999, number).formatted(.number.precision(.fractionLength(0))) + " " + unit
     }
 }
 
@@ -345,19 +464,41 @@ public struct UsageSummary: Codable, Equatable {
 
     public init(_ usage: [UsageEntry], days: Int, now: Date = Date(), calendar: Calendar = .current) {
         let start = calendar.date(byAdding: .day, value: 1 - days, to: calendar.startOfDay(for: now)) ?? now
-        let entries = usage.filter { $0.date >= start && $0.date <= now }
-        let formatter = DateFormatter(); formatter.calendar = calendar; formatter.timeZone = calendar.timeZone; formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.dateFormat = "yyyy-MM-dd"
         var perDay: [String: (UInt64, UInt64)] = [:], perApp: [String: UInt64] = [:]
-        for entry in entries {
-            let day = formatter.string(from: entry.date)
-            perDay[day] = ((perDay[day]?.0 ?? 0) + entry.received, (perDay[day]?.1 ?? 0) + entry.sent)
+        perDay.reserveCapacity(min(days, 400))
+        var sampleCount = 0
+        var totalDown: UInt64 = 0, totalUp: UInt64 = 0, totalLocal: UInt64 = 0
+        var cachedDayStart = Date.distantFuture, cachedDayEnd = Date.distantPast, cachedDayKey = ""
+        for entry in usage {
+            let date = entry.date
+            guard date >= start && date <= now else { continue }
+            sampleCount += 1
+            totalDown += entry.received
+            totalUp += entry.sent
+            totalLocal += entry.localBytes ?? 0
+            let day: String
+            if date >= cachedDayStart && date < cachedDayEnd {
+                day = cachedDayKey
+            } else {
+                let dayStart = calendar.startOfDay(for: date)
+                let dayEnd = calendar.date(byAdding: .day, value: 1, to: dayStart) ?? dayStart.addingTimeInterval(86_400)
+                let comps = calendar.dateComponents([.year, .month, .day], from: dayStart)
+                let y = comps.year ?? 0, m = comps.month ?? 0, d = comps.day ?? 0
+                day = "\(y)-\(m < 10 ? "0" : "")\(m)-\(d < 10 ? "0" : "")\(d)"
+                cachedDayStart = dayStart; cachedDayEnd = dayEnd; cachedDayKey = day
+            }
+            if let existing = perDay[day] {
+                perDay[day] = (existing.0 + entry.received, existing.1 + entry.sent)
+            } else {
+                perDay[day] = (entry.received, entry.sent)
+            }
             for (app, bytes) in entry.apps where bytes > 0 { perApp[app, default: 0] += bytes }
         }
         self.days = days
-        samples = entries.count
-        downloadBytes = entries.reduce(0) { $0 + $1.received }
-        uploadBytes = entries.reduce(0) { $0 + $1.sent }
-        localBytes = entries.reduce(0) { $0 + ($1.localBytes ?? 0) }
+        samples = sampleCount
+        downloadBytes = totalDown
+        uploadBytes = totalUp
+        localBytes = totalLocal
         daily = perDay.sorted { $0.key < $1.key }.map { Day(day: $0.key, downloadBytes: $0.value.0, uploadBytes: $0.value.1) }
         topApps = perApp.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }.prefix(10).map { App(name: $0.key, bytes: $0.value) }
     }

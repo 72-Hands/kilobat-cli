@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 import Security
 
 /// A device the person keeps notes on: its own Wi-Fi, where to reach it, and what it is. The Wi-Fi password lives in
@@ -42,6 +43,15 @@ public struct DeviceNote: Codable, Equatable, Sendable, Identifiable {
     public private(set) var notes: [DeviceNote] = []
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored let keychain: DevicePasswords
+    @ObservationIgnored private var passwordPresenceCache: [UUID: Bool] = [:]
+
+    private struct NetworksCache: Sendable {
+        var rawData: Data?
+        var notes: [DeviceNote] = []
+        var networks: [String: (kind: SetupDeviceKind, name: String)] = [:]
+        var initialized = false
+    }
+    nonisolated private static let standardCache = OSAllocatedUnfairLock(initialState: NetworksCache())
 
     public init(defaults: UserDefaults = .standard, keychain: DevicePasswords = .live) {
         self.defaults = defaults; self.keychain = keychain
@@ -49,11 +59,33 @@ public struct DeviceNote: Codable, Equatable, Sendable, Identifiable {
     }
 
     nonisolated public static func load(_ defaults: UserDefaults = .standard) -> [DeviceNote] {
-        defaults.data(forKey: key).flatMap { try? JSONDecoder().decode([DeviceNote].self, from: $0) } ?? []
+        let data = defaults.data(forKey: key)
+        if defaults === UserDefaults.standard {
+            return standardCache.withLock { state in
+                if state.initialized && state.rawData == data { return state.notes }
+                let decoded = data.flatMap { try? JSONDecoder().decode([DeviceNote].self, from: $0) } ?? []
+                var map: [String: (kind: SetupDeviceKind, name: String)] = [:]
+                for note in decoded { if let ssid = note.ssid { map[ssid] = (note.kind, note.name) } }
+                state.rawData = data; state.notes = decoded; state.networks = map; state.initialized = true
+                return decoded
+            }
+        }
+        return data.flatMap { try? JSONDecoder().decode([DeviceNote].self, from: $0) } ?? []
     }
 
     /// The saved devices by Wi-Fi name, for telling a device's own network from an outage.
     nonisolated public static func networks(_ defaults: UserDefaults = .standard) -> [String: (kind: SetupDeviceKind, name: String)] {
+        if defaults === UserDefaults.standard {
+            let data = defaults.data(forKey: key)
+            return standardCache.withLock { state in
+                if state.initialized && state.rawData == data { return state.networks }
+                let decoded = data.flatMap { try? JSONDecoder().decode([DeviceNote].self, from: $0) } ?? []
+                var map: [String: (kind: SetupDeviceKind, name: String)] = [:]
+                for note in decoded { if let ssid = note.ssid { map[ssid] = (note.kind, note.name) } }
+                state.rawData = data; state.notes = decoded; state.networks = map; state.initialized = true
+                return map
+            }
+        }
         var out: [String: (kind: SetupDeviceKind, name: String)] = [:]
         for note in load(defaults) { if let ssid = note.ssid { out[ssid] = (note.kind, note.name) } }
         return out
@@ -71,7 +103,10 @@ public struct DeviceNote: Codable, Equatable, Sendable, Identifiable {
     /// Saves `note` (new or edited). `password`: nil leaves the saved one as it is, empty removes it.
     @discardableResult public func save(_ note: DeviceNote, password: String?) -> Bool {
         guard let clean = note.cleaned() else { return false }
-        if let password, !check(password.isEmpty ? keychain.remove(clean.id) : keychain.set(password, clean.id)) { return false }
+        if let password {
+            guard check(password.isEmpty ? keychain.remove(clean.id) : keychain.set(password, clean.id)) else { return false }
+            passwordPresenceCache[clean.id] = !password.isEmpty
+        }
         if let index = notes.firstIndex(where: { $0.id == clean.id }) { notes[index] = clean } else { notes.append(clean) }
         notes.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         persist()
@@ -80,12 +115,22 @@ public struct DeviceNote: Codable, Equatable, Sendable, Identifiable {
 
     @discardableResult public func delete(_ id: UUID) -> Bool {
         guard check(keychain.remove(id)) else { return false }
+        passwordPresenceCache[id] = nil
         notes.removeAll { $0.id == id }
         persist(); return true
     }
 
-    public func password(_ id: UUID) -> String? { keychain.get(id) }
-    public func hasPassword(_ id: UUID) -> Bool { keychain.get(id) != nil }
+    public func password(_ id: UUID) -> String? {
+        let value = keychain.get(id)
+        passwordPresenceCache[id] = (value != nil)
+        return value
+    }
+    public func hasPassword(_ id: UUID) -> Bool {
+        if let cached = passwordPresenceCache[id] { return cached }
+        let present = keychain.get(id) != nil
+        passwordPresenceCache[id] = present
+        return present
+    }
 
     private func persist() {
         if notes.isEmpty { defaults.removeObject(forKey: Self.key) }

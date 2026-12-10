@@ -82,7 +82,8 @@ import UserNotifications
         guard let traffic else { return }
         let elapsed = lastTick.map { max(0.5, now.timeIntervalSince($0)) } ?? 2
         lastTick = now
-        threshold = SendLater.threshold(uplinkMbps: uplink(traffic.networkKey))
+        let nextThreshold = SendLater.threshold(uplinkMbps: uplink(traffic.networkKey))
+        if threshold != nextThreshold { threshold = nextThreshold }
         var readings: [UploadTracker.Reading] = [], seen: Set<String> = []
         for app in traffic.apps where !app.carrier {
             seen.insert(app.id)
@@ -116,6 +117,10 @@ import UserNotifications
 
     /// The row's list from the last sample's big uploads and what's held.
     private func publish() {
+        if live.isEmpty && holds.isEmpty {
+            if !uploads.isEmpty { uploads = [] }
+            return
+        }
         guard let traffic else { return }
         var next: [BigUpload] = []
         for item in live where !holds.contains(where: { $0.key == item.key }) {
@@ -220,7 +225,7 @@ import UserNotifications
     }
 
     private func checkHolds(traffic: TrafficStore, now: Date) {
-        guard let network else { return }
+        guard !holds.isEmpty, let network else { return }
         let front = frontmost()
         for hold in holds {
             let members = apps(hold.key, in: traffic)

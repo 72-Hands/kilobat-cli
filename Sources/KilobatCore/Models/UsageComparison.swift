@@ -150,16 +150,66 @@ public struct UsageComparison: Codable, Equatable, Sendable {
 
         var received: UInt64 = 0, sent: UInt64 = 0, local: UInt64 = 0, unattributed: UInt64 = 0, appsOnly = 0
         var perNetwork: [String: UInt64] = [:], apps: [String: UInt64] = [:]
-        for entry in usage where entry.date >= start && entry.date < end {
-            perNetwork[entry.networkKey ?? "", default: 0] += direction.bytes(received: entry.received, sent: entry.sent)
-            guard counted(entry) else { continue }
-            received += entry.received; sent += entry.sent
-            local += entry.localBytes ?? 0; unattributed += entry.unattributed ?? 0
-            if entry.unattributed == nil { appsOnly += 1 }
-            let up = entry.estimatedSent
-            for (app, bytes) in entry.apps where bytes > 0 {
-                let appSent = min(bytes, up[app] ?? 0)
-                apps[app, default: 0] += direction.bytes(received: bytes - appSent, sent: appSent)
+        // Coverage by the hour. History older than a day is kept in hourly totals, and older than 30 days in daily
+        // ones dated at midnight; those cover their whole day.
+        let daily = now.addingTimeInterval(-30 * 86_400)
+        let coverageStart = start.addingTimeInterval(-2 * 86_400)
+        let coverageEnd = end.addingTimeInterval(2 * 86_400)
+        var hours = Set<Date>(), days = Set<Date>(), otherHours: [Date: Set<String>] = [:], otherDays: [Date: Set<String>] = [:]
+        var historyStart: Date?
+        // Cache day & hour bounds for sequential usage rows so we rarely call into Calendar.
+        let timeZone = calendar.timeZone
+        var cachedDayStart = Date.distantFuture, cachedDayEnd = Date.distantPast
+        var cachedHourStart = Date.distantFuture, cachedHourEnd = Date.distantPast
+        func fastDayStart(_ date: Date) -> Date {
+            if date >= cachedDayStart && date < cachedDayEnd { return cachedDayStart }
+            let day = calendar.startOfDay(for: date)
+            cachedDayStart = day
+            cachedDayEnd = calendar.date(byAdding: .day, value: 1, to: day) ?? day.addingTimeInterval(86_400)
+            return day
+        }
+        func fastHourStart(_ date: Date) -> Date {
+            if date >= cachedHourStart && date < cachedHourEnd { return cachedHourStart }
+            let iv = calendar.dateInterval(of: .hour, for: date)
+            cachedHourStart = iv?.start ?? date
+            cachedHourEnd = iv?.end ?? cachedHourStart.addingTimeInterval(3_600)
+            return cachedHourStart
+        }
+
+        for entry in usage {
+            let d = entry.date
+            if historyStart.map({ d < $0 }) ?? true { historyStart = d }
+            let inPeriod = d >= start && d < end
+            let inCoverage = d >= coverageStart && d < coverageEnd
+            guard inPeriod || inCoverage else { continue }
+            let isCounted = counted(entry)
+            if inPeriod {
+                perNetwork[entry.networkKey ?? "", default: 0] += direction.bytes(received: entry.received, sent: entry.sent)
+                if isCounted {
+                    received += entry.received; sent += entry.sent
+                    local += entry.localBytes ?? 0; unattributed += entry.unattributed ?? 0
+                    if entry.unattributed == nil { appsOnly += 1 }
+                    if let appsSent = entry.appsSent {
+                        for (app, bytes) in entry.apps where bytes > 0 {
+                            let appSent = min(bytes, appsSent[app] ?? 0)
+                            apps[app, default: 0] += direction.bytes(received: bytes - appSent, sent: appSent)
+                        }
+                    } else {
+                        let entryTotal = entry.received + entry.sent
+                        let share = entryTotal > 0 ? Double(entry.sent) / Double(entryTotal) : 0
+                        for (app, bytes) in entry.apps where bytes > 0 {
+                            let appSent = min(bytes, UInt64((Double(bytes) * share).rounded()))
+                            apps[app, default: 0] += direction.bytes(received: bytes - appSent, sent: appSent)
+                        }
+                    }
+                }
+            }
+            if inCoverage {
+                let day = fastDayStart(d), wholeDay = d < daily && d == day
+                let key = wholeDay ? day : fastHourStart(d)
+                if isCounted { if wholeDay { days.insert(key) } else { hours.insert(key) } }
+                else if wholeDay { otherDays[key, default: []].insert(name(entry.networkKey)) }
+                else { otherHours[key, default: []].insert(name(entry.networkKey)) }
             }
         }
         let keys: Set<String> = Set(perNetwork.keys).union(scope ?? [])
@@ -172,26 +222,27 @@ public struct UsageComparison: Codable, Equatable, Sendable {
         let kilobat = direction.bytes(received: received, sent: sent)
         let otherBytes = networks.filter { !$0.counted }.reduce(0) { $0 + $1.bytes }
 
-        // Coverage by the hour. History older than a day is kept in hourly totals, and older than 30 days in daily
-        // ones dated at midnight; those cover their whole day.
-        let daily = now.addingTimeInterval(-30 * 86_400)
-        var hours = Set<Date>(), days = Set<Date>(), otherHours: [Date: Set<String>] = [:], otherDays: [Date: Set<String>] = [:]
-        for entry in usage where entry.date >= start.addingTimeInterval(-2 * 86_400) && entry.date < end.addingTimeInterval(2 * 86_400) {
-            let day = calendar.startOfDay(for: entry.date), wholeDay = entry.date < daily && entry.date == day
-            let key = wholeDay ? day : calendar.dateInterval(of: .hour, for: entry.date)?.start ?? entry.date
-            if counted(entry) { if wholeDay { days.insert(key) } else { hours.insert(key) } }
-            else if wholeDay { otherDays[key, default: []].insert(name(entry.networkKey)) }
-            else { otherHours[key, default: []].insert(name(entry.networkKey)) }
-        }
-        let historyStart = usage.map(\.date).min()
         var recorded = 0.0, gaps: [(start: Date, end: Date, reason: GapReason, networks: Set<String>)] = []
         var cursor = calendar.dateInterval(of: .hour, for: start)?.start ?? start
         // Sleeps in order, walked once alongside the hours.
         let naps = sleeps.filter { $0.end > cursor && $0.start < until }.sorted { $0.start < $1.start }
         var firstNap = 0
+        var loopDayStart = calendar.startOfDay(for: cursor)
+        var loopDayEnd = calendar.date(byAdding: .day, value: 1, to: loopDayStart) ?? loopDayStart.addingTimeInterval(86_400)
+        var nextDST = timeZone.nextDaylightSavingTimeTransition(after: cursor)
         while cursor < until {
-            let next = calendar.dateInterval(of: .hour, for: cursor)?.end ?? cursor.addingTimeInterval(3_600)
-            let slot = DateInterval(start: max(cursor, start), end: min(next, until)), day = calendar.startOfDay(for: cursor)
+            let next: Date
+            if let dst = nextDST, dst <= cursor.addingTimeInterval(3_600) {
+                next = calendar.dateInterval(of: .hour, for: cursor)?.end ?? cursor.addingTimeInterval(3_600)
+                if dst <= next { nextDST = timeZone.nextDaylightSavingTimeTransition(after: next) }
+            } else {
+                next = cursor.addingTimeInterval(3_600)
+            }
+            if cursor >= loopDayEnd {
+                loopDayStart = calendar.startOfDay(for: cursor)
+                loopDayEnd = calendar.date(byAdding: .day, value: 1, to: loopDayStart) ?? loopDayStart.addingTimeInterval(86_400)
+            }
+            let slot = DateInterval(start: max(cursor, start), end: min(next, until)), day = loopDayStart
             defer { cursor = next }
             if hours.contains(cursor) || days.contains(day) { recorded += slot.duration; continue }
             let others = (otherHours[cursor] ?? []).union(otherDays[day] ?? [])
@@ -351,9 +402,9 @@ public struct UsageComparison: Codable, Equatable, Sendable {
     /// JSON for a provider or router support team: dates carry the comparison's own time zone offset.
     public func json(pretty: Bool = true) throws -> Data {
         let encoder = JSONEncoder(), zone = TimeZone(identifier: timeZone) ?? .current
+        let formatter = ISO8601DateFormatter(); formatter.timeZone = zone
         encoder.outputFormatting = pretty ? [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes] : [.sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .custom { date, encoder in
-            let formatter = ISO8601DateFormatter(); formatter.timeZone = zone
             var container = encoder.singleValueContainer(); try container.encode(formatter.string(from: date))
         }
         return try encoder.encode(self)
@@ -408,16 +459,30 @@ public struct UsageComparison: Codable, Equatable, Sendable {
         return (amount, unit)
     }
 
+    private static let dateParserLock = NSLock()
+    private nonisolated(unsafe) static let sharedISOParser = ISO8601DateFormatter()
+    private static let sharedDateFormatter: DateFormatter = {
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.isLenient = false; return f
+    }()
+    private static let sharedTextFormatter: DateFormatter = {
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "d MMM yyyy HH:mm"; return f
+    }()
+
     /// "2026-10-01" is that day's midnight, or for the end of a period the next midnight, so "1 to 31 October" reads as
     /// written. "2026-10-01 18:30" is local time; ISO 8601 with Z or an offset is exact.
     public static func date(_ text: String, end: Bool = false, calendar: Calendar = .current) -> Date? {
         let text = text.trimmingCharacters(in: .whitespaces)
-        if let date = ISO8601DateFormatter().date(from: text) { return date }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.calendar = calendar; formatter.timeZone = calendar.timeZone; formatter.isLenient = false
-        for format in ["yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm"] {
-            formatter.dateFormat = format
-            if let date = formatter.date(from: text) { return date }
+        guard !text.isEmpty else { return nil }
+        dateParserLock.lock()
+        defer { dateParserLock.unlock() }
+        if let date = sharedISOParser.date(from: text) { return date }
+        let formatter = sharedDateFormatter
+        formatter.calendar = calendar; formatter.timeZone = calendar.timeZone
+        if text.count > 10 {
+            for format in ["yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm"] {
+                formatter.dateFormat = format
+                if let date = formatter.date(from: text) { return date }
+            }
         }
         formatter.dateFormat = "yyyy-MM-dd"
         guard let day = formatter.date(from: text) else { return nil }
@@ -437,8 +502,10 @@ public struct UsageComparison: Codable, Equatable, Sendable {
         }
         public func percent(_ value: Double) -> String { value.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "en_US"))) + "%" }
         public func date(_ value: Date) -> String {
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.calendar = calendar; formatter.timeZone = calendar.timeZone; formatter.dateFormat = "d MMM yyyy HH:mm"
+            UsageComparison.dateParserLock.lock()
+            defer { UsageComparison.dateParserLock.unlock() }
+            let formatter = UsageComparison.sharedTextFormatter
+            formatter.calendar = calendar; formatter.timeZone = calendar.timeZone
             return formatter.string(from: value)
         }
     }

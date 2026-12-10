@@ -158,10 +158,14 @@ public struct PathSoftware: Codable, Sendable, Equatable {
     /// DNS doesn't answer, or when the line is struggling soon after a macOS update. Nil otherwise: no nagging on a good line.
     public func healthFinding(_ snapshot: DiagnosticSnapshot?, now: Date = Date(),
                               major: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion) -> (title: String, detail: String, advice: String, problem: Bool)? {
-        guard let snapshot, snapshot.captivePortal != true, snapshot.setupNetwork == nil, let advice = failureAdvice(now: now, major: major) else { return nil }
+        guard let snapshot, snapshot.captivePortal != true, snapshot.setupNetwork == nil else { return nil }
         let linked = snapshot.router?.average != nil || FixPlanner.usableGateway(snapshot.gateway)
         let noInternet = linked && (snapshot.reachability != .up || snapshot.dnsMilliseconds == nil)
         let struggling = snapshot.health == .poor || snapshot.health == .degraded
+        // A tunnel that carries the traffic explains it before anything else: it's named alone, with no macOS update or
+        // Kilobat filter beside it.
+        if let tunnel = Self.tunnelFinding(snapshot, noInternet: noInternet, struggling: struggling) { return tunnel }
+        guard let advice = failureAdvice(now: now, major: major) else { return nil }
         guard noInternet || (struggling && updatedRecently(now: now)) else { return nil }
         let title = String(localized: "Check other network software", comment: "Health finding: other products' filters or agents may be the cause")
         // The row says when macOS changed and the first test; the tooltip has all of it.
@@ -172,6 +176,28 @@ public struct PathSoftware: Codable, Sendable, Equatable {
         } ?? "" : ""
         let detail = updated + Self.alsoHandles(filterSuspects) + " " + Self.test(for: filterSuspects[0], major: major)
         return (title, detail, advice.detail + " " + advice.test, noInternet)
+    }
+
+    /// The tunnel that carried the check, named, when the internet fails or struggles through it: "Check mihomo (Kumo)".
+    /// The row says what was measured; the test to run sits in the tooltip.
+    static func tunnelFinding(_ snapshot: DiagnosticSnapshot, noInternet: Bool, struggling: Bool) -> (title: String, detail: String, advice: String, problem: Bool)? {
+        guard let via = snapshot.via, noInternet || struggling else { return nil }
+        let title = String(localized: "Check \(via)", comment: "Health finding: the proxy or VPN that carries the traffic, such as mihomo (Kumo), may be the cause")
+        let detail: String
+        if snapshot.viaProxy == true, let https = snapshot.https {
+            let tries = Int(((https.lossPercent ?? 0) / 100 * 4).rounded())
+            detail = https.average.map { String(localized: "All traffic goes through it; HTTPS takes \(Int($0.rounded())) ms.", comment: "Health finding evidence; the argument is milliseconds") }
+                ?? String(localized: "All traffic goes through it; \(tries) of 4 HTTPS requests failed.", comment: "Health finding evidence; the first argument is how many of 4 requests failed")
+        } else if !noInternet, let latency = snapshot.measured.average {
+            detail = String(localized: "All traffic goes through it; internet latency is \(Int(latency.rounded())) ms.", comment: "Health finding evidence: a VPN carries the traffic; the argument is milliseconds")
+        } else {
+            detail = String(localized: "All traffic goes through it, and the internet didn’t answer.", comment: "Health finding evidence: a VPN carries the traffic")
+        }
+        let app = via.split(separator: "(").last.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ") ")) } ?? via
+        let test = snapshot.viaProxy == true
+            ? String(localized: "To test it, switch off TUN mode in \(app), check again, then switch it back on.", comment: "Test for a proxy app's TUN mode; the argument is an app such as Kumo or Clash Verge")
+            : String(localized: "To test it, disconnect \(via), check again, then reconnect.", comment: "Test for a VPN; the argument is a product")
+        return (title, detail, detail + " " + test, noInternet)
     }
 
     /// The note under a Fix it result that ends with someone else to blame: before they're called, the other software on

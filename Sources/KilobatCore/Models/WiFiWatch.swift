@@ -114,14 +114,16 @@ public struct WiFiWatchRecording: Codable, Sendable, Equatable {
 
     /// The joined access point first, then the rest of its network, then the strongest others; `limit` lines at most.
     public func series(limit: Int = 8) -> [Series] {
-        let all = radios.values.map { radio in
-            Series(radio: radio, points: scans.map { $0.readings[radio.id] }, own: isOwn(radio), sameNetwork: !isOwn(radio) && ssid != nil && radio.ssid == ssid)
+        let all = radios.values.map { radio -> (series: Series, median: Int) in
+            let own = isOwn(radio)
+            let s = Series(radio: radio, points: scans.map { $0.readings[radio.id] }, own: own, sameNetwork: !own && ssid != nil && radio.ssid == ssid)
+            return (s, s.median ?? -999)
         }
         return all.sorted { a, b in
-            if a.own != b.own { return a.own }
-            if a.sameNetwork != b.sameNetwork { return a.sameNetwork }
-            return (a.median ?? -999, b.radio.id) > (b.median ?? -999, a.radio.id)
-        }.prefix(limit).map { $0 }
+            if a.series.own != b.series.own { return a.series.own }
+            if a.series.sameNetwork != b.series.sameNetwork { return a.series.sameNetwork }
+            return (a.median, b.series.radio.id) > (b.median, a.series.radio.id)
+        }.prefix(limit).map(\.series)
     }
 
     private var linkChanged: Bool {

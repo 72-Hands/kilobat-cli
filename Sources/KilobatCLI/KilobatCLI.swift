@@ -228,7 +228,7 @@ struct KilobatCLI {
         }
     }
 
-    static let version = "0.52.4"
+    static let version = "0.54.2"
 
     /// Rejects arguments a command doesn't know instead of silently ignoring them. `valued` flags take the next argument.
     static func allow(_ args: [String], _ flags: Set<String>, valued: Set<String> = []) throws {
@@ -252,7 +252,10 @@ struct KilobatCLI {
         return store
     }
 
+    /// What carries the traffic, read once per status command: "mihomo (Kumo)", or nil when direct.
+    nonisolated(unsafe) static var statusVia: String?
     @MainActor static func status(watch: Bool, json: Bool) async throws {
+        statusVia = await ExitPath.current().via
         let store = await sampledStore()
         defer { store.shutdown() }
         if let error = store.error { throw CLIError("Traffic monitoring failed: \(error)") }
@@ -312,7 +315,8 @@ struct KilobatCLI {
     /// `app` is the running app's relay answer; without it the session line shows only what this command sampled.
     @MainActor static func dashboard(_ store: TrafficStore, app: [String: Any]? = nil, bySession: Bool = false, rows: Int = 12) -> [String] {
         let violet = Terminal.violet, blue = Terminal.blue
-        var lines = ["", violet("  ◉  kilobat"), "  \(store.networkKind) · \(app?["metered"] as? Bool ?? store.metered ? "Metered" : "Unmetered") · \(store.preferences.profile.title) · Filtering status: see app", ""]
+        let via = (app?["via"] as? String) ?? statusVia
+        var lines = ["", violet("  ◉  kilobat"), "  \(store.networkKind)\(via.map { " · via \($0)" } ?? "") · \(app?["metered"] as? Bool ?? store.metered ? "Metered" : "Unmetered") · \(store.preferences.profile.title) · Filtering status: see app", ""]
         lines.append(Terminal.dim("  ↓ DOWNLOAD                         ↑ UPLOAD"))
         lines.append("  \(blue(pad(TrafficFormat.rate(store.download), 35)))\(violet(TrafficFormat.rate(store.upload)))")
         lines.append("  \(blue(pad(spark(store.downloadHistory), 35)))\(violet(spark(store.uploadHistory)))")
@@ -381,6 +385,7 @@ struct KilobatCLI {
             }
             return row
         }]
+        data["via"] = statusVia ?? NSNull()
         if let app { data.merge(appFields(app)) { _, new in new } }
         data["budget"] = QuotaCLI.budgetJSON(store, app: app); data["quotas"] = QuotaCLI.quotasJSON(store, app: app)
         return try JSONSerialization.data(withJSONObject: data, options: [.sortedKeys, .withoutEscapingSlashes])
@@ -392,7 +397,7 @@ struct KilobatCLI {
         if let budget = app["budgetGB"] { fields["sessionBudgetGB"] = budget }
         if let used = app["budgetUsed"] { fields["budgetUsed"] = used }
         if let bytes = app["sessionBytes"] { fields["networkSessionBytes"] = bytes }
-        for key in ["metered", "osMetered", "meteredSource", "vpn", "vpnInterface", "vpnName"] { if let value = app[key] { fields[key] = value } }
+        for key in ["metered", "osMetered", "meteredSource", "vpn", "vpnInterface", "vpnName", "via", "proxy"] { if let value = app[key] { fields[key] = value } }
         if let bytes = app["localBytes"] { fields["networkLocalBytes"] = bytes }
         if let bytes = app["unattributedBytes"] { fields["networkUnattributedBytes"] = bytes }
         return fields

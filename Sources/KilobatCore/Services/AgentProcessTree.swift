@@ -137,22 +137,25 @@ public final class AgentProcessTree: @unchecked Sendable {
 
     /// Finds agents every few seconds and their descendants every call.
     public func poll(now: Date = Date()) {
-        if now.timeIntervalSince(lastDiscovery) >= 5 { discover(now: now) }
+        let due = lock.withLock { now.timeIntervalSince(lastDiscovery) >= 5 }
+        if due { discover(now: now) }
         walk(now: now)
     }
 
     /// Scans every process for agents. Cheap after the first pass: only new processes are identified.
     public func discover(now: Date = Date()) {
-        lastDiscovery = now
+        let (previous, knownNotAgents) = lock.withLock {
+            lastDiscovery = now
+            return (roots, notAgents)
+        }
         var found: [Int32: Root] = [:]
-        let previous = lock.withLock { roots }
         var seen: [String: Date] = [:], alive = Set<String>()
         for pid in source.all() {
             guard let entry = source.entry(pid) else { continue }
             let key = Self.key(pid, entry.start)
             alive.insert(key)
             if let root = previous[pid], root.start == entry.start { found[pid] = root; continue }
-            if notAgents[key] != nil { seen[key] = now; continue }
+            if knownNotAgents[key] != nil { seen[key] = now; continue }
             let path = source.path(pid)
             // Arguments only for interpreters and versioned binaries: reading every process's would cost more than it tells.
             let needsArguments = AgentIdentifier.interpreter(entry.name) || path.map { AgentIdentifier.interpreter(URL(fileURLWithPath: $0).lastPathComponent) } == true
@@ -164,8 +167,8 @@ public final class AgentProcessTree: @unchecked Sendable {
                 found[pid] = Root(pid: pid, start: entry.start, agent: agent, path: path, cwd: source.cwd(pid), hostApp: host)
             } else { seen[key] = now }
         }
-        notAgents = seen
         lock.withLock {
+            notAgents = seen
             if Set(found.keys) != Set(roots.keys) { outside = [] } else { outside.formIntersection(alive) }
             roots = found; scanned = true
         }
@@ -268,6 +271,9 @@ final class ForkWatcher: @unchecked Sendable {
                 if event.fflags & UInt32(NOTE_EXEC) != 0 { handler(pid, .exec) }
             }
         }
+        source.setCancelHandler {
+            close(kq)
+        }
         source.resume(); self.source = source
     }
 
@@ -291,5 +297,8 @@ final class ForkWatcher: @unchecked Sendable {
         if !failed.isEmpty { lock.withLock { for pid in failed { watched.remove(pid) } } }
     }
 
-    deinit { source?.cancel(); if kq >= 0 { close(kq) } }
+    deinit {
+        if let source { source.cancel() }
+        else if kq >= 0 { close(kq) }
+    }
 }

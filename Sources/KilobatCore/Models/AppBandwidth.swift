@@ -12,6 +12,15 @@ public struct LiveSeries: Sendable, Equatable {
     }
     /// Nothing moved for the whole window, so the app can be forgotten.
     var isIdle: Bool { down.count >= Self.length && !down.contains { $0 > 0 } && !up.contains { $0 > 0 } }
+    /// Zero-allocation check for whether any traffic moved in the last `seconds` samples.
+    public func wasActive(inLast seconds: Int) -> Bool {
+        let count = down.count
+        let start = max(0, count - seconds)
+        for i in start..<count {
+            if down[i] > 0 || up[i] > 0 { return true }
+        }
+        return false
+    }
     /// The last `seconds` samples, oldest first, padded with zeros so a fresh app starts at the right edge.
     public func recent(_ seconds: Int) -> (down: [Float], up: [Float]) {
         let pad = max(0, seconds - down.count)
@@ -19,8 +28,10 @@ public struct LiveSeries: Sendable, Equatable {
     }
     /// Adds another member's series sample by sample, aligned at the newest end.
     public static func sum(_ series: [LiveSeries]) -> LiveSeries {
+        if series.count == 1 { return series[0] }
         var total = LiveSeries()
-        let count = series.map(\.down.count).max() ?? 0
+        var count = 0
+        for item in series { if item.down.count > count { count = item.down.count } }
         guard count > 0 else { return total }
         var down = [Float](repeating: 0, count: count), up = down
         for item in series {
@@ -29,6 +40,23 @@ public struct LiveSeries: Sendable, Equatable {
         }
         total.down = down; total.up = up
         return total
+    }
+    /// Sums only the last `seconds` samples across `series`, returning `nil` with zero allocations when all idle.
+    public static func sumRecent(_ series: [LiveSeries], seconds: Int) -> (down: [Float], up: [Float])? {
+        guard seconds > 0, series.contains(where: { $0.wasActive(inLast: seconds) }) else { return nil }
+        var down = [Float](repeating: 0, count: seconds)
+        var up = [Float](repeating: 0, count: seconds)
+        for item in series {
+            let take = min(item.down.count, seconds)
+            guard take > 0 else { continue }
+            let srcStart = item.down.count - take
+            let dstStart = seconds - take
+            for i in 0..<take {
+                down[dstStart + i] += item.down[srcStart + i]
+                up[dstStart + i] += item.up[srcStart + i]
+            }
+        }
+        return (down, up)
     }
 }
 
@@ -81,16 +109,34 @@ public struct BandwidthPeriod: Sendable, Equatable {
             buckets.append(BandwidthBucket(start: cursor, seconds: next.timeIntervalSince(cursor)))
             cursor = next
         }
-        for entry in usage where entry.date >= interval.start && entry.date < interval.end {
-            let (received, sent): (UInt64, UInt64)
-            if let app {
-                let total = entry.apps[app] ?? 0
-                guard total > 0 else { continue }
-                let up = min(total, entry.estimatedSent[app] ?? 0)
-                (received, sent) = (total - up, up)
-            } else { (received, sent) = (entry.received, entry.sent) }
-            guard let index = buckets.lastIndex(where: { $0.start <= entry.date }) else { continue }
-            buckets[index].received += received; buckets[index].sent += sent
+        if !buckets.isEmpty {
+            let isMonth = range == .month
+            let startTime = interval.start.timeIntervalSinceReferenceDate
+            let bucketCount = buckets.count
+            for entry in usage where entry.date >= interval.start && entry.date < interval.end {
+                let (received, sent): (UInt64, UInt64)
+                if let app {
+                    let total = entry.apps[app] ?? 0
+                    guard total > 0 else { continue }
+                    let up = min(total, entry.estimatedSent(for: app, total: total))
+                    (received, sent) = (total - up, up)
+                } else { (received, sent) = (entry.received, entry.sent) }
+                let index: Int
+                if !isMonth {
+                    let raw = Int((entry.date.timeIntervalSinceReferenceDate - startTime) / step)
+                    index = min(bucketCount - 1, max(0, raw))
+                } else {
+                    // Binary search last bucket with start <= entry.date (at most 31 buckets)
+                    var low = 0, high = bucketCount
+                    while low < high {
+                        let mid = (low + high) >> 1
+                        if buckets[mid].start <= entry.date { low = mid + 1 } else { high = mid }
+                    }
+                    guard low > 0 else { continue }
+                    index = low - 1
+                }
+                buckets[index].received += received; buckets[index].sent += sent
+            }
         }
         return BandwidthPeriod(start: interval.start, end: interval.end, buckets: buckets)
     }
@@ -131,19 +177,39 @@ public struct BandwidthInsight: Sendable, Equatable {
 
     public static func make(_ usage: [UsageEntry], app: String, range: BandwidthRange, offset: Int = 0,
                             now: Date = Date(), calendar: Calendar = .current) -> BandwidthInsight {
-        let period = BandwidthPeriod.history(usage, app: app, range: range, offset: offset, now: now, calendar: calendar)
-        let total = period.received + period.sent
-        var networks: [String: UInt64] = [:]
-        for entry in usage where entry.date >= period.start && entry.date < period.end {
-            if let bytes = entry.apps[app], bytes > 0 { networks[entry.networkKey ?? "unknown", default: 0] += bytes }
+        func intervalFor(step: Int) -> DateInterval {
+            let anchor = calendar.date(byAdding: range.component, value: -(offset + step), to: now) ?? now
+            return calendar.dateInterval(of: range.component, for: anchor) ?? DateInterval(start: anchor, duration: 3_600)
         }
-        let earlier = (1...4).map { step -> UInt64 in
-            let past = BandwidthPeriod.history(usage, app: app, range: range, offset: offset + step, now: now, calendar: calendar)
-            return past.received + past.sent
-        }.filter { $0 > 0 }
+        let current = intervalFor(step: 0)
+        let priorIntervals = (1...4).map { intervalFor(step: $0) }
+        let minStart = priorIntervals.reduce(current.start) { min($0, $1.start) }
+        let maxEnd = priorIntervals.reduce(current.end) { max($0, $1.end) }
+
+        var total: UInt64 = 0
+        var all: UInt64 = 0
+        var networks: [String: UInt64] = [:]
+        var earlierTotals: [UInt64] = [0, 0, 0, 0]
+
+        for entry in usage {
+            let d = entry.date
+            guard d >= minStart && d < maxEnd else { continue }
+            if d >= current.start && d < current.end {
+                all += entry.received + entry.sent
+                if let bytes = entry.apps[app], bytes > 0 {
+                    total += bytes
+                    networks[entry.networkKey ?? "unknown", default: 0] += bytes
+                }
+            }
+            for i in 0..<4 {
+                let iv = priorIntervals[i]
+                if d >= iv.start && d < iv.end {
+                    if let bytes = entry.apps[app], bytes > 0 { earlierTotals[i] += bytes }
+                }
+            }
+        }
+        let earlier = earlierTotals.filter { $0 > 0 }
         let usual = earlier.isEmpty ? nil : Double(earlier.reduce(0, +)) / Double(earlier.count)
-        let everything = BandwidthPeriod.history(usage, app: nil, range: range, offset: offset, now: now, calendar: calendar)
-        let all = everything.received + everything.sent
         return BandwidthInsight(networks: networks.sorted { $0.value > $1.value }.map { Network(key: $0.key, bytes: $0.value) },
                                 comparedWithUsual: usual.flatMap { $0 > 0 && total > 0 ? Double(total) / $0 : nil },
                                 share: all > 0 && total > 0 ? min(1, Double(total) / Double(all)) : nil)
@@ -151,6 +217,15 @@ public struct BandwidthInsight: Sendable, Equatable {
 }
 
 extension UsageEntry {
+    /// Bytes sent for a single app without allocating a dictionary for legacy rows.
+    @inline(__always) public func estimatedSent(for app: String, total appTotal: UInt64? = nil) -> UInt64 {
+        if let appsSent { return appsSent[app] ?? 0 }
+        let entryTotal = received + sent
+        guard entryTotal > 0 else { return 0 }
+        guard let bytes = appTotal ?? apps[app], bytes > 0 else { return 0 }
+        return UInt64((Double(bytes) * (Double(sent) / Double(entryTotal))).rounded())
+    }
+
     /// Bytes sent per app. History from before the split shares each app's bytes out by the period's overall ratio.
     public var estimatedSent: [String: UInt64] {
         if let appsSent { return appsSent }

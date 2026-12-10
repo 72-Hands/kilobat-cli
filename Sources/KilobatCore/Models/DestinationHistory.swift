@@ -94,9 +94,19 @@ public enum DestinationHistory {
     static let maxRecords = 80_000
     public static let fileName = "destination-history.json"
 
+    private static let indexedRecordCount = "\u{0000}n"
+    @inline(__always) private static func dayAppCountKey(_ day: String, _ app: String) -> String { "\u{0000}c|" + day + "|" + app }
+
     public static func day(_ date: Date, calendar: Calendar = .current) -> String {
         let parts = calendar.dateComponents([.year, .month, .day], from: date)
-        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+        let y = parts.year ?? 0, m = parts.month ?? 0, d = parts.day ?? 0
+        guard (0...9999).contains(y) else { return String(format: "%04d-%02d-%02d", y, m, d) }
+        let bytes: [UInt8] = [
+            UInt8(48 + (y / 1000) % 10), UInt8(48 + (y / 100) % 10), UInt8(48 + (y / 10) % 10), UInt8(48 + y % 10), 45,
+            UInt8(48 + (m / 10) % 10), UInt8(48 + m % 10), 45,
+            UInt8(48 + (d / 10) % 10), UInt8(48 + d % 10)
+        ]
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     /// Adds bytes to the day's row for the app and site. `index` maps "day|app|host" to a row, and is rebuilt when stale.
@@ -104,20 +114,32 @@ public enum DestinationHistory {
                            to records: inout [DestinationRecord], index: inout [String: Int], calendar: Calendar = .current) {
         guard received + sent > 0 else { return }
         let day = day(date, calendar: calendar)
-        if index.count != records.count { index = Dictionary(records.enumerated().map { (key($0.element), $0.offset) }, uniquingKeysWith: { first, _ in first }) }
+        if index[indexedRecordCount] != records.count {
+            index.removeAll(keepingCapacity: true)
+            index.reserveCapacity(records.count + 32)
+            for (offset, record) in records.enumerated() {
+                let rk = key(record)
+                if index[rk] == nil { index[rk] = offset }
+                index[dayAppCountKey(record.day, record.app), default: 0] += 1
+            }
+            index[indexedRecordCount] = records.count
+        }
         var host = host
-        if index[day + "|" + app + "|" + host] == nil {
+        let initialKey = day + "|" + app + "|" + host
+        if index[initialKey] == nil {
             // The day's "other sites" row means the app reached its cap today: counting again for every sample would scan every row.
             if records.count >= maxRecords || index[day + "|" + app + "|"] != nil { host = "" }
-            else if records.reduce(0, { $0 + ($1.day == day && $1.app == app ? 1 : 0) }) >= maxHostsPerDay { host = "" }
+            else if (index[dayAppCountKey(day, app)] ?? 0) >= maxHostsPerDay { host = "" }
         }
-        let key = day + "|" + app + "|" + host
+        let key = host.isEmpty ? (day + "|" + app + "|") : initialKey
         if let at = index[key] {
             records[at].received += received; records[at].sent += sent; records[at].last = max(records[at].last, date)
             if records[at].address == nil, host != "", let address, address != host { records[at].address = address }
         } else {
             records.append(DestinationRecord(day: day, app: app, host: host, address: host == "" || address == host ? nil : address, received: received, sent: sent, last: date))
             index[key] = records.count - 1
+            index[dayAppCountKey(day, app), default: 0] += 1
+            index[indexedRecordCount] = records.count
         }
     }
     static func key(_ record: DestinationRecord) -> String { record.day + "|" + record.app + "|" + record.host }

@@ -117,13 +117,40 @@ public struct BudgetCycle: Codable, Equatable, Sendable {
 
     /// Bytes recorded in `interval`, on one network or every network when nil, for one app (by its history name) when given.
     public static func used(_ usage: [UsageEntry], in interval: DateInterval, network: String?, app: String? = nil, uploadOnly: Bool = false) -> UInt64 {
-        usage.reduce(0) { total, entry in
-            guard entry.date >= interval.start, entry.date < interval.end, network == nil || entry.networkKey == network else { return total }
-            guard let app else { return total + (uploadOnly ? entry.sent : entry.total) }
+        let start = interval.start, end = interval.end
+        var total: UInt64 = 0
+        for entry in usage {
+            guard entry.date >= start, entry.date < end, network == nil || entry.networkKey == network else { continue }
+            guard let app else { total += (uploadOnly ? entry.sent : entry.total); continue }
             let bytes = entry.apps[app] ?? 0
-            guard bytes > 0 else { return total }
-            return total + (uploadOnly ? min(bytes, entry.estimatedSent[app] ?? 0) : bytes)
+            guard bytes > 0 else { continue }
+            total += uploadOnly ? min(bytes, entry.estimatedSent(for: app, total: bytes)) : bytes
         }
+        return total
+    }
+
+    /// Binary-search variant when `usage` is known to be sorted ascending by `date`.
+    static func usedSorted(_ usage: [UsageEntry], in interval: DateInterval, network: String?, app: String? = nil, uploadOnly: Bool = false) -> UInt64 {
+        let start = interval.start, end = interval.end
+        guard !usage.isEmpty else { return 0 }
+        var low = 0, high = usage.count
+        while low < high {
+            let mid = (low + high) >> 1
+            if usage[mid].date < start { low = mid + 1 } else { high = mid }
+        }
+        var total: UInt64 = 0
+        var i = low
+        while i < usage.count {
+            let entry = usage[i]
+            if entry.date >= end { break }
+            i += 1
+            guard network == nil || entry.networkKey == network else { continue }
+            guard let app else { total += (uploadOnly ? entry.sent : entry.total); continue }
+            let bytes = entry.apps[app] ?? 0
+            guard bytes > 0 else { continue }
+            total += uploadOnly ? min(bytes, entry.estimatedSent(for: app, total: bytes)) : bytes
+        }
+        return total
     }
 }
 

@@ -17,8 +17,8 @@ public struct AgentIdentity: Codable, Hashable, Sendable {
 public enum AgentIdentifier {
     static let commands: [String: AgentIdentity] = {
         let list: [(String, String)] = [("claude", "Claude Code"), ("codex", "Codex"), ("cursor-agent", "Cursor Agent"), ("gemini", "Gemini CLI"),
-                                        ("aider", "Aider"), ("opencode", "OpenCode"), ("goose", "Goose"), ("amp", "Amp"), ("droid", "Factory Droid"),
-                                        ("qwen", "Qwen Code"), ("copilot", "Copilot CLI"), ("crush", "Crush"), ("cline", "Cline")]
+                                        ("antigravity", "Antigravity"), ("aider", "Aider"), ("opencode", "OpenCode"), ("goose", "Goose"), ("amp", "Amp"),
+                                        ("droid", "Factory Droid"), ("qwen", "Qwen Code"), ("copilot", "Copilot CLI"), ("crush", "Crush"), ("cline", "Cline")]
         return Dictionary(uniqueKeysWithValues: list.map { ($0.0, AgentIdentity(id: $0.0, name: $0.1)) })
     }()
     /// npm and PyPI packages whose entry point an interpreter runs.
@@ -32,37 +32,55 @@ public enum AgentIdentifier {
         "T3 Code.app": AgentIdentity(id: "t3code", name: "T3 Code", app: true), "T3 Code (Beta).app": AgentIdentity(id: "t3code", name: "T3 Code", app: true),
         "Conductor.app": AgentIdentity(id: "conductor", name: "Conductor", app: true), "Codex.app": AgentIdentity(id: "codex-app", name: "Codex app", app: true)]
 
+    @inline(__always) private static func lastComponent(_ path: String) -> String {
+        var end = path.endIndex
+        while end > path.startIndex {
+            let prev = path.index(before: end)
+            if path[prev] == "/" { end = prev } else { break }
+        }
+        guard end > path.startIndex else { return "/" }
+        if let slash = path[..<end].lastIndex(of: "/") {
+            return String(path[path.index(after: slash)..<end])
+        }
+        return end == path.endIndex ? path : String(path[..<end])
+    }
+
     public static func identify(path: String?, name: String, arguments: [String]? = nil) -> AgentIdentity? {
-        let arguments = arguments ?? []
-        // Claude Code also serves as a browser's native messaging host; that is the browser's helper, not an agent run.
-        if arguments.contains("--chrome-native-host") { return nil }
-        let executable = path.map { URL(fileURLWithPath: $0).lastPathComponent } ?? name
+        if let arguments, arguments.contains("--chrome-native-host") { return nil }
+        let executable = path.map(lastComponent) ?? name
         if let agent = commands[executable] ?? commands[name] { return agent }
         // Claude Code's native installer names the binary after its version: ~/.local/share/claude/versions/2.1.3.
         if let path, path.contains("/claude/versions/") { return commands["claude"] }
-        if let first = arguments.first, let agent = commands[URL(fileURLWithPath: first).lastPathComponent] { return agent }
+        if let first = arguments?.first, let agent = commands[lastComponent(first)] { return agent }
         if let path, let agent = app(path) { return agent }
-        guard interpreter(executable) || interpreter(name) else { return nil }
+        guard interpreter(executable) || interpreter(name), let arguments, arguments.count > 1 else { return nil }
         // `node …/@openai/codex/bin/codex.js`, `bun …/bin/gemini`, `python3 -m aider`, `python3 ~/.local/bin/aider`.
-        let rest = Array(arguments.dropFirst())
-        if let index = rest.firstIndex(of: "-m"), index + 1 < rest.count, let agent = commands[rest[index + 1]] { return agent }
+        let rest = arguments.dropFirst()
+        if let index = rest.firstIndex(of: "-m") {
+            let next = rest.index(after: index)
+            if next < rest.endIndex, let agent = commands[rest[next]] { return agent }
+        }
         for argument in rest.prefix(4) where !argument.hasPrefix("-") {
             if let match = packages.first(where: { argument.contains($0.marker) }) { return commands[match.id] }
-            if let agent = commands[URL(fileURLWithPath: argument).lastPathComponent] { return agent }
+            if let agent = commands[lastComponent(argument)] { return agent }
         }
         return nil
     }
 
     static func interpreter(_ name: String) -> Bool {
-        ["node", "bun", "deno", "python", "python3", "ruby"].contains(name) || (name.hasPrefix("python3.") && name.dropFirst(8).allSatisfy(\.isNumber))
+        switch name {
+        case "node", "bun", "deno", "python", "python3", "ruby": return true
+        default: return name.hasPrefix("python3.") && name.dropFirst(8).allSatisfy(\.isNumber)
+        }
     }
 
     /// The app's own executable, not a helper inside it: /Applications/Cursor.app/Contents/MacOS/Cursor.
     static func app(_ path: String) -> AgentIdentity? {
-        let parts = path.split(separator: "/").map(String.init)
+        guard path.contains("/Contents/MacOS/") else { return nil }
+        let parts = path.split(separator: "/")
         guard parts.count >= 4, parts[parts.count - 2] == "MacOS", parts[parts.count - 3] == "Contents" else { return nil }
-        let bundle = parts[parts.count - 4]
-        guard let agent = apps[bundle], parts.last == String(bundle.dropLast(4)) else { return nil }
+        let bundle = String(parts[parts.count - 4])
+        guard let agent = apps[bundle], parts.last == bundle.dropLast(4) else { return nil }
         return agent
     }
 }

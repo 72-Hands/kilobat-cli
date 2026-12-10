@@ -10,19 +10,48 @@ public enum ProfileRuleIdentity {
     private static let identifiers = OSAllocatedUnfairLock(initialState: [String: String]())
 
     public static func bundleID(at path: String) -> String? {
-        if let id = identifiers.withLock({ $0[path] }) { return id }
-        guard let id = Bundle(path: path)?.bundleIdentifier else { return nil }
+        if let id = identifiers.withLock({ $0[path] }) { return id.isEmpty ? nil : id }
+        let id = Bundle(path: path)?.bundleIdentifier
         identifiers.withLock {
             if $0.count >= 1_024 { $0.removeAll(keepingCapacity: true) }
-            $0[path] = id
+            $0[path] = id ?? ""
         }
         return id
     }
 
     public static func bundleID(containing path: String) -> String? {
-        let components = URL(fileURLWithPath: path).standardized.pathComponents
-        guard let end = components.firstIndex(where: { $0.hasSuffix(".app") }) else { return nil }
-        return bundleID(at: NSString.path(withComponents: Array(components[...end])))
+        guard let appPath = outerApplication(in: path) else { return nil }
+        return bundleID(at: appPath)
+    }
+
+    /// The outermost application bundle containing an executable. Shared by the filter and the app.
+    static func outerApplication(in path: String) -> String? {
+        // Fast pure-string path scan for the common clean absolute path without ".." or "//" or trailing "/."
+        if path.hasPrefix("/") && !path.contains("/./") && !path.contains("/../") && !path.contains("//") && !path.hasSuffix("/.") && !path.hasSuffix("/..") {
+            let utf8 = path.utf8
+            var segStart = utf8.index(after: utf8.startIndex)
+            var idx = segStart
+            while idx <= utf8.endIndex {
+                if idx == utf8.endIndex || utf8[idx] == 47 {
+                    if utf8.distance(from: segStart, to: idx) >= 4 {
+                        let dot = utf8.index(idx, offsetBy: -4)
+                        if utf8[dot] == 46,
+                           utf8[utf8.index(after: dot)] == 97,
+                           utf8[utf8.index(dot, offsetBy: 2)] == 112,
+                           utf8[utf8.index(dot, offsetBy: 3)] == 112 {
+                            return String(path[..<idx])
+                        }
+                    }
+                    if idx == utf8.endIndex { break }
+                    segStart = utf8.index(after: idx)
+                }
+                idx = utf8.index(after: idx)
+            }
+            return nil
+        }
+        let parts = URL(fileURLWithPath: path, isDirectory: false).standardized.pathComponents
+        guard let end = parts.firstIndex(where: { $0.hasSuffix(".app") }) else { return nil }
+        return NSString.path(withComponents: Array(parts[...end]))
     }
 
     /// Follow the actual origin of this socket. The first application is the owning app,

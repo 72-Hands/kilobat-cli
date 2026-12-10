@@ -37,6 +37,10 @@ public struct ProfileRuleCandidate: Codable, Identifiable, Equatable, Hashable, 
 
 extension TrafficStore {
     public var ruleCandidates: [ProfileRuleCandidate] {
+        access(keyPath: \.ruleSightings)
+        access(keyPath: \.installedRuleApps)
+        access(keyPath: \.preferences)
+        if let cached = cachedRuleCandidates { return cached }
         var found = ruleSightings
         let existing = Set(preferences.rules.values.flatMap(\.keys)).union(preferences.allowedRuleNetworks?.keys.map { $0 } ?? [])
         for key in existing where found[key] == nil {
@@ -47,10 +51,12 @@ extension TrafficStore {
             current.lastSeen = found[item.id]?.lastSeen
             found[item.id] = current
         }
-        return found.values.sorted {
+        let sorted = found.values.sorted {
             if $0.lastSeen != $1.lastSeen { return ($0.lastSeen ?? .distantPast) > ($1.lastSeen ?? .distantPast) }
             return $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
+        cachedRuleCandidates = sorted
+        return sorted
     }
 
     /// Scanning Applications only reads bundle metadata and never launches the selected app.

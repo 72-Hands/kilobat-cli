@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 import OSLog
 
 /// Call mode: while a call is on, the apps that freeze calls — sync clients, backup tools, game launchers — are held.
@@ -34,13 +35,27 @@ public enum CallMode {
     /// held only while they download and no game is in front.
     public static let launchers: Set<String> = ["Steam", "Epic Games Launcher", "Battle.net"]
 
+    private static let gameBundleCache = OSAllocatedUnfairLock<[String: Bool]>(initialState: [:])
+
     /// The frontmost app is a game, by its App Store category or because a launcher, Wine or CrossOver runs it.
     public static func gameInFront(bundleURL: URL?, executable: String?) -> Bool {
-        if let executable, ["wine64-preloader", "wine-preloader", "wine64", "wine", "wineloader"].contains(executable) { return true }
+        if let executable {
+            switch executable {
+            case "wine64-preloader", "wine-preloader", "wine64", "wine", "wineloader": return true
+            default: break
+            }
+        }
         guard let bundleURL else { return false }
-        if bundleURL.path.contains("/steamapps/") || bundleURL.path.contains("/CrossOver/") { return true }
+        let path = bundleURL.path
+        if path.contains("/steamapps/") || path.contains("/CrossOver/") { return true }
+        if let cached = gameBundleCache.withLock({ $0[path] }) { return cached }
         let category = Bundle(url: bundleURL)?.object(forInfoDictionaryKey: "LSApplicationCategoryType") as? String
-        return category?.hasPrefix("public.app-category.") == true && category!.contains("games")
+        let isGame = category?.hasPrefix("public.app-category.") == true && category!.contains("games")
+        gameBundleCache.withLock {
+            if $0.count >= 512 { $0.removeAll(keepingCapacity: true) }
+            $0[path] = isGame
+        }
+        return isGame
     }
 
     /// The longest Kilobat holds anything, in case a call never seems to end.

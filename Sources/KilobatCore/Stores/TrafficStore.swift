@@ -6,8 +6,13 @@ import os
 
 @MainActor @Observable
 public final class TrafficStore {
-    public internal(set) var installedRuleApps: [ProfileRuleCandidate] = []
-    public internal(set) var ruleSightings: [String: ProfileRuleCandidate] = [:]
+    public internal(set) var installedRuleApps: [ProfileRuleCandidate] = [] {
+        didSet { cachedRuleCandidates = nil }
+    }
+    public internal(set) var ruleSightings: [String: ProfileRuleCandidate] = [:] {
+        didSet { cachedRuleCandidates = nil }
+    }
+    @ObservationIgnored var cachedRuleCandidates: [ProfileRuleCandidate]?
     // New arrivals may be gone before the next catalogue write, even before their second traffic sample.
     @ObservationIgnored private var pendingSightings: [String: ProfileRuleCandidate] = [:]
     @ObservationIgnored private(set) var confirmedRouteRevision = 0
@@ -56,19 +61,131 @@ public final class TrafficStore {
                 preferences.networkLimits = (preferences.networkLimits ?? [:]).merging([networkKey: preferences.limitGB]) { $1 }
                 preferences.networkCycles = Self.cycles(preferences.networkCycles, preferences.budgetCycle, for: networkKey)
             }
+            if preferences.dataPacks != oldValue.dataPacks { cachedPackBase.removeAll(keepingCapacity: true) }
+            if preferences.rules != oldValue.rules || preferences.allowedRuleNetworks != oldValue.allowedRuleNetworks { cachedRuleCandidates = nil }
+            updateActiveScopedRulesFlag()
             if !reloading { savePreferences() }
             if preferences.networkCost != oldValue.networkCost || preferences.dataPacks != oldValue.dataPacks, lastMetered != nil { costChanged() }
         }
     }
-    public var usage: [UsageEntry] = []
-    private var allowanceHistory: [UsageEntry] = []
-    var allowanceUsage: [UsageEntry] { allowanceHistory.isEmpty ? usage : allowanceHistory + usage }
+    public var usage: [UsageEntry] = [] {
+        didSet {
+            if appendingUsageRow {
+                if let row = usage.last, let key = row.networkKey {
+                    let last = cachedNetworkDates?.last[key] ?? row.date
+                    let first = cachedNetworkDates?.first[key] ?? row.date
+                    cachedNetworkDates?.last[key] = max(last, row.date)
+                    cachedNetworkDates?.first[key] = min(first, row.date)
+                }
+            } else {
+                cachedNetworkDates = nil
+            }
+            invalidateUsageCaches(resetCompact: !appendingUsageRow)
+        }
+    }
+    private var allowanceHistory: [UsageEntry] = [] {
+        didSet {
+            invalidateUsageCaches(resetCompact: false)
+        }
+    }
+    var allowanceUsage: [UsageEntry] { sortedAllowanceUsage() }
+    @ObservationIgnored private var appendingUsageRow = false
+    @ObservationIgnored private var lastCompacted = Date.distantPast
+    @ObservationIgnored private var cachedAllowanceUsage: [UsageEntry]?
+    @ObservationIgnored private var cachedNetworkDates: (last: [String: Date], first: [String: Date])?
+    private struct BudgetCacheKey: Hashable { let network: String; let start: TimeInterval; let end: TimeInterval }
+    private struct LimitCacheKey: Hashable { let name: String; let network: String?; let uploadOnly: Bool; let start: TimeInterval; let end: TimeInterval }
+    struct PackBaseCache {
+        let pack: DataPack
+        let countsFrom: Date
+        let mac: UInt64
+        let since: UInt64
+        let recent: UInt64
+        let upper: Date
+        let nextAfterUpper: Date
+        let prevBeforeRecent: Date
+        let firstInRecent: Date
+    }
+    @ObservationIgnored private var cachedBudgetBase: [BudgetCacheKey: UInt64] = [:]
+    @ObservationIgnored private var cachedLimitBase: [LimitCacheKey: UInt64] = [:]
+    @ObservationIgnored var cachedPackBase: [UUID: PackBaseCache] = [:]
+    @ObservationIgnored private var cachedTodayHereBase: (network: String, dayStart: Date, bytes: UInt64, maxDate: Date, nextAfterNow: Date)?
+    @ObservationIgnored private var cachedActiveRulesHaveScoped = false
+    @ObservationIgnored private var cachedForeignPreferences: [String: Any] = [:]
+
+    private func invalidateUsageCaches(resetCompact: Bool) {
+        if resetCompact { lastCompacted = .distantPast }
+        cachedAllowanceUsage = nil
+        cachedBudgetBase.removeAll(keepingCapacity: true)
+        cachedLimitBase.removeAll(keepingCapacity: true)
+        cachedPackBase.removeAll(keepingCapacity: true)
+        cachedTodayHereBase = nil
+    }
+
+    private func updateActiveScopedRulesFlag() {
+        let active = preferences.rules[preferences.profile.rawValue]
+        cachedActiveRulesHaveScoped = active?.keys.contains(where: { $0.hasPrefix("owner:") || $0.hasPrefix("agent:") }) == true
+    }
+
+    func observeAllowanceUsage() {
+        access(keyPath: \.usage)
+        access(keyPath: \.allowanceHistory)
+    }
+
+    func sortedAllowanceUsage() -> [UsageEntry] {
+        observeAllowanceUsage()
+        if let cached = cachedAllowanceUsage { return cached }
+        var combined = allowanceHistory.isEmpty ? usage : (allowanceHistory + usage)
+        var isSorted = true
+        if combined.count > 1 {
+            for i in 1..<combined.count where combined[i].date < combined[i - 1].date {
+                isSorted = false; break
+            }
+        }
+        if !isSorted { combined.sort { $0.date < $1.date } }
+        cachedAllowanceUsage = combined
+        return combined
+    }
+
+    func networkUsageDates() -> (last: [String: Date], first: [String: Date]) {
+        access(keyPath: \.usage)
+        if let cached = cachedNetworkDates { return cached }
+        var last: [String: Date] = [:]
+        var first: [String: Date] = [:]
+        for entry in usage {
+            guard let key = entry.networkKey else { continue }
+            let d = entry.date
+            if let existing = last[key] {
+                if d > existing { last[key] = d }
+            } else {
+                last[key] = d
+            }
+            if let existingFirst = first[key] {
+                if d < existingFirst { first[key] = d }
+            } else {
+                first[key] = d
+            }
+        }
+        cachedNetworkDates = (last, first)
+        return (last, first)
+    }
+
     @ObservationIgnored private(set) var networkRevision = 0
     public var networkKey = "unknown" {
-        didSet { if networkKey != oldValue { networkRevision &+= 1 } }
+        didSet {
+            if networkKey != oldValue {
+                networkRevision &+= 1
+                cachedTodayHereBase = nil
+                cachedPackBase.removeAll(keepingCapacity: true)
+            }
+        }
     }
-    public var networkName = "Current session"
-    public var networkSessions: [String: NetworkSession] = [:]
+    public var networkName = "Current session" {
+        didSet { if networkName != oldValue { cachedPackBase.removeAll(keepingCapacity: true) } }
+    }
+    public var networkSessions: [String: NetworkSession] = [:] {
+        didSet { cachedPackBase.removeAll(keepingCapacity: true) }
+    }
     /// Wi-Fi names macOS called metered at their last check, newest last: a phone's hotspot is known the moment it's
     /// joined again, before the first check there says which network this is.
     public private(set) var hotspotNames: [String] = []
@@ -149,13 +266,18 @@ public final class TrafficStore {
         loaded.settleProfiles()
         if startMonitoring, recordHistory, let fallback = loaded.fallbackProfile.flatMap(loaded.knownProfile) { loaded.profile = fallback }
         preferences = loaded
+        updateActiveScopedRulesFlag()
         ProfileCatalog.update(preferences.profileDefinitions)
-        lastPreferencesData = try? Data(contentsOf: self.directory.appendingPathComponent("preferences.json"))
+        let prefsURL = self.directory.appendingPathComponent("preferences.json")
+        lastPreferencesData = try? Data(contentsOf: prefsURL)
+        cachedForeignPreferences = SavedPreferences.foreignKeys(in: lastPreferencesData)
+        preferencesStamp = Self.fileStamp(at: prefsURL.path) ?? []
         Self.writer.sync {}
         networkSessions = StoredJSON.read(self.directory.appendingPathComponent("network-sessions.json"), quarantine: ownsFiles) ?? [:]
         hotspotNames = StoredJSON.read(self.directory.appendingPathComponent("hotspot-names.json")) ?? []
         let savedUsage = UsageFile.read(self.directory, includesAllowances: true)
         usage = Self.compact(savedUsage.filter { $0.allowanceOnly != true }, packs: preferences.dataPacks ?? [])
+        lastCompacted = Date()
         allowanceHistory = savedUsage.filter { $0.allowanceOnly == true }
         sleeps = StoredJSON.read(self.directory.appendingPathComponent("sleeps.json"), quarantine: ownsFiles) ?? []
         if recordHistory {
@@ -279,7 +401,18 @@ public final class TrafficStore {
         guard let interval = (cycle ?? (current ? budgetCycle : preferences.networkCycles?[network] ?? BudgetCycle())).interval(containing: now) else {
             return current ? total : networkSessions[network].map { $0.received + $0.sent } ?? 0
         }
-        return BudgetCycle.used(allowanceUsage, in: interval, network: network) + (current ? pendingReceived + pendingSent : 0)
+        let key = BudgetCacheKey(network: network, start: interval.start.timeIntervalSinceReferenceDate, end: interval.end.timeIntervalSinceReferenceDate)
+        observeAllowanceUsage()
+        let base: UInt64
+        if let cached = cachedBudgetBase[key] {
+            base = cached
+        } else {
+            let computed = BudgetCycle.usedSorted(sortedAllowanceUsage(), in: interval, network: network)
+            if cachedBudgetBase.count >= 256 { cachedBudgetBase.removeAll(keepingCapacity: true) }
+            cachedBudgetBase[key] = computed
+            base = computed
+        }
+        return base + (current ? pendingReceived + pendingSent : 0)
     }
     /// The budget cycle of the network an app limit counts on; every-network limits follow the current network's.
     public func budgetCycle(counting limit: AppLimit) -> BudgetCycle {
@@ -290,16 +423,75 @@ public final class TrafficStore {
     public func limitCycle(_ limit: AppLimit) -> BudgetCycle { limit.resolvedCycle(budget: budgetCycle(counting: limit)) }
     public func limitUsed(_ limit: AppLimit, now: Date = Date(), budget: BudgetCycle? = nil) -> UInt64 {
         let pending = limit.applies(to: networkKey) ? (limit.uploadOnly ? pendingAppsSent[limit.name] : pendingApps[limit.name]) ?? 0 : 0
-        return limit.used(allowanceUsage, budget: budget ?? budgetCycle(counting: limit), now: now) + pending
+        let interval = limit.resolvedCycle(budget: budget ?? budgetCycle(counting: limit)).limitInterval(containing: now)
+        let key = LimitCacheKey(name: limit.name, network: limit.network, uploadOnly: limit.uploadOnly,
+                                start: interval.start.timeIntervalSinceReferenceDate, end: interval.end.timeIntervalSinceReferenceDate)
+        observeAllowanceUsage()
+        let base: UInt64
+        if let cached = cachedLimitBase[key] {
+            base = cached
+        } else {
+            let computed = BudgetCycle.usedSorted(sortedAllowanceUsage(), in: interval, network: limit.network, app: limit.name, uploadOnly: limit.uploadOnly)
+            if cachedLimitBase.count >= 256 { cachedLimitBase.removeAll(keepingCapacity: true) }
+            cachedLimitBase[key] = computed
+            base = computed
+        }
+        return base + pending
     }
     /// The app limit that counts for an app here: one for this network before one for every network.
     public func appLimit(named name: String) -> AppLimit? {
-        let limits = (preferences.quotas ?? []).filter { $0.name == name && $0.applies(to: networkKey) }
-        return limits.first { $0.network != nil } ?? limits.first
+        guard let quotas = preferences.quotas, !quotas.isEmpty else { return nil }
+        var fallback: AppLimit?
+        for limit in quotas where limit.name == name && limit.applies(to: networkKey) {
+            if limit.network != nil { return limit }
+            if fallback == nil { fallback = limit }
+        }
+        return fallback
     }
     /// Rule keys of apps whose blocking limit for this network is used up, for the filter.
     public var quotaReached: [String] {
-        Array(Set((preferences.quotas ?? []).filter { $0.blocks && $0.applies(to: networkKey) && limitUsed($0) >= $0.bytes }.flatMap(\.apps))).sorted()
+        guard let quotas = preferences.quotas, !quotas.isEmpty else { return [] }
+        let now = Date()
+        var reached = Set<String>()
+        for limit in quotas where limit.blocks && limit.applies(to: networkKey) {
+            if limitUsed(limit, now: now) >= limit.bytes {
+                reached.formUnion(limit.apps)
+            }
+        }
+        return reached.isEmpty ? [] : reached.sorted()
+    }
+    /// When `received` and `sent` started counting on this network, saved with the count.
+    private var countStart: Date?
+    /// The date the totals on this network count from: when it was first joined or last reset, or for a count from before
+    /// Kilobat kept that, the first history recorded here. Every total says from when.
+    public var countedSince: Date? {
+        countStart ?? networkUsageDates().first[networkKey]
+    }
+    /// Today's Internet bytes on this network, the calendar day so far, with what isn't saved yet: the one "data today"
+    /// that Overview and History's Today show.
+    public func todayHere(now: Date = Date(), calendar: Calendar = .current) -> UInt64 {
+        access(keyPath: \.usage)
+        let start = calendar.startOfDay(for: now)
+        if let cached = cachedTodayHereBase,
+           cached.network == networkKey, cached.dayStart == start,
+           now >= cached.maxDate, now < cached.nextAfterNow {
+            return cached.bytes + pendingReceived + pendingSent
+        }
+        var base: UInt64 = 0
+        var maxIncluded = Date.distantPast
+        var nextAfter = Date.distantFuture
+        for entry in usage.reversed() {
+            let d = entry.date
+            if d < start { continue }
+            if d > now {
+                if d < nextAfter { nextAfter = d }
+                continue
+            }
+            if d > maxIncluded { maxIncluded = d }
+            if entry.networkKey == networkKey { base += entry.total }
+        }
+        cachedTodayHereBase = (networkKey, start, base, maxIncluded, nextAfter)
+        return base + pendingReceived + pendingSent
     }
     /// Today's Internet bytes on every network, with what isn't saved yet, and the same by hour.
     public func today(now: Date = Date(), calendar: Calendar = .current) -> (received: UInt64, sent: UInt64, hours: [UInt64]) {
@@ -321,18 +513,37 @@ public final class TrafficStore {
     }
 
     private func ruleForDisplayedApp(_ app: AppTraffic) -> Bool? {
-        let rules = preferences.rules[preferences.profile.rawValue] ?? [:]
-        let inherited = [app.owningRuleKey, app.stableRuleKey == app.id ? nil : app.stableRuleKey].compactMap { $0 }
-        let keys = inherited + ProcessRuleKey.keys(app.id)
-        if keys.contains(where: { key in
-            guard let networks = preferences.allowedRuleNetworks?[key] else { return false }
-            return !networkIdentified || !networks.contains(networkKey)
-        }) || TeamsRuleEnforcement.blockedApps().contains(app.id) { return false }
-        guard preferences.profile.keepsRules else { return true }
-        if inherited.contains(where: { rules[$0] == false }) { return false }
+        if TeamsRuleEnforcement.blockedAppSet().contains(app.id) { return false }
+        let restrictions = preferences.allowedRuleNetworks
+        let hasRestrictions = restrictions != nil && !(restrictions!.isEmpty)
+        let keepsRules = preferences.profile.keepsRules
+        let rules = keepsRules ? (preferences.rules[preferences.profile.rawValue] ?? [:]) : [:]
+        let needsInherited = hasRestrictions || (keepsRules && cachedActiveRulesHaveScoped)
+        var owningKey: String?
+        var stableKey: String?
+        if needsInherited {
+            owningKey = app.owningRuleKey
+            let sk = app.stableRuleKey
+            if sk != app.id { stableKey = sk }
+        }
+        if let restrictions, hasRestrictions {
+            func restricted(_ key: String) -> Bool {
+                guard let networks = restrictions[key] else { return false }
+                return !networkIdentified || !networks.contains(networkKey)
+            }
+            if let k = owningKey, restricted(k) { return false }
+            if let k = stableKey, restricted(k) { return false }
+            if restricted(app.id) { return false }
+            if app.id.hasPrefix("process:"), app.id.count > 23, restricted(String(app.id.prefix(23))) { return false }
+        }
+        guard keepsRules else { return true }
+        if let k = owningKey, rules[k] == false { return false }
+        if let k = stableKey, rules[k] == false { return false }
         if let temporary = temporaryRule(app.id) { return temporary.allowed }
-        if let exact = ProcessRuleKey.keys(app.id).compactMap({ rules[$0] }).first { return exact }
-        if inherited.contains(where: { rules[$0] == true }) { return true }
+        if let exact = rules[app.id] { return exact }
+        if app.id.hasPrefix("process:"), app.id.count > 23, let exact = rules[String(app.id.prefix(23))] { return exact }
+        if let k = owningKey, rules[k] == true { return true }
+        if let k = stableKey, rules[k] == true { return true }
         return nil
     }
 
@@ -340,43 +551,68 @@ public final class TrafficStore {
     public func asksAbout(_ app: AppTraffic) -> Bool { ruleForDisplayedApp(app) == nil && asksAbout(app.id) }
 
     public func isAllowed(_ id: String) -> Bool {
-        if TeamsRuleEnforcement.blockedApps().contains(id) { return false }
+        if TeamsRuleEnforcement.blockedAppSet().contains(id) { return false }
         if preferences.profile == .unrestricted { return true }
-        let profile = preferences.profile.rawValue, keys = ProcessRuleKey.keys(id)
-        if let temporary = keys.lazy.compactMap({ self.preferences.temporaryRules?[profile + "|" + $0] }).first(where: { $0.expires > Date() }) { return temporary.allowed }
+        let profile = preferences.profile.rawValue
+        let hasTruncated = id.hasPrefix("process:") && id.count > 23
+        let truncated = hasTruncated ? String(id.prefix(23)) : nil
+        if let temps = preferences.temporaryRules, !temps.isEmpty {
+            let now = Date()
+            if let t = temps[profile + "|" + id], t.expires > now { return t.allowed }
+            if let truncated, let t = temps[profile + "|" + truncated], t.expires > now { return t.allowed }
+        }
+        if let profileRules = preferences.rules[profile] {
+            if let exact = profileRules[id] { return exact }
+            if let truncated, let exact = profileRules[truncated] { return exact }
+        }
         // While new apps are asked about nothing is blocked without a rule; `defaultAllow` is what Ask replaced.
-        return keys.lazy.compactMap { self.preferences.rules[profile]?[$0] }.first ?? (preferences.newAppsMode(for: preferences.profile) != .block)
+        return preferences.newAppsMode(for: preferences.profile) != .block
     }
     /// With new apps set to Ask: an app with no rule of its own, which the filter asks about when it next connects.
     /// Apple's own software isn't asked about while "Allow Apple software" is on; it is told here by its identifier.
     public func asksAbout(_ id: String) -> Bool {
-        guard preferences.profile != .unrestricted, preferences.newAppsMode(for: preferences.profile) == .ask, !TeamsRuleEnforcement.blockedApps().contains(id) else { return false }
+        guard preferences.profile != .unrestricted, preferences.newAppsMode(for: preferences.profile) == .ask, !TeamsRuleEnforcement.blockedAppSet().contains(id) else { return false }
         if preferences.allowsApple(in: preferences.profile), id.hasPrefix("com.apple.") { return false }
-        let profile = preferences.profile.rawValue, keys = ProcessRuleKey.keys(id)
-        if keys.contains(where: { preferences.rules[profile]?[$0] != nil }) { return false }
-        return !keys.contains { preferences.temporaryRules?[profile + "|" + $0].map { $0.expires > Date() } == true }
+        let profile = preferences.profile.rawValue
+        let truncated = (id.hasPrefix("process:") && id.count > 23) ? String(id.prefix(23)) : nil
+        if let profileRules = preferences.rules[profile] {
+            if profileRules[id] != nil { return false }
+            if let truncated, profileRules[truncated] != nil { return false }
+        }
+        if let temps = preferences.temporaryRules, !temps.isEmpty {
+            let now = Date()
+            if let t = temps[profile + "|" + id], t.expires > now { return false }
+            if let truncated, let t = temps[profile + "|" + truncated], t.expires > now { return false }
+        }
+        return true
     }
     public func setAllowed(_ id: String, _ allowed: Bool, in profile: NetworkProfile? = nil) {
-        guard !allowed || !TeamsRuleEnforcement.blockedApps().contains(id) else { return }
+        guard !allowed || !TeamsRuleEnforcement.blockedAppSet().contains(id) else { return }
         let profile = (profile ?? preferences.profile).rawValue
-        preferences.temporaryRules?.removeValue(forKey: profile + "|" + id)
-        preferences.rules[profile, default: [:]][id] = allowed
+        var next = preferences
+        next.temporaryRules?.removeValue(forKey: profile + "|" + id)
+        next.rules[profile, default: [:]][id] = allowed
+        preferences = next
     }
     public func setTemporary(_ id: String, allowed: Bool, minutes: Int = 15, in profile: NetworkProfile? = nil) {
         writeTemporary(id, allowed: allowed, minutes: minutes, profile: profile ?? preferences.profile)
     }
     /// "Until quit": the rule covers the process `pid` only, and ends when it exits (a day at most).
     public func setUntilQuit(_ id: String, allowed: Bool, pid: Int32, in profile: NetworkProfile? = nil) {
-        guard pid > 0, !allowed || !TeamsRuleEnforcement.blockedApps().contains(id) else { return }
+        guard pid > 0, !allowed || !TeamsRuleEnforcement.blockedAppSet().contains(id) else { return }
         let ruleKey = (profile ?? preferences.profile).rawValue + "|" + id
-        if preferences.temporaryRules == nil { preferences.temporaryRules = [:] }
-        preferences.temporaryRules?[ruleKey] = TemporaryRule(allowed: allowed, expires: Date().addingTimeInterval(TemporaryRule.untilQuitBackstop), pid: pid)
+        var next = preferences
+        if next.temporaryRules == nil { next.temporaryRules = [:] }
+        next.temporaryRules?[ruleKey] = TemporaryRule(allowed: allowed, expires: Date().addingTimeInterval(TemporaryRule.untilQuitBackstop), pid: pid)
+        preferences = next
     }
     private func writeTemporary(_ id: String, allowed: Bool, minutes: Int, profile: NetworkProfile, ownership: UUID? = nil) {
-        guard !allowed || !TeamsRuleEnforcement.blockedApps().contains(id) else { return }
+        guard !allowed || !TeamsRuleEnforcement.blockedAppSet().contains(id) else { return }
         let ruleKey = profile.rawValue + "|" + id
-        if preferences.temporaryRules == nil { preferences.temporaryRules = [:] }
-        preferences.temporaryRules?[ruleKey] = TemporaryRule(allowed: allowed, expires: Date().addingTimeInterval(Double(minutes) * 60), ownership: ownership)
+        var next = preferences
+        if next.temporaryRules == nil { next.temporaryRules = [:] }
+        next.temporaryRules?[ruleKey] = TemporaryRule(allowed: allowed, expires: Date().addingTimeInterval(Double(minutes) * 60), ownership: ownership)
+        preferences = next
     }
     struct OwnedTemporary {
         let id: String
@@ -394,20 +630,30 @@ public final class TrafficStore {
     }
     /// The app's temporary rule in the current profile, while it lasts.
     public func temporaryRule(_ id: String) -> TemporaryRule? {
-        preferences.temporaryRules?[preferences.profile.rawValue + "|" + id].flatMap { $0.expires > Date() ? $0 : nil }
+        guard let temps = preferences.temporaryRules, !temps.isEmpty,
+              let rule = temps[preferences.profile.rawValue + "|" + id] else { return nil }
+        return rule.expires > Date() ? rule : nil
     }
     /// Drops only a temporary rule, in every profile, leaving saved rules alone.
     public func clearTemporary(_ id: String) {
-        for key in preferences.temporaryRules?.keys.filter({ $0.hasSuffix("|" + id) }) ?? [] { preferences.temporaryRules?.removeValue(forKey: key) }
+        guard var temps = preferences.temporaryRules, !temps.isEmpty else { return }
+        let suffix = "|" + id
+        var changed = false
+        for key in temps.keys where key.hasSuffix(suffix) {
+            temps.removeValue(forKey: key); changed = true
+        }
+        if changed { preferences.temporaryRules = temps }
     }
     /// Drops saved and temporary rules so the app falls back to the profile default. Returns false if there was none.
     @discardableResult public func removeRule(_ id: String, in profile: NetworkProfile? = nil) -> Bool {
         let profile = (profile ?? preferences.profile).rawValue
+        var next = preferences
         var removed = false
         for key in ProcessRuleKey.keys(id) {
-            if preferences.temporaryRules?.removeValue(forKey: profile + "|" + key) != nil { removed = true }
-            if preferences.rules[profile]?.removeValue(forKey: key) != nil { removed = true }
+            if next.temporaryRules?.removeValue(forKey: profile + "|" + key) != nil { removed = true }
+            if next.rules[profile]?.removeValue(forKey: key) != nil { removed = true }
         }
+        if removed { preferences = next }
         return removed
     }
     /// Switches profile as the schedules say (see `ProfileScheduler`); `held` while a Focus has switched it. Returns
@@ -467,38 +713,47 @@ public final class TrafficStore {
             return
         }
         flush()
+        var next = preferences
         if networkKey != "unknown" {
             networkSessions[networkKey] = session
-            let oldLimit = preferences.limitGB
-            if preferences.networkLimits == nil { preferences.networkLimits = [:] }
-            preferences.networkLimits?[networkKey] = oldLimit
-            rememberCycle()
+            let oldLimit = next.limitGB
+            if next.networkLimits == nil { next.networkLimits = [:] }
+            next.networkLimits?[networkKey] = oldLimit
+            next.networkCycles = Self.cycles(next.networkCycles, next.budgetCycle, for: networkKey)
         } else if recordHistory, snapshot.networkIdentified, usage.last?.networkKey == snapshot.networkKey {
             // After a relaunch the saved budget still describes the network the Mac was last on.
-            preferences.networkLimits = (preferences.networkLimits ?? [:]).merging([snapshot.networkKey: preferences.limitGB]) { $1 }
-            preferences.networkCycles = Self.cycles(preferences.networkCycles, preferences.budgetCycle, for: snapshot.networkKey)
+            next.networkLimits = (next.networkLimits ?? [:]).merging([snapshot.networkKey: next.limitGB]) { $1 }
+            next.networkCycles = Self.cycles(next.networkCycles, next.budgetCycle, for: snapshot.networkKey)
         }
         networkKey = snapshot.networkKey; networkName = snapshot.networkName; networkIdentified = snapshot.networkIdentified
         let saved = networkIdentified ? networkSessions[networkKey] : nil
         budgetSession = saved?.budgetSession
         received = saved?.received ?? 0; sent = saved?.sent ?? 0; local = saved?.local ?? 0; unattributed = saved?.unattributed ?? 0; tunnel = 0
+        countStart = saved == nil && networkIdentified ? Date() : saved?.since
         apps = []; if readCounters != nil { wifiNames = InterfaceCounters.wifiInterfaces() }
         rebaseline()
         // Both at once, or the copy kept per network would pick up the old cycle under the new key.
-        var budget = preferences
-        budget.limitGB = networkIdentified ? budget.networkLimits?[networkKey] ?? 5 : 5
-        budget.budgetCycle = networkIdentified ? budget.networkCycles?[networkKey] : nil
-        preferences = budget
-        let selected = (networkIdentified ? preferences.networkProfiles?[networkKey] : nil) ?? preferences.fallbackProfile
-        if let selected, let profile = preferences.knownProfile(selected) { preferences.profile = profile }
+        next.limitGB = networkIdentified ? next.networkLimits?[networkKey] ?? 5 : 5
+        next.budgetCycle = networkIdentified ? next.networkCycles?[networkKey] : nil
+        let selected = (networkIdentified ? next.networkProfiles?[networkKey] : nil) ?? next.fallbackProfile
+        if let selected, let profile = next.knownProfile(selected) { next.profile = profile }
+        preferences = next
         persist(networkSessions, as: "network-sessions.json")
         costChanged()
     }
     private var session: NetworkSession {
         var result = NetworkSession(name: networkName, received: received, sent: sent, identified: networkIdentified ? nil : false, local: local, unattributed: unattributed, budgetSession: budgetSession)
         result.routeSignature = networkSessions[networkKey]?.routeSignature
+        result.since = countStart
         return result
     }
+    #if DEBUG
+    /// Made-up current network for screenshots and tests; debug builds only.
+    public func previewNetwork(key: String, name: String, identified: Bool = true) {
+        networkKey = key; networkName = name; networkIdentified = identified
+    }
+    #endif
+
     public func rememberProfile(_ profile: NetworkProfile?, for network: String) {
         guard network != "unknown", (network == networkKey && networkIdentified) || networkSessions[network].map({ $0.identified != false }) == true else { return }
         var next = preferences
@@ -518,12 +773,13 @@ public final class TrafficStore {
 
     public func rememberNetwork() {
         guard networkIdentified else { return }
-        if preferences.networkProfiles == nil { preferences.networkProfiles = [:] }
-        if preferences.networkLimits == nil { preferences.networkLimits = [:] }
-        let profile = preferences.profile.rawValue, limit = preferences.limitGB
-        preferences.networkProfiles?[networkKey] = profile
-        preferences.networkLimits?[networkKey] = limit
-        rememberCycle()
+        var next = preferences
+        if next.networkProfiles == nil { next.networkProfiles = [:] }
+        if next.networkLimits == nil { next.networkLimits = [:] }
+        next.networkProfiles?[networkKey] = next.profile.rawValue
+        next.networkLimits?[networkKey] = next.limitGB
+        next.networkCycles = Self.cycles(next.networkCycles, next.budgetCycle, for: networkKey)
+        preferences = next
     }
     private func rememberCycle() { preferences.networkCycles = Self.cycles(preferences.networkCycles, preferences.budgetCycle, for: networkKey) }
     /// A session budget leaves no entry, so networks without a cycle add nothing to the file.
@@ -576,12 +832,23 @@ public final class TrafficStore {
         })
     }
     public func setAllAllowed(_ allowed: Bool) {
-        for app in apps { setAllowed(app.id, allowed) }
+        guard !apps.isEmpty else { return }
+        let blocked = allowed ? TeamsRuleEnforcement.blockedAppSet() : []
+        let profile = preferences.profile.rawValue
+        var next = preferences
+        var profileRules = next.rules[profile] ?? [:]
+        for app in apps where !blocked.contains(app.id) {
+            next.temporaryRules?.removeValue(forKey: profile + "|" + app.id)
+            profileRules[app.id] = allowed
+        }
+        guard !profileRules.isEmpty else { return }
+        next.rules[profile] = profileRules
+        preferences = next
     }
     public func resetSession() {
         flush()
         received = 0; sent = 0; local = 0; unattributed = 0; tunnel = 0
-        budgetSession = UUID()
+        budgetSession = UUID(); countStart = Date()
         networkSessions[networkKey] = session
         persist(networkSessions, as: "network-sessions.json")
         for index in apps.indices { apps[index].received = 0; apps[index].sent = 0; apps[index].local = 0; apps[index].tunnel = 0 }
@@ -822,8 +1089,16 @@ public final class TrafficStore {
                                 localBytes: pendingLocal, appsLocal: pendingAppsLocal.isEmpty ? nil : pendingAppsLocal, unattributed: countsInterfaces ? gap : nil,
                                 metered: metered ? true : nil,
                                 excludedCoreDeviceBytes: pendingApps[CoreDeviceAttribution.name, default: 0] > 0 ? ByteCount() : nil)
+        appendingUsageRow = true
         usage.append(row)
-        let prunedUsage = retainUsage(at: date)
+        appendingUsageRow = false
+        let cutoff = date.addingTimeInterval(-Double(preferences.historyDays ?? 365) * 86_400)
+        let needsRetain = !allowanceHistory.isEmpty
+            || (usage.first.map { $0.date < cutoff } ?? false)
+            || dataPacks.contains(where: { $0.finish <= date && $0.finalUsed == nil })
+            || abs(date.timeIntervalSince(lastCompacted)) >= 3600
+        let prunedUsage = needsRetain ? retainUsage(at: date) : false
+        if needsRetain { lastCompacted = date }
         // The new row is all that's new: the whole file only about once an hour, not every 30 seconds.
         if prunedUsage || abs(date.timeIntervalSince(usageRewritten)) >= Self.usageRewriteEvery || usageTailRows >= Self.usageTailLimit {
             persistUsage(); usageRewritten = date; usageTailRows = 0
@@ -833,20 +1108,24 @@ public final class TrafficStore {
         pendingReceived = 0; pendingSent = 0; pendingApps = [:]; pendingAppsSent = [:]; lastFlush = Date()
         pendingLocal = 0; pendingAppsLocal = [:]; pendingAttributed = 0
     }
+    private static func fileStamp(at path: String) -> [Int]? {
+        var info = stat()
+        guard stat(path, &info) == 0 else { return nil }
+        return [Int(info.st_mtimespec.tv_sec), info.st_mtimespec.tv_nsec, Int(info.st_size), Int(info.st_ino)]
+    }
     public func reloadPreferences() {
         // Asked twice a second: the file's stamp says whether reading it is worth it.
-        let path = directory.appendingPathComponent("preferences.json").path
-        var info = stat()
-        if stat(path, &info) == 0 {
-            let stamp = [Int(info.st_mtimespec.tv_sec), info.st_mtimespec.tv_nsec, Int(info.st_size), Int(info.st_ino)]
+        let url = directory.appendingPathComponent("preferences.json")
+        if let stamp = Self.fileStamp(at: url.path) {
             guard stamp != preferencesStamp else { return }
             preferencesStamp = stamp
         }
-        guard let data = try? Data(contentsOf: directory.appendingPathComponent("preferences.json")),
+        guard let data = try? Data(contentsOf: url),
               data != lastPreferencesData,
               let saved = try? JSONDecoder().decode(SavedPreferences.self, from: data) else { return }
         let scopeChanged = preferences.trafficScope != saved.trafficScope
         lastPreferencesData = data
+        cachedForeignPreferences = SavedPreferences.foreignKeys(in: data)
         preferencesSaveError = nil
         preferencesUnreadable = !ownsFiles && (saved.schema ?? 0) > SavedPreferences.currentSchema
         reloading = true; preferences = saved; reloading = false
@@ -861,9 +1140,14 @@ public final class TrafficStore {
         }
         do {
             let url = directory.appendingPathComponent("preferences.json")
-            let data = try preferences.dataForDisk(over: try? Data(contentsOf: url))
+            let currentStamp = Self.fileStamp(at: url.path) ?? []
+            if currentStamp != preferencesStamp {
+                cachedForeignPreferences = SavedPreferences.foreignKeys(in: try? Data(contentsOf: url))
+            }
+            let data = try preferences.dataForDisk(foreign: cachedForeignPreferences)
             try data.write(to: url, options: .atomic)
             lastPreferencesData = data
+            preferencesStamp = Self.fileStamp(at: url.path) ?? []
             preferencesSaveError = nil
         } catch {
             preferencesSaveError = String(localized: "Could not save local data: \(error.localizedDescription)")
@@ -940,8 +1224,18 @@ public final class TrafficStore {
         let boundaries = Set(packs.flatMap { pack in
             [pack.countsFrom(calendar: calendar), pack.finish] + (pack.correction.map { [$0.after] } ?? [])
         }).sorted()
+        var cachedBucketStart = Date.distantFuture, cachedBucketEnd = Date.distantPast, cachedIsDay = false
         func bucket(_ date: Date) -> Date? {
-            guard let start = calendar.dateInterval(of: date < old ? .day : .hour, for: date)?.start else { return nil }
+            let isDay = date < old
+            let start: Date
+            if isDay == cachedIsDay && date >= cachedBucketStart && date < cachedBucketEnd {
+                start = cachedBucketStart
+            } else {
+                guard let interval = calendar.dateInterval(of: isDay ? .day : .hour, for: date) else { return nil }
+                cachedBucketStart = interval.start; cachedBucketEnd = interval.end; cachedIsDay = isDay
+                start = interval.start
+            }
+            if boundaries.isEmpty { return start }
             return boundaries.last { start < $0 && $0 <= date } ?? start
         }
         // Fields history from before 1.3 lacks stay missing rather than turning into zeros.
@@ -984,9 +1278,12 @@ public final class TrafficStore {
     }
     private nonisolated static let writer = DispatchQueue(label: "co.seifi.kilobat.usage-write", qos: .utility)
     @ObservationIgnored private var preferencesStamp: [Int] = []
-    private func persist<T: Encodable>(_ value: T, as name: String) {
-        do { try JSONEncoder().encode(value).write(to: directory.appendingPathComponent(name), options: .atomic) }
-        catch { self.error = String(localized: "Could not save local data: \(error.localizedDescription)") }
+    private func persist<T: Encodable & Sendable>(_ value: T, as name: String) {
+        let file = directory.appendingPathComponent(name)
+        Self.writer.async { [weak self] in
+            do { try JSONEncoder().encode(value).write(to: file, options: .atomic) }
+            catch { let message = error.localizedDescription; Task { @MainActor [weak self] in self?.error = String(localized: "Could not save local data: \(message)") } }
+        }
     }
     public func exportCSV() {
         flush()

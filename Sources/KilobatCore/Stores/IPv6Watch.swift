@@ -21,18 +21,29 @@ import Observation
         portal ? nil : IPv6Check.finding(verdict, confirmed: IPv6Check.confirmed(history))
     }
 
+    @ObservationIgnored private var inFlight = false
     /// `forced` is a person pressing Test again. `metered` skips the periodic runs.
     public func observe(network key: String, portal: Bool, metered: Bool, forced: Bool = false, now: Date = Date()) async {
-        guard !checking, !frozen else { return }
-        if key != network { network = key; history = []; lastRun = nil; verdict = .none }
-        self.portal = portal
-        checking = true; defer { checking = false }
+        guard !inFlight, !frozen else { return }
+        inFlight = true
+        defer { inFlight = false }
+        if key != network {
+            network = key; history = []; lastRun = nil
+            if verdict != .none { verdict = .none }
+        }
+        if self.portal != portal { self.portal = portal }
         let state = await probe(false)
-        guard IPv6Check.canConnect(state), !portal else { verdict = IPv6Check.verdict(state); return }
+        guard IPv6Check.canConnect(state), !portal else {
+            let next = IPv6Check.verdict(state)
+            if verdict != next { verdict = next }
+            return
+        }
         guard IPv6Check.due(now: now, lastRun: lastRun, lastVerdict: history.last, confirmed: IPv6Check.confirmed(history), metered: metered, forced: forced) else { return }
+        checking = true; defer { checking = false }
         lastRun = now
-        verdict = IPv6Check.verdict(await probe(true))
-        history.append(verdict)
+        let next = IPv6Check.verdict(await probe(true))
+        if verdict != next { verdict = next }
+        history.append(next)
         if history.count > 8 { history.removeFirst(history.count - 8) }
     }
 

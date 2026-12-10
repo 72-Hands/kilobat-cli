@@ -134,8 +134,14 @@ public struct OutageCreditTable: Codable, Sendable {
     /// Providers to pick from, the country's first.
     public func choices(country: String?) -> [CreditProvider] {
         let code = country?.uppercased()
-        let local = providers.filter { $0.country == code || $0.country == nil }
-        return local + providers.filter { !local.contains($0) }
+        var local: [CreditProvider] = [], others: [CreditProvider] = []
+        local.reserveCapacity(providers.count)
+        others.reserveCapacity(providers.count)
+        for provider in providers {
+            if provider.country == code || provider.country == nil { local.append(provider) }
+            else { others.append(provider) }
+        }
+        return local + others
     }
 
     static func normalized(_ text: String) -> String {

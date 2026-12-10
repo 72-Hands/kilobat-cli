@@ -8,8 +8,9 @@ public struct TeamsMachineOwnership: Codable, Sendable {
     public let primaryUid: UInt32
     public static let path = "/Library/Application Support/Kilobat/Teams/installation.json"
     public enum Failure: Error { case missingOrUntrusted, secondaryUser }
-    private static func hasNoExtendedACL(_ descriptor: Int32) -> Bool {
-        guard let acl = acl_get_fd_np(descriptor, ACL_TYPE_EXTENDED) else { return false }
+    static func hasNoExtendedACL(_ descriptor: Int32) -> Bool {
+        errno = 0
+        guard let acl = acl_get_fd_np(descriptor, ACL_TYPE_EXTENDED) else { return errno == ENOENT }
         defer { acl_free(UnsafeMutableRawPointer(acl)) }
         var entry: acl_entry_t?
         errno = 0

@@ -6,10 +6,41 @@ public struct ClashAPI: Sendable {
     public let controller: String
     let secret: String?
 
+    public static let maxResponseBytes = 8 * 1024 * 1024
+
     public init(controller: String, secret: String?) { self.controller = controller; self.secret = secret }
     public init?(_ client: ProxyEnvironment.Client) {
-        guard let controller = client.controller else { return nil }
+        guard let raw = client.controller, let controller = Self.validatedController(raw) else { return nil }
         self.init(controller: controller, secret: client.secret)
+    }
+
+    /// Normalizes a local controller address (`host:port`) and rejects anything that isn't loopback with a valid port.
+    public static func validatedController(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard !trimmed.contains(where: { "@/?#\\".contains($0) || $0.isWhitespace || $0.isNewline || ($0.asciiValue ?? 128) < 32 }) else { return nil }
+        let host: String
+        let portText: String
+        if trimmed.hasPrefix("[") {
+            guard let close = trimmed.firstIndex(of: "]") else { return nil }
+            let after = trimmed.index(after: close)
+            guard after < trimmed.endIndex, trimmed[after] == ":" else { return nil }
+            host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close]).lowercased()
+            portText = String(trimmed[trimmed.index(after: after)...])
+        } else {
+            let parts = trimmed.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 2 else { return nil }
+            host = String(parts[0]).lowercased()
+            portText = String(parts[1])
+        }
+        guard !portText.isEmpty, portText.allSatisfy(\.isASCII), portText.allSatisfy(\.isNumber),
+              let port = Int(portText), (1...65_535).contains(port) else { return nil }
+        switch host {
+        case "127.0.0.1": return "127.0.0.1:\(port)"
+        case "localhost": return "localhost:\(port)"
+        case "::1": return "[::1]:\(port)"
+        default: return nil
+        }
     }
 
     public struct Connection: Sendable, Equatable {
@@ -36,15 +67,136 @@ public struct ClashAPI: Sendable {
         public let size: Int
     }
 
-    func request(_ path: String, timeout: TimeInterval = 4) async throws -> Data {
-        guard let url = URL(string: "http://" + controller + path) else { throw DiagnosticError("The proxy app's API address isn't valid.") }
+    func request(_ path: String, timeout: TimeInterval = 4, maxBytes: Int = maxResponseBytes) async throws -> Data {
+        guard let hostPort = Self.validatedController(controller),
+              let url = URL(string: "http://" + hostPort + path) else { throw DiagnosticError("The proxy app's API address isn't valid.") }
         var request = URLRequest(url: url, timeoutInterval: timeout)
         if let secret, !secret.isEmpty { request.setValue("Bearer " + secret, forHTTPHeaderField: "Authorization") }
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = timeout
+        configuration.timeoutIntervalForResource = timeout + 1
+        configuration.httpShouldSetCookies = false
+        configuration.urlCache = nil
+        configuration.connectionProxyDictionary = [:]
+        let fetcher = BoundedFetch(maxBytes: maxBytes)
+        let (data, response) = try await fetcher.run(request, configuration: configuration)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if status == 401 { throw DiagnosticError("The proxy app's API wants a secret Kilobat couldn't read.") }
         guard (200..<300).contains(status) else { throw DiagnosticError("The proxy app's API answered HTTP \(status).") }
         return data
+    }
+
+    /// Ephemeral fetch that refuses HTTP redirects (so Bearer tokens can't leak) and caps body bytes.
+    private final class BoundedFetch: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private let maxBytes: Int
+        private var data = Data()
+        private var response: URLResponse?
+        private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
+        private var task: URLSessionDataTask?
+        private var finished = false
+        private var oversized = false
+        private var userCancelled = false
+        init(maxBytes: Int) { self.maxBytes = maxBytes }
+
+        func run(_ request: URLRequest, configuration: URLSessionConfiguration) async throws -> (Data, URLResponse) {
+            if Task.isCancelled { throw CancellationError() }
+            let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+            defer { session.invalidateAndCancel() }
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    let taskToStart: URLSessionDataTask? = lock.withLock {
+                        guard !finished, !userCancelled, !Task.isCancelled else {
+                            finished = true
+                            userCancelled = true
+                            return nil
+                        }
+                        self.continuation = continuation
+                        let created = session.dataTask(with: request)
+                        self.task = created
+                        return created
+                    }
+                    guard let taskToStart else {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    taskToStart.resume()
+                }
+            } onCancel: { cancel() }
+        }
+
+        private func cancel() {
+            let (taskToCancel, waiting): (URLSessionDataTask?, CheckedContinuation<(Data, URLResponse), Error>?) = lock.withLock {
+                userCancelled = true
+                let active = task
+                guard !finished else { return (active, nil) }
+                finished = true
+                let waiting = continuation
+                continuation = nil
+                return (active, waiting)
+            }
+            taskToCancel?.cancel()
+            waiting?.resume(throwing: CancellationError())
+        }
+
+        private func finish(_ outcome: Swift.Result<(Data, URLResponse), Error>) {
+            let waiting: CheckedContinuation<(Data, URLResponse), Error>? = lock.withLock {
+                guard !finished else { return nil }
+                finished = true
+                defer { continuation = nil }
+                return continuation
+            }
+            waiting?.resume(with: outcome)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+            let tooLarge: Bool = lock.withLock {
+                self.response = response
+                if response.expectedContentLength > Int64(maxBytes) {
+                    oversized = true
+                    return true
+                }
+                return false
+            }
+            if tooLarge {
+                completionHandler(.cancel)
+                finish(.failure(DiagnosticError("The proxy app's API response was too large.")))
+            } else {
+                completionHandler(.allow)
+            }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+            let tooLarge: Bool = lock.withLock {
+                guard !finished else { return false }
+                if data.count + chunk.count > maxBytes {
+                    oversized = true
+                    data.removeAll(keepingCapacity: false)
+                    return true
+                }
+                data.append(chunk)
+                return false
+            }
+            if tooLarge {
+                dataTask.cancel()
+                finish(.failure(DiagnosticError("The proxy app's API response was too large.")))
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            let snapshot: (Bool, Bool, Data, URLResponse?) = lock.withLock { (userCancelled, oversized, data, response) }
+            if snapshot.0 { finish(.failure(CancellationError())) }
+            else if snapshot.1 { finish(.failure(DiagnosticError("The proxy app's API response was too large."))) }
+            else if let error { finish(.failure(error)) }
+            else if let response = snapshot.3 { finish(.success((snapshot.2, response))) }
+            else { finish(.failure(DiagnosticError("The proxy app's API didn't answer."))) }
+        }
     }
 
     public func version() async throws -> String {

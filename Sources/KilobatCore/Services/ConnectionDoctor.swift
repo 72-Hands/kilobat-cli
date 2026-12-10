@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import Network
+import os
 
 /// One layer of a connection check.
 public struct DoctorStep: Codable, Identifiable, Sendable {
@@ -214,12 +215,19 @@ public enum ConnectionDoctor {
         }
     }
 
+    private struct LockedISO: @unchecked Sendable { let formatter: ISO8601DateFormatter }
+    private static let isoPlain = OSAllocatedUnfairLock(initialState: LockedISO(formatter: ISO8601DateFormatter()))
+    private static let isoFractional: OSAllocatedUnfairLock<LockedISO> = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return OSAllocatedUnfairLock(initialState: LockedISO(formatter: f))
+    }()
+
     /// A time the person gives for the failure: ISO 8601, or HH:MM today (yesterday when that's still ahead). Nil for a future time.
     public static func failureTime(_ text: String, now: Date = Date(), calendar: Calendar = .current) -> Date? {
         let text = text.trimmingCharacters(in: .whitespaces)
-        let formatter = ISO8601DateFormatter()
-        var date = formatter.date(from: text)
-        if date == nil { formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; date = formatter.date(from: text) }
+        var date = isoPlain.withLock { $0.formatter.date(from: text) }
+        if date == nil { date = isoFractional.withLock { $0.formatter.date(from: text) } }
         if date == nil {
             let parts = text.split(separator: ":").compactMap { Int($0) }
             guard parts.count == 2, (0..<24).contains(parts[0]), (0..<60).contains(parts[1]),
@@ -243,8 +251,23 @@ public enum ConnectionDoctor {
                            appError: String? = nil) async -> DoctorReport {
         let report = await checks(target, app: app, proxy: proxy, context: context, policy: policy, failedAt: failedAt, appError: appError)
         guard !report.steps.isEmpty else { return report }
-        let checked = await withBlockCheck(await withServiceStatus(await withPortal(await withProxyApp(report))), target: target, policy: policy, appError: appError)
-        return withSoftware(withExpected(checked), await PathSoftware.current())
+        // Run independent post-checks (proxy app, captive portal, service status pages, path software) concurrently.
+        let services = ServiceTriggers.services(for: report)
+        async let proxyReport = withProxyApp(report)
+        async let portalCheck: PortalCheck? = report.ok ? nil : await CaptivePortal.check(timeout: 4)
+        async let serviceStatuses: [ServiceStatus] = services.isEmpty ? [] : await ServiceStatusChecker.shared.check(services)
+        async let softwareTask = PathSoftware.current()
+
+        var merged = await proxyReport
+        if let foundPortal = await portalCheck {
+            merged = await withPortal(merged, check: foundPortal)
+        }
+        let statuses = await serviceStatuses
+        if !statuses.isEmpty {
+            merged = withServiceStatus(merged, statuses: statuses)
+        }
+        let checked = await withBlockCheck(merged, target: target, policy: policy, appError: appError)
+        return withSoftware(withExpected(checked), await softwareTask)
     }
 
     /// The layers a filter, proxy or security agent on this Mac can break: a failure there, or a whole Mac offline.
@@ -387,10 +410,21 @@ public enum ConnectionDoctor {
         let environment = await ProxyEnvironment.current()
         guard let client = environment.running.first(where: { $0.controller != nil }), let api = ClashAPI(client),
               let groups = try? await api.groups() else { return report }
-        let configs = try? await api.configs()
+        async let configsTask = try? api.configs()
+        let activeGroups = Array(groups.prefix(3).compactMap { group -> (Int, String, String)? in
+            guard let node = group.now, node != "DIRECT" else { return nil }
+            return (0, group.name, node)
+        })
+        let nodes: [(group: String, node: String, delay: Int?)] = await withTaskGroup(of: (Int, String, String, Int?).self) { group in
+            for (index, item) in activeGroups.enumerated() {
+                group.addTask { (index, item.1, item.2, await api.delay(item.2)) }
+            }
+            var measured: [(Int, String, String, Int?)] = []
+            for await result in group { measured.append(result) }
+            return measured.sorted { $0.0 < $1.0 }.map { ($0.1, $0.2, $0.3) }
+        }
+        let configs = await configsTask
         let mode = configs?.mode ?? client.mode, tun = configs?.tun ?? client.tun
-        var nodes: [(group: String, node: String, delay: Int?)] = []
-        for group in groups.prefix(3) { if let node = group.now, node != "DIRECT" { nodes.append((group.name, node, await api.delay(node))) } }
         let dead = nodes.filter { $0.delay == nil }
         var detail = switch mode {
         case "rule": String(localized: "\(client.name) in rule mode", comment: "A proxy app, such as Clash Verge, in the mode where each connection follows its rules")
@@ -1024,6 +1058,7 @@ public enum ConnectionDoctor {
         let preferences = policy.preferences, profile = preferences.profile.title
         let enforced = policy.filterActive ? "" : " " + String(localized: "The network filter is off, so it isn’t enforced right now.")
         var rules = FilterPolicy(FilterController.policy(preferences, budgetReached: policy.budgetReached, metered: policy.metered, killSwitch: policy.killSwitch))
+        rules.resolveRequiredVPN(live: policy.killSwitch)
         rules.protection = policy.protection
         // An address typed as the target is matched as the remote address, as the filter would see it.
         let address = AddressRange.parse(host) != nil ? host : nil

@@ -133,10 +133,20 @@ public enum BlocklistParser {
     public static func parse(_ text: String) -> Parsed {
         var parsed = Parsed()
         var domains = Set<String>(), addresses = Set<String>()
+        func trimSpaces(_ s: Substring) -> Substring {
+            var lo = s.startIndex, hi = s.endIndex
+            while lo < hi, s[lo] == " " || s[lo] == "\t" || s[lo] == "\r" { lo = s.index(after: lo) }
+            while hi > lo {
+                let prev = s.index(before: hi)
+                if s[prev] == " " || s[prev] == "\t" || s[prev] == "\r" { hi = prev } else { break }
+            }
+            return s[lo..<hi]
+        }
         func add(_ word: Substring) -> Bool {
-            var word = word
-            if word.hasPrefix("*.") { word = word.dropFirst(2) }
-            guard !ignored.contains(String(word)), let host = HostName.normalize(String(word)) else { return false }
+            var w = word
+            if w.hasPrefix("*.") { w = w.dropFirst(2) }
+            let raw = String(w)
+            guard !ignored.contains(raw), let host = HostName.normalize(raw) else { return false }
             if HostName.isAddress(host) {
                 // Hosts files point names at 0.0.0.0 or loopback; the local network is never blocked either.
                 guard !HostName.isLocal(nil, address: host), host != "::" else { return false }
@@ -146,10 +156,9 @@ public enum BlocklistParser {
             domains.insert(host); return true
         }
         text.enumerateLines { raw, _ in
-            var line = Substring(raw).trimmingCharacters(in: .whitespaces)[...]
+            var line = trimSpaces(raw[...])
             guard let first = line.first, first != "#", first != "!", first != "[" else { return }
-            if let hash = line.firstIndex(of: "#") { line = line[..<hash] }
-            line = line.trimmingCharacters(in: .whitespaces)[...]
+            if let hash = line.firstIndex(of: "#") { line = trimSpaces(line[..<hash]) }
             guard !line.isEmpty else { return }
             if line.hasPrefix("@@") { parsed.skipped += 1; return }
             if line.hasPrefix("||") {
@@ -162,7 +171,7 @@ public enum BlocklistParser {
                 return
             }
             let words = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
-            if words.count > 1, AddressRange.parse(String(words[0])) != nil {
+            if words.count > 1, HostName.mayBeAddress(String(words[0])), AddressRange.parse(String(words[0])) != nil {
                 for word in words.dropFirst() where !add(word) { if !ignored.contains(String(word)) { parsed.skipped += 1 } }
             } else if words.count == 1 {
                 if !add(words[0]) { parsed.skipped += 1 }
@@ -523,13 +532,23 @@ public struct ProtectionStatus: Codable, Equatable, Sendable {
         let ids = Set(lists.map(\.id))
         let built = index.map { Set($0.slots.map(\.id)).subtracting(["agent-known"]) }
         let canonical = Set(known.compactMap(HostName.normalize))
+        if indexedKnownHosts == nil, let existing = index {
+            let knownSlot = existing.slots.first { $0.id == "agent-known" }
+            if canonical.isEmpty && knownSlot == nil {
+                indexedKnownHosts = canonical
+            } else if let knownSlot, knownSlot.entries == canonical.count,
+                      canonical.allSatisfy({ existing.match(host: $0, in: [.known]) != nil }) {
+                indexedKnownHosts = canonical
+            }
+        }
         let changed = index == nil || built != ids || lists.contains { next.lists[$0.id]?.updated != before.lists[$0.id]?.updated }
             || canonical != indexedKnownHosts
         if changed, let rebuilt = await Task.detached(priority: .utility, operation: { updater.build(lists, known: known) }).value {
             index = rebuilt
             indexedKnownHosts = canonical
         }
-        state = updater.loadState()
+        let latestState = changed ? updater.loadState() : next
+        if state != latestState { state = latestState }
         updating = false
     }
 

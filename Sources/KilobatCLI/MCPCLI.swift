@@ -71,9 +71,17 @@ import KilobatCore
         guard method == "tools/call", let params = request["params"] as? [String: Any], let name = params["name"] as? String,
               let properties = schemas[name]?["properties"] as? [String: [String: Any]], let arguments = params["arguments"] as? [String: Any] else { return nil }
         for (key, value) in arguments.sorted(by: { $0.key < $1.key }) where !(value is NSNull) {
-            guard let type = properties[key]?["type"] as? String else { return failure(-32602, "Unknown argument '\(key)' for \(name).") }
-            let valid = type == "string" ? value is String : type == "boolean" ? isBoolean(value) : (value is NSNumber && !isBoolean(value))
-            if !valid { return failure(-32602, "Argument '\(key)' must be \(type == "string" ? "a string" : type == "boolean" ? "true or false" : "a number").") }
+            guard let schema = properties[key], let type = schema["type"] as? String else { return failure(-32602, "Unknown argument '\(key)' for \(name).") }
+            let valid: Bool
+            let expected: String
+            switch type {
+            case "string": valid = value is String; expected = "a string"
+            case "boolean": valid = isBoolean(value); expected = "true or false"
+            case "object": valid = value is [String: Any]; expected = "an object"
+            case "array": valid = value is [Any]; expected = "an array"
+            default: valid = value is NSNumber && !isBoolean(value); expected = "a number"
+            }
+            if !valid { return failure(-32602, "Argument '\(key)' must be \(expected).") }
         }
         return nil
     }
@@ -93,9 +101,9 @@ import KilobatCore
             return .json(try KilobatCLI.statusJSON(store, app: await WiFiCLI.connection()))
         },
         MCPTool(name: "diagnose_network", title: "Diagnose connection",
-                description: "Checks Wi-Fi signal, the local router, internet latency, DNS and captive portals in a few seconds. Returns `health` (good, degraded, poor, unknown), plain-language `advice`, `signalScore` (0–100), `signalNoiseRatio` (dB), `routerLatencyMs`, `internetLatencyMs`, `internetJitterMs`, `ipv6` (verdict none, working, advertisedButBroken, ipv6Only or unknown, whether two readings confirmed it, and the facts behind it: global address, default routes, tunnel, whether IPv6 and IPv4 connected) and raw `measurements`: radio RSSI/noise/channel/band, router and internet ping average, jitter and loss, DNS lookup milliseconds, resolvers and captivePortal. Start here for slow or flaky internet. Same JSON as `kilobat diagnose --json`.",
+                description: "Checks Wi-Fi signal, the local router, internet latency, DNS and captive portals in a few seconds. Returns `verdict` (the Kilobat app's one verdict for this reading, such as \"Healthy\", \"Slow\", \"Weak Wi-Fi\" or \"Internet down\"; lead with it), `verdictTone` (good, note, actionable, or outage: outage only when there is no internet now), `lead` and `also` (the likeliest cause and up to two more, each a short title, one sentence of evidence and a tone), `health` (good, degraded, poor, unknown), plain-language `advice`, `signalScore` (0–100), `signalNoiseRatio` (dB), `routerLatencyMs`, `internetLatencyMs`, `internetJitterMs`, `internetLossPercent`, `internetMeasuredBy` (ping, or https when a proxy's TUN such as mihomo carries the traffic: its own stack answers or drops ping, so HTTPS through it is timed instead and ping loss there is not internet loss), `via` (the tunnel the probes went through, such as \"mihomo (Kumo)\"), `proxy`, `proxyAddsMs` (HTTPS through the proxy against TCP around it), `lineLatencyMs`, `ipv6` (verdict none, working, advertisedButBroken, ipv6Only, blockedHere (IPv6 reaches a neutral address but not Google or Cloudflare: blocked on this network, not broken; never suggest restarting the router for it) or unknown, whether two readings confirmed it, and the facts behind it: global address, default routes, tunnel, whether IPv6 and IPv4 connected) and raw `measurements`: radio RSSI/noise/channel/band, router and internet ping average, jitter and loss, DNS lookup milliseconds, resolvers and captivePortal. Start here for slow or flaky internet. Same JSON as `kilobat diagnose --json`.",
                 annotations: MCPToolAnnotations(readOnly: true, openWorld: true)) { _, _ in
-            let snapshot = await DiagnosticProbe().snapshot()
+            let snapshot = await DiagnosticProbe().snapshot(path: await ExitPath.current())
             return .json(try DiagnosticsCLI.diagnoseJSON(snapshot, ssid: snapshot.radio.ssid == nil ? await WiFiCLI.appSSID() : nil, ipv6: await IPv6Probe.summary()))
         },
         MCPTool(name: "scan_wifi", title: "Nearby Wi-Fi networks",
@@ -451,7 +459,7 @@ import KilobatCore
             return .json(try DiagnosticsCLI.encode(await HotspotCLI.reports(all: try boolean(arguments, "all") ?? false, carrier: carrier)))
         },
         MCPTool(name: "get_exit_path", title: "Where traffic leaves: VPN and public IP",
-                description: "Where this Mac's traffic leaves, read on the Mac: the default route's `interface`, `tunnel`, `vpn` (full: the default route goes through a tunnel; partial: a VPN is connected but the default route doesn't use it, so only some destinations go through it; off), `vpnName` (when macOS lists exactly one VPN connected) and `vpnConnected` (every VPN configuration macOS lists as connected). Pass `public_ip` true to also ask Cloudflare which address it sees (`publicIP`) and look up the country it is registered to in Kilobat's local DB-IP data (`publicIPCountry`, `publicIPCountryName`). That sends one request to Cloudflare, so only pass it when the user asks for their public IP or VPN exit. Report it as measured, e.g. \"traffic leaves through utun3 (WireGuard), exit IP registered in Germany\": the registry country isn't where the user or server is, and neither it nor a VPN shows that a connection is private, anonymous or secure. Same JSON as `kilobat ip [--public] --json`.",
+                description: "Where this Mac's traffic leaves, read on the Mac: the default route's `interface`, `tunnel`, `vpn` (full: the default route goes through a tunnel; partial: a VPN is connected but the default route doesn't use it, so only some destinations go through it; off), `vpnName` (when macOS lists exactly one VPN connected, else the VPN app or proxy core that owns the tunnel) and `vpnConnected` (every VPN configuration macOS lists as connected). The whole route table counts, not only the default route: a TUN proxy or VPN that adds 0/1 and 128.0/1 or narrower split routes through a utun is found too (`splitRoutes`). `ipv4` and `ipv6` say tunnel, direct or none for each family, with `ipv4Interface` and `ipv6Interface`; `via` names what carries the traffic (\"mihomo (Kumo)\"), `proxy` is true when that's a proxy core rather than a VPN, `owner` gives its `process` and `app`, and `fakeIP` marks a gateway in 198.18.0.0/15. Pass `public_ip` true to also ask Cloudflare which address it sees (`publicIP`) and look up the country it is registered to in Kilobat's local DB-IP data (`publicIPCountry`, `publicIPCountryName`). That sends one request to Cloudflare, so only pass it when the user asks for their public IP or VPN exit. Report it as measured, e.g. \"traffic leaves through utun3 (WireGuard), exit IP registered in Germany\": the registry country isn't where the user or server is, and neither it nor a VPN shows that a connection is private, anonymous or secure. Same JSON as `kilobat ip [--public] --json`.",
                 inputSchema: schema(["public_ip": ["type": "boolean", "default": false, "description": "Also ask Cloudflare for the public IP. Contacts a third party."]]),
                 annotations: MCPToolAnnotations(readOnly: true, openWorld: true)) { arguments, _ in
             let lookup = try boolean(arguments, "public_ip") ?? false
@@ -600,7 +608,7 @@ import KilobatCore
             return .json(try DiagnosticsCLI.encode(query.select(RemoteSessionStore.load()).map(RemoteSessionReport.Exported.init)))
         },
         MCPTool(name: "get_stream_reports", title: "OBS stream reports",
-                description: "The reports the Kilobat app wrote after recent OBS Studio streams, newest first, read-only. Use it when someone asks why OBS dropped frames, why a Twitch or YouTube stream lagged, or whether to lower the bitrate. Kilobat reads OBS's own counters over its local WebSocket (OBS 28+, opted in under Settings › Calls, streaming & Awake) once a second, so each drop has a `source`: network (OBS's \"Dropped Frames (Network)\"), encoder (\"skipped frames due to encoding lag\") or render (\"frames missed due to rendering lag\": the GPU). Only network drops are the connection; never tell the user to fix their internet for encoder or render drops. Each report has `start`, `end`, `bitrate` (kbps OBS was set to, video plus audio; null when OBS doesn't say), `sent` (kbps actually sent), `uplink` (Mbps, the last speed test on that network) and `neededMbps` (bitrate plus 30% headroom), `frames`/`dropped`, `encoderFrames`/`encoderSkipped`, `renderFrames`/`renderSkipped` with `networkPercent`, `encoderPercent` and `renderPercent`, the internet `median`, `jitter` and `lossPercent`, `congestion` (OBS's worst, 0–1), and `drops`: each with `at` (seconds in), `seconds`, `frames`, `percent`, `source` and `cause` — `kind` app (with `app` and `uploading`), otherDevice, wifi (`weakSignal`), airDrop, starlink, portal, beyondRouter (the provider or the path to the ingest server), bitrate (set above what the upload carries with 30% headroom), encoder (with `top`, a process that maxed out the CPU) or render (`gpu`). `spans` gives each drop's clock times. `verdict`, `capacity`, `obsSide` and `advice` are the report's sentences; `meaningful` is whether it lost 0.5% or more, or 5% in one stretch; `held` lists apps Call mode for streams paused. Same as `kilobat stream reports --json`.",
+                description: "The reports the Kilobat app wrote after recent OBS Studio streams, newest first, read-only. Use it when someone asks why OBS dropped frames, why a Twitch or YouTube stream lagged, or whether to lower the bitrate. Kilobat reads OBS's own counters over its local WebSocket (OBS 28+, opted in under Settings › Calls, games & streaming) once a second, so each drop has a `source`: network (OBS's \"Dropped Frames (Network)\"), encoder (\"skipped frames due to encoding lag\") or render (\"frames missed due to rendering lag\": the GPU). Only network drops are the connection; never tell the user to fix their internet for encoder or render drops. Each report has `start`, `end`, `bitrate` (kbps OBS was set to, video plus audio; null when OBS doesn't say), `sent` (kbps actually sent), `uplink` (Mbps, the last speed test on that network) and `neededMbps` (bitrate plus 30% headroom), `frames`/`dropped`, `encoderFrames`/`encoderSkipped`, `renderFrames`/`renderSkipped` with `networkPercent`, `encoderPercent` and `renderPercent`, the internet `median`, `jitter` and `lossPercent`, `congestion` (OBS's worst, 0–1), and `drops`: each with `at` (seconds in), `seconds`, `frames`, `percent`, `source` and `cause` — `kind` app (with `app` and `uploading`), otherDevice, wifi (`weakSignal`), airDrop, starlink, portal, beyondRouter (the provider or the path to the ingest server), bitrate (set above what the upload carries with 30% headroom), encoder (with `top`, a process that maxed out the CPU) or render (`gpu`). `spans` gives each drop's clock times. `verdict`, `capacity`, `obsSide` and `advice` are the report's sentences; `meaningful` is whether it lost 0.5% or more, or 5% in one stretch; `held` lists apps Call mode for streams paused. Same as `kilobat stream reports --json`.",
                 inputSchema: schema(["limit": ["type": "integer", "minimum": 1, "maximum": 50, "default": 10, "description": "How many streams, newest first."]]), annotations: readOnly) { arguments, _ in
             let limit = try integer(arguments, "limit", in: 1...50) ?? 10
             return .json(try DiagnosticsCLI.encode(Array(StreamStore.load().suffix(limit).reversed()).map(StreamReport.Exported.init)))
@@ -626,7 +634,7 @@ import KilobatCore
                                      "airDropPaused": app?["airDropPaused"] ?? false, "reports": reports]))
         },
         MCPTool(name: "get_household", title: "Paired Macs on the home network",
-                description: "The Macs paired with this one in Kilobat › Settings › Calls, streaming & Awake › Household Macs, read-only, and what each is doing now as it reported it: `live` with `name`, `down` and `up` (bytes a second), `apps` (its three busiest apps by name), `call` (on a call) and `at`, plus `busy` (enough to freeze a call), `reachable` and `refused`. Also this Mac's `name`, `sharing`, `answering` (sharing on a network marked home), `home`, `pro` and `localNetwork` (macOS's Local Network permission). Live usage needs the Kilobat app running with Kilobat Pro; each Mac shares only if the person turned sharing on there. Use it when a call freezes because of another device on the network. It never pairs, unpairs or changes sharing: that happens only in the app, where both Macs show a code to compare. Same as `kilobat household --json`.",
+                description: "The Macs paired with this one in Kilobat › Settings › Calls, games & streaming › Household Macs, read-only, and what each is doing now as it reported it: `live` with `name`, `down` and `up` (bytes a second), `apps` (its three busiest apps by name), `call` (on a call) and `at`, plus `busy` (enough to freeze a call), `reachable` and `refused`. Also this Mac's `name`, `sharing`, `answering` (sharing on a network marked home), `home`, `pro` and `localNetwork` (macOS's Local Network permission). Live usage needs the Kilobat app running with Kilobat Pro; each Mac shares only if the person turned sharing on there. Use it when a call freezes because of another device on the network. It never pairs, unpairs or changes sharing: that happens only in the app, where both Macs show a code to compare. Same as `kilobat household --json`.",
                 inputSchema: schema([:]), annotations: readOnly) { _, _ in
             .json(try DiagnosticsCLI.encode(await HouseholdCLI.report()))
         },
@@ -815,7 +823,9 @@ import KilobatCore
                 inputSchema: schema(["pause": ["type": "string", "enum": ["on", "off"]]], required: ["pause"]),
                 annotations: change) { arguments, _ in
             do {
-                return .json(try object(try await UpdatersCLI.set(try string(arguments, "pause") == "on", store: TrafficStore(startMonitoring: false))))
+                let pause = try string(arguments, "pause")
+                guard ["on", "off"].contains(pause) else { throw MCPToolError("pause takes on or off.") }
+                return .json(try object(try await UpdatersCLI.set(pause == "on", store: TrafficStore(startMonitoring: false))))
             } catch let error as CLIError { throw MCPToolError(error.message) }
         },
         MCPTool(name: "set_kill_switch", title: "VPN kill switch",
@@ -885,7 +895,11 @@ import KilobatCore
                 inputSchema: schema(["mode": ["type": "string", "enum": NewAppPolicy.Mode.allCases.map(\.rawValue)],
                                      "allow_apple": ["type": "string", "enum": ["on", "off"]]]),
                 annotations: change) { arguments, _ in
-            let apple = (arguments["allow_apple"] as? String).map { $0 == "on" }
+            let apple: Bool?
+            if let raw = arguments["allow_apple"] as? String {
+                guard ["on", "off"].contains(raw) else { throw MCPToolError("allow_apple takes on or off.") }
+                apple = raw == "on"
+            } else { apple = nil }
             return .json(try object(try FirewallCLI.setMode(TrafficStore(startMonitoring: false), newApps: arguments["mode"] as? String, allowApple: apple)))
         },
         MCPTool(name: "set_ask_destinations", title: "Ask before an app reaches a new destination",
@@ -894,7 +908,9 @@ import KilobatCore
                 annotations: change) { arguments, _ in
             let store = TrafficStore(startMonitoring: false)
             if let app = arguments["app"] as? String {
-                guard RuleBackup.validApp(app), let ask = arguments["ask"] as? String else { throw MCPToolError("Pass `app` (a bundle ID or process:<name>) and `ask` on or off.") }
+                guard RuleBackup.validApp(app), let ask = arguments["ask"] as? String, ["on", "off"].contains(ask) else {
+                    throw MCPToolError("Pass `app` (a bundle ID or process:<name>) and `ask` on or off.")
+                }
                 AskDestinations.set(app, on: ask == "on", in: &store.preferences)
             }
             return .json(try object(FirewallMoreCLI.askDestinationsJSON(store)))
@@ -1130,7 +1146,10 @@ import KilobatCore
             let store = TrafficStore(startMonitoring: false)
             var commands: [ProtectCommand] = []
             for (key, part) in [("threats", ProtectCommand.Part.threats), ("trackers", .trackers), ("agent_guard", .agents)] {
-                if let value = arguments[key] as? String { commands.append(.set(on: value == "on", parts: [part], trackerList: part == .trackers && value == "on" ? arguments["tracker_list"] as? String : nil)) }
+                if let value = arguments[key] as? String {
+                    guard ["on", "off"].contains(value) else { throw MCPToolError("\(key) takes on or off.") }
+                    commands.append(.set(on: value == "on", parts: [part], trackerList: part == .trackers && value == "on" ? arguments["tracker_list"] as? String : nil))
+                }
             }
             if arguments["trackers"] == nil, let list = arguments["tracker_list"] as? String { commands.append(.set(on: true, parts: [.trackers], trackerList: list)) }
             if let site = arguments["allow_site"] as? String {
