@@ -117,7 +117,10 @@ struct DestinationHistoryTests {
         ConnectionTraffic(id: "tcp4 192.168.1.20:50000<->\(address):443", route: route, interface: "en0", received: received, sent: sent)
     }
     func sample(_ at: TimeInterval, _ connections: [ConnectionTraffic], pid: Int32 = 501) -> TrafficSnapshot {
-        TrafficSnapshot(timestamp: t0 + at, processes: [ProcessTraffic(pid: pid, process: "Slack", received: 0, sent: 0, connections: connections)])
+        // These samples have no closed sockets, so all bytes are still visible in the rows.
+        let received = connections.reduce(UInt64(0)) { $0 + $1.received }
+        let sent = connections.reduce(UInt64(0)) { $0 + $1.sent }
+        return TrafficSnapshot(timestamp: t0 + at, processes: [ProcessTraffic(pid: pid, process: "Slack", received: received, sent: sent, connections: connections)])
     }
     func store(settings: DestinationHistorySettings?, allowed: Bool = true, app: DestinationApp = DestinationApp(name: "Slack", browser: false, system: false)) -> DestinationHistoryStore {
         let store = DestinationHistoryStore(now: t0)
@@ -170,6 +173,46 @@ struct DestinationHistoryTests {
         store.shutdown()
         #expect(store.records.isEmpty)
         #expect(DestinationHistoryStore(directory: folder, now: t0 + 1).records.isEmpty)
+    }
+
+    @Test func reselectingAnAppSkipsTrafficWhileExcluded() {
+        let store = store(settings: DestinationHistorySettings(allApps: true))
+        store.consume(sample(0, [connection("203.0.113.5", received: 1, sent: 0)]))
+        store.settings = { DestinationHistorySettings(allApps: true, excluded: ["Slack"]) }
+        store.consume(sample(1, [connection("203.0.113.5", received: 1_000, sent: 0)]))
+        store.settings = { DestinationHistorySettings(allApps: true) }
+        store.consume(sample(2, [connection("203.0.113.5", received: 1_001, sent: 0)]))
+        store.consume(sample(3, [connection("203.0.113.5", received: 1_008, sent: 0)]))
+        #expect(store.records.map(\.received) == [7])
+    }
+
+    @Test func aReturningSocketDoesNotRepeatItsLifetimeTotal() {
+        let store = store(settings: DestinationHistorySettings(allApps: true))
+        func read(_ at: Double, total: UInt64, visible: Bool) {
+            var sockets = [connection("198.51.100.7", received: 1, sent: 0)]
+            if visible { sockets.append(connection("203.0.113.5", received: total - 1, sent: 0)) }
+            store.consume(TrafficSnapshot(timestamp: t0 + at, processes: [
+                ProcessTraffic(pid: 501, process: "Slack", received: total, sent: 0, connections: sockets)]))
+        }
+        read(0, total: 10_001, visible: true)
+        read(1, total: 10_001, visible: false)
+        read(2, total: 10_008, visible: true)
+        #expect(store.records.map(\.received) == [7])
+    }
+
+    @Test func failedDeletionKeepsRowsInMemoryAndLeavesDirectoriesAlone() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent(DestinationHistory.fileName)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let rows = [DestinationRecord(day: DestinationHistory.day(t0), app: "Slack", host: "slack.com", received: 1, sent: 0, last: t0)]
+        try DestinationHistoryFile(records: rows).data().write(to: path)
+        let store = DestinationHistoryStore(directory: dir, now: t0)
+        try FileManager.default.removeItem(at: path)
+        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+        #expect(throws: (any Error).self) { try store.forget(app: "Slack") }
+        #expect(store.records == rows)
+        #expect(FileManager.default.fileExists(atPath: path.path))
     }
 
     @Test func eraseAndForgetAnApp() throws {

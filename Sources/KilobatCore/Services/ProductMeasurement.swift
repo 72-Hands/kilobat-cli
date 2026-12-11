@@ -9,6 +9,7 @@ import Observation
     public static let sources = ["unknown", "direct", "search", "github", "homebrew", "reddit", "hacker_news", "product_hunt", "newsletter", "student", "referral", "social", "partner"]
     public static let campaigns = ["unknown", "launch", "students", "gamers", "agents", "travel", "proxy", "security"]
     public private(set) var enabled: Bool
+    public private(set) var usesDatabuddy: Bool
     public private(set) var distinctID: String?
     public private(set) var primary: String
     public private(set) var secondary: [String]
@@ -41,6 +42,7 @@ import Observation
         self.defaults = defaults; self.endpoint = endpoint; self.version = version; self.language = language
         self.allowed = allowed; self.transport = transport
         let optedIn = allowed && defaults.bool(forKey: "measurement.enabled")
+        usesDatabuddy = optedIn && defaults.bool(forKey: "measurement.databuddyV1")
         enabled = optedIn
         token = optedIn ? defaults.string(forKey: "measurement.token") : nil
         distinctID = optedIn ? defaults.string(forKey: "measurement.id") : nil
@@ -58,22 +60,27 @@ import Observation
     /// Invoked by the app, never by an automatic collector. Withdrawal retries also work while disabled.
     public func resume() {
         Task { await retryWithdrawal() }
-        if enabled { register() }
+        if enabled && usesDatabuddy { register() }
     }
     public func setEnabled(_ value: Bool, delete: Bool = true) {
         // An explicit sharing choice also answers the one-time invitation. Never ask again after withdrawal.
         if allowed { defaults.set(true, forKey: "measurement.invitationSeen") }
         task?.cancel(); generation = UUID(); prompt = nil
         if value && allowed && policyAllowsSharing() && !deletionPending {
+            usesDatabuddy = true
+            defaults.set(true, forKey: "measurement.databuddyV1")
             enabled = true; defaults.set(true, forKey: "measurement.enabled")
             if token == nil { token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
             defaults.set(token, forKey: "measurement.token"); register()
         } else {
             if let token {
+                defaults.set(usesDatabuddy, forKey: "measurement.withdrawDatabuddy")
                 defaults.set(token, forKey: "measurement.withdrawToken")
                 defaults.set(delete, forKey: "measurement.delete")
                 deletionPending = true
             }
+            usesDatabuddy = false
+            defaults.removeObject(forKey: "measurement.databuddyV1")
             enabled = false; token = nil; distinctID = nil; sent.removeAll()
             activationFlight = nil
             for key in ["enabled", "token", "id", "primary", "secondary", "reason", "source", "campaign", "activated", "activationEventID"] { defaults.removeObject(forKey: "measurement." + key) }
@@ -83,16 +90,20 @@ import Observation
     }
     public func retryWithdrawal() async {
         guard allowed, let old = defaults.string(forKey: "measurement.withdrawToken") else { return }
-        if await post("withdraw", ["token": old, "delete": defaults.bool(forKey: "measurement.delete")]) != nil,
+        var body: [String: Any] = ["token": old, "delete": defaults.bool(forKey: "measurement.delete")]
+        if defaults.bool(forKey: "measurement.withdrawDatabuddy") { body["destination"] = "databuddy_v1" }
+        if await post("withdraw", body) != nil,
            defaults.string(forKey: "measurement.withdrawToken") == old {
+            defaults.removeObject(forKey: "measurement.withdrawDatabuddy")
             defaults.removeObject(forKey: "measurement.withdrawToken"); defaults.removeObject(forKey: "measurement.delete"); deletionPending = false
         }
     }
     private func register() {
-        guard enabled, let token else { return }
+        guard usesDatabuddy, enabled, let token else { return }
         let generation = generation
+        let registration = usesDatabuddy ? ["token": token, "destination": "databuddy_v1"] : ["token": token]
         task = Task { [weak self] in
-            guard let self, let result = await self.post("consent", ["token": token]), !Task.isCancelled,
+            guard let self, let result = await self.post("consent", registration), !Task.isCancelled,
                   self.enabled, generation == self.generation, let id = result["distinct_id"] as? String, UUID(uuidString: id) != nil else { return }
             let first = self.distinctID == nil
             self.distinctID = id; self.defaults.set(id, forKey: "measurement.id")
@@ -101,13 +112,13 @@ import Observation
         }
     }
     public func attribution(source: String, campaign: String) {
-        guard enabled else { return }
+        guard usesDatabuddy, enabled else { return }
         self.source = Self.sources.contains(source) ? source : "unknown"
         self.campaign = Self.campaigns.contains(campaign) ? campaign : "unknown"
         defaults.set(self.source, forKey: "measurement.source"); defaults.set(self.campaign, forKey: "measurement.campaign")
     }
     public func answerUseCase(_ values: [String]) {
-        guard enabled else { return }
+        guard usesDatabuddy, enabled else { return }
         let values = Array(values.filter { Self.useCases.contains($0) }.prefix(4))
         primary = values.first ?? "unanswered"; secondary = Array(values.dropFirst())
         defaults.set(primary, forKey: "measurement.primary"); defaults.set(secondary, forKey: "measurement.secondary")
@@ -115,7 +126,7 @@ import Observation
         event(values.isEmpty ? "use_case_skipped" : "use_case_answered")
     }
     public func answerReason(_ value: String?) {
-        guard enabled else { return }
+        guard usesDatabuddy, enabled else { return }
         reason = value.flatMap { Self.reasons.contains($0) ? $0 : nil } ?? "unanswered"
         defaults.set(reason, forKey: "measurement.reason"); defaults.set(true, forKey: "measurement.reasonAsked"); prompt = nil
         event(reason == "unanswered" ? "purchase_reason_skipped" : "purchase_reason_answered")
@@ -126,7 +137,7 @@ import Observation
     }
     /// Call only from a completed explicit user action. Never scheduled jobs or relay/agent loops.
     public func meaningful(_ feature: String, result: String = "completed") {
-        guard enabled, distinctID != nil else { return }
+        guard usesDatabuddy, enabled, distinctID != nil else { return }
         event("feature_used", feature: feature, result: result)
         if !defaults.bool(forKey: "measurement.activated") {
             event("meaningful_activation", feature: feature, result: result)
@@ -135,7 +146,7 @@ import Observation
         if canOfferUseCase { prompt = "use_case"; defaults.set(true, forKey: "measurement.useCaseAsked") }
     }
     public func event(_ name: String, feature: String? = nil, result: String = "completed", dedup: String? = nil) {
-        guard allowed, enabled, let token, distinctID != nil else { return }
+        guard allowed, usesDatabuddy, enabled, let token, distinctID != nil else { return }
         let activation = name == "meaningful_activation"
         if activation && activationFlight == generation { return }
         let today = String(ISO8601DateFormatter().string(from: Date()).prefix(10))
@@ -164,7 +175,7 @@ import Observation
         }
     }
     public func checkout(_ url: URL) -> URL {
-        guard enabled, let distinctID, UUID(uuidString: distinctID) != nil, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+        guard usesDatabuddy, enabled, let distinctID, UUID(uuidString: distinctID) != nil, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
         var query = parts.queryItems ?? []
         for (key, value) in ["analytics_id": distinctID, "source": source, "campaign": campaign, "use_case": primary] {
             query.removeAll { $0.name == "metadata_" + key }; query.append(URLQueryItem(name: "metadata_" + key, value: value))

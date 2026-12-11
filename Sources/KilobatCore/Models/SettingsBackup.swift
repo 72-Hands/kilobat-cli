@@ -407,6 +407,7 @@ public enum SettingsFile {
             "measurement.enabled", "measurement.token", "measurement.id", "measurement.primary", "measurement.secondary", "measurement.reason", "measurement.reasonAsked",
             "measurement.source", "measurement.campaign", "measurement.activated", "measurement.activationEventID", "measurement.firstValue", "measurement.invitationSeen",
             "measurement.useCaseAsked", "measurement.delete", "measurement.withdrawToken",
+            "measurement.databuddyV1", "measurement.withdrawDatabuddy",
         ]
         for key in never { map[key] = .never }
         return map

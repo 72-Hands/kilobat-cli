@@ -177,7 +177,8 @@ struct HistoryEraserTests {
         let sessions = SessionStore(directory: blocked, defaults: FixtureDefaults(product: "Kilobat"))
         #expect(throws: (any Error).self) { try log.erase(.clear(.all), now: now) }
         #expect(throws: (any Error).self) { try sessions.erase(.clear(.all), now: now) }
-        for (filename, kind) in [("sessions.json", HostHistoryKind.sessions), ("agent-network-log.json", .agentLog), ("filter-events.json", .blockedAttempts)] {
+        for (filename, kind) in [("sessions.json", HostHistoryKind.sessions), ("agent-network-log.json", .agentLog),
+                                 ("filter-events.json", .blockedAttempts), (DestinationHistory.fileName, .destinations)] {
             let file = folder.appendingPathComponent(filename)
             try Data("corrupt fixture".utf8).write(to: file)
             #expect(throws: (any Error).self) {

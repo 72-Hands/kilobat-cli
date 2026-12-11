@@ -69,6 +69,16 @@ import Testing
         #expect(rows[0].connections.count == 1 && rows[1].connections.count == 1)
     }
 
+    @Test func truncatedProcessDoesNotGiveItsConnectionsToThePreviousApp() {
+        var rows: [ProcessTraffic] = []
+        var orphaned = false
+        for line in ["sharingd.730,,100,100,", "Browser Helper.812,,5000", "tcp4 192.168.1.1:2<->172.64.148.10:443,en0,5000,400,",
+                     "Mail.774,,10,10,", "tcp4 192.168.1.1:3<->172.64.148.10:443,en0,10,10,"] {
+            NettopMonitor.parse(line, into: &rows, orphaned: &orphaned)
+        }
+        #expect(rows.map { $0.connections.count } == [0, 1])
+    }
+
     @Test func budgetsAndQuotasCountOnlyInternetBytes() throws {
         let (store, directory) = store()
         defer { try? FileManager.default.removeItem(at: directory) }

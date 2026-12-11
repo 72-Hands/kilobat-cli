@@ -115,7 +115,7 @@ Run the tests with `swift test`.
 
 ## MCP tool reference
 
-The following names and titles are defined in [v0.54.2](https://github.com/seifip/kilobat-cli/tree/v0.54.2/Sources/KilobatCLI/MCPCLI.swift). Use your installed server's `tools/list` for its full descriptions, input schemas, and annotations. Availability and returned data can depend on the companion app, its license tier, permissions, and configuration.
+The following names and titles are defined in [v0.54.3](https://github.com/seifip/kilobat-cli/tree/v0.54.3/Sources/KilobatCLI/MCPCLI.swift). Use your installed server's `tools/list` for its full descriptions, input schemas, and annotations. Availability and returned data can depend on the companion app, its license tier, permissions, and configuration.
 
 <details>
 <summary>Browse the MCP tools</summary>

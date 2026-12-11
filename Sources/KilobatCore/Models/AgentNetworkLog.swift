@@ -30,7 +30,7 @@ public struct AgentHostRecord: Codable, Equatable, Sendable {
         self.first = first; self.last = last; self.sent = sent; self.received = received; self.connections = connections
         self.blocked = blocked; self.blockedBy = blockedBy
     }
-    var key: String { process + "|" + address + "|" + port + "|" + transport }
+    var key: String { "\(process)|\(address)|\(port)|\(transport)" + (blocked == nil ? "" : "|blocked") }
 }
 
 /// One run of one agent process: from when Kilobat first saw it until it, and everything it started, exited.
@@ -125,7 +125,9 @@ public struct AgentHostSummary: Codable, Equatable, Identifiable, Sendable {
     /// For `blocked`: what Protection called it (malware, phishing, scam, threat, tracker, agentGuard) and the list or rule.
     public var blocked: String? = nil
     public var blockedBy: String? = nil
-    public var id: String { process + "|" + host + "|" + port + "|" + transport }
+    public var id: String { "\(process)|\(host)|\(port)|\(transport)" + (blocked == nil ? "" : "|blocked") }
+    /// Neither a blocked attempt nor a reverse DNS guess establishes a first contact.
+    var contacted: Bool { blocked == nil && nameSource != "reverse" }
     public var flagged: Bool { !flags.isEmpty }
     public var needsReview: Bool {
         flags.contains(.blocked) || flags.contains(.largeUpload)
@@ -201,6 +203,9 @@ public struct AgentLogFile: Codable, Equatable, Sendable {
     public var sessions: [AgentNetworkSession]
     /// Hosts from sessions older than the 30 days kept, so a host stays known after its session is gone.
     public var pastHosts: [String] = []
+    /// Only a full snapshot can own a changes file. Replacing it (including with an older
+    /// app or CLI) invalidates the old changes even if the two saves share a timestamp.
+    fileprivate var snapshotID: UUID?
 
     public init(recording: Bool, updated: Date, sessions: [AgentNetworkSession], pastHosts: [String] = []) {
         self.recording = recording; self.updated = updated; self.sessions = sessions; self.pastHosts = pastHosts
@@ -212,23 +217,115 @@ public struct AgentLogFile: Codable, Equatable, Sendable {
     /// Clears a period or forgets a site in the saved log, for the command line while the app isn't running.
     @discardableResult public static func erase(_ action: HistoryAction, at url: URL = AgentLogFile.url, now: Date = Date()) throws -> Int {
         guard FileManager.default.fileExists(atPath: url.path) else { return 0 }
-        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
-        var file = try decoder.decode(AgentLogFile.self, from: Data(contentsOf: url))
+        var file = try read(url)
         var past = Set(file.pastHosts)
         let removed = HistoryEraser.apply(action, to: &file.sessions, pastHosts: &past, now: now)
-        guard removed > 0 else { return 0 }
+        // Clear all also resets unmatched counters, even if there were no named hosts.
+        guard removed > 0 || action == .clear(.all) || FileManager.default.fileExists(atPath: changesURL(url).path) else { return 0 }
         file.pastHosts = past.sorted()
-        try file.data().write(to: url, options: [.atomic])
+        try file.replace(at: url)
         return removed
     }
     public static func load(_ url: URL = AgentLogFile.url) -> AgentLogFile? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(AgentLogFile.self, from: data)
+        try? read(url, recoverSnapshot: true)
     }
     public func data() throws -> Data {
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
         return try encoder.encode(self)
+    }
+
+    fileprivate static func changesURL(_ url: URL) -> URL { url.appendingPathExtension("changes") }
+
+    private static func read(_ url: URL, recoverSnapshot: Bool = false) throws -> AgentLogFile {
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+        var file = try decoder.decode(Self.self, from: Data(contentsOf: url))
+        guard let id = file.snapshotID else { return file }
+        file.snapshotID = nil
+        let changes: Changes
+        do { changes = try decoder.decode(Changes.self, from: Data(contentsOf: changesURL(url))) }
+        catch CocoaError.fileReadNoSuchFile { return file }
+        catch is DecodingError where recoverSnapshot { return file }
+        guard changes.snapshotID == id else { return file }
+        var updated = Dictionary(changes.sessions.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        file.sessions.removeAll { changes.removed.contains($0.id) }
+        for index in file.sessions.indices {
+            if let session = updated.removeValue(forKey: file.sessions[index].id) { file.sessions[index] = session }
+        }
+        file.sessions += changes.sessions.filter { updated[$0.id] != nil }
+        file.pastHosts = (file.pastHosts + changes.addedHosts).sorted()
+        file.recording = changes.recording
+        file.updated = changes.updated
+        return file
+    }
+
+    /// Write the new generation first. A crash before unlinking the old changes cannot undo an erase.
+    fileprivate func replace(at url: URL) throws {
+        try data().write(to: url, options: .atomic)
+        try removeHistoryFile(Self.changesURL(url))
+    }
+
+    fileprivate struct Changes: Codable {
+        let snapshotID: UUID
+        let updated: Date
+        let recording: Bool
+        let sessions: [AgentNetworkSession]
+        let removed: Set<UUID>
+        let addedHosts: [String]
+    }
+}
+
+/// Confined to the log's serial queue. A busy log can reach megabytes and change every
+/// ten seconds. Keep one atomic set of differences against the last full save. It never
+/// depends on another set of differences and is folded in on quit, erasure or after ten minutes.
+final class AgentLogWriter: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "co.seifi.kilobat.agent-log-write", qos: .utility)
+    private var base: (id: UUID, date: Date, sessions: [UUID: AgentNetworkSession], hosts: Set<String>)?
+    private var needsCheckpoint = false
+
+    func enqueue(_ file: AgentLogFile, to url: URL, onFailure: @escaping @Sendable () -> Void) {
+        queue.async {
+            do { try self.write(file, to: url) }
+            catch { onFailure() }
+        }
+    }
+
+    func flush(_ file: AgentLogFile, to url: URL, force: Bool) throws {
+        try queue.sync {
+            guard force || needsCheckpoint else { return }
+            base = nil
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try file.replace(at: url)
+            needsCheckpoint = false
+        }
+    }
+
+    func wait() { queue.sync {} }
+
+    private func write(_ file: AgentLogFile, to url: URL) throws {
+        needsCheckpoint = true
+        if let base, (0..<600).contains(file.updated.timeIntervalSince(base.date)),
+           FileManager.default.fileExists(atPath: url.path) {
+            let changes = AgentLogFile.Changes(snapshotID: base.id, updated: file.updated, recording: file.recording,
+                sessions: file.sessions.filter { base.sessions[$0.id] != $0 },
+                removed: Set(base.sessions.keys).subtracting(file.sessions.map(\.id)),
+                addedHosts: file.pastHosts.filter { !base.hosts.contains($0) })
+            let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+            try encoder.encode(changes).write(to: AgentLogFile.changesURL(url), options: .atomic)
+            return
+        }
+        base = nil
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var snapshot = file
+        // Small logs stay a single file. Never collapse a legacy log containing duplicate IDs.
+        let sessions = Dictionary(file.sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        if sessions.count == file.sessions.count && (sessions.count >= 100 || file.pastHosts.count >= 500) {
+            snapshot.snapshotID = UUID()
+        }
+        try snapshot.replace(at: url)
+        if let id = snapshot.snapshotID {
+            base = (id, file.updated, sessions, Set(file.pastHosts))
+        }
+        needsCheckpoint = false
     }
 }
 
@@ -241,7 +338,7 @@ public enum AgentNetworkLog {
         var entries: [AgentLogEntry] = []
         for session in sessions.sorted(by: { $0.start < $1.start }) where !session.hosts.isEmpty {
             let summaries = summarize(session, known: known)
-            for summary in summaries { known.insert(summary.host.lowercased()) }
+            for summary in summaries where summary.contacted { known.insert(summary.host.lowercased()) }
             let named = Set(summaries.map { $0.host.lowercased() })
             entries.append(AgentLogEntry(id: session.id, agent: session.agent, agentID: session.agentID, pid: session.pid, start: session.start, end: session.end,
                                          running: session.end == nil && running.contains(session.key), cwd: session.cwd, project: session.project,
@@ -257,7 +354,8 @@ public enum AgentNetworkLog {
         var groups: [String: AgentHostSummary] = [:], order: [String] = []
         for record in session.hosts {
             let host = record.host ?? record.address
-            let key = record.process + "|" + host.lowercased() + "|" + record.port + "|" + record.transport
+            // A later block must not relabel a real transfer to the same endpoint.
+            let key = "\(record.process)|\(host.lowercased())|\(record.port)|\(record.transport)" + (record.blocked == nil ? "" : "|blocked")
             if var summary = groups[key] {
                 if !summary.addresses.contains(record.address) { summary.addresses.append(record.address) }
                 summary.first = min(summary.first, record.first); summary.last = max(summary.last, record.last)

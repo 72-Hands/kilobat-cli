@@ -228,7 +228,7 @@ struct KilobatCLI {
         }
     }
 
-    static let version = "0.54.2"
+    static let version = "0.54.3"
 
     /// Rejects arguments a command doesn't know instead of silently ignoring them. `valued` flags take the next argument.
     static func allow(_ args: [String], _ flags: Set<String>, valued: Set<String> = []) throws {

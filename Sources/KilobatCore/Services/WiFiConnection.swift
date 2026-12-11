@@ -193,11 +193,24 @@ public actor WiFiConnection {
     }
     /// Joins `name` on its strongest access point with `password`, or the one macOS saved when nil: a saved device's Wi-Fi.
     public func join(name: String, password: String?) async throws {
-        var found = (try? await Self.scanAsync(ssid: Data(name.utf8)))?.filter { $0.ssid == name } ?? []
+        try await join(name: name, password: password, scanRetries: 0)
+    }
+
+    public func joinHotspot(name: String, password: String) async throws {
+        // macOS can serve cached results for ten seconds after a live scan. A just-enabled hotspot may be
+        // absent from those results even after its phone has answered.
+        try await join(name: name, password: password, scanRetries: 6)
+    }
+
+    private func join(name: String, password: String?, scanRetries: Int) async throws {
+        let ssid = Data(name.utf8)
+        var found = (try? await Self.scanAsync(ssid: ssid))?.filter { $0.ssid == name } ?? []
         if found.isEmpty {
             found = try await Self.scanAsync(ssid: nil).filter { $0.ssid == name }
         }
-        guard let network = found.max(by: { $0.rssiValue < $1.rssiValue }) else { throw WiFiError.rescan }
+        let network = try await Self.waitForNetwork(found.max(by: { $0.rssiValue < $1.rssiValue }), retries: scanRetries) {
+            try await Self.scanAsync(ssid: ssid).filter { $0.ssid == name }.max { $0.rssiValue < $1.rssiValue }
+        }
         let credential: String? = if let password { password } else {
             (try? await Self.onWLAN {
                 guard let ssid = network.ssidData else { return nil }
@@ -207,6 +220,21 @@ public actor WiFiConnection {
         }
         _ = try await associate(to: network, password: credential, typed: password != nil)
     }
+
+    static func waitForNetwork<Network>(
+        _ initial: Network?, retries: Int, interval: Duration = .seconds(2), rescan: () async throws -> Network?
+    ) async throws -> Network {
+        try Task.checkCancellation()
+        if let initial { return initial }
+        for _ in 0..<retries {
+            try await Task.sleep(for: interval)
+            let network = try await rescan()
+            try Task.checkCancellation()
+            if let network { return network }
+        }
+        throw WiFiError.rescan
+    }
+
     /// Non-blocking scan with busy retry on the dedicated WLAN queue (never blocks Swift's cooperative pool).
     private nonisolated static func scanAsync(ssid: Data?, attempts: Int = 5) async throws -> Set<CWNetwork> {
         for attempt in 1...attempts {

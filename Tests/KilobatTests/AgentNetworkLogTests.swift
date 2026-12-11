@@ -179,6 +179,112 @@ struct AgentProcessTreeTests {
 
     private final class Flag: @unchecked Sendable { var raised = false }
 
+    @Test func cachedReportsStillObserveTraffic() {
+        let (table, store) = setup()
+        func sample(_ n: Int) {
+            store.consume(TrafficSnapshot(timestamp: table.origin + Double(n), processes: [
+                process(102, "npm", [connection("104.16.5.34", received: UInt64(n), sent: 0)])
+            ]))
+        }
+        sample(0); sample(1)
+        #expect(store.report.first?.received == 1)
+        let told = Flag()
+        withObservationTracking { _ = store.report } onChange: { told.raised = true }
+        sample(2)
+        #expect(told.raised)
+        #expect(store.report.first?.received == 2)
+    }
+
+    @Test func aBlockCannotRelabelTransferredBytesAtTheSameAddress() throws {
+        let (table, store) = setup()
+        func sample(_ n: Int, sent: UInt64) {
+            store.consume(TrafficSnapshot(timestamp: table.origin + Double(n), processes: [
+                process(102, "npm", [connection("203.0.113.9", received: 0, sent: sent)])
+            ]))
+        }
+        sample(0, sent: 0)
+        sample(1, sent: 11_000_000)
+        let detail = ProtectionDetail(kind: .agentGuard, list: "test", host: "203.0.113.9", agentPID: 100, process: "npm")
+        let event = FilterEvent(date: table.origin + 2, app: "npm", endpoint: "203.0.113.9:443", direction: "outgoing",
+                                reason: detail.summary, protection: detail)
+        #expect(store.recordBlocked(event))
+        #expect(store.recordBlocked(event))
+        sample(3, sent: 11_000_010)
+        let hosts = try #require(store.report.first?.hosts)
+        #expect(hosts.count == 2)
+        #expect(hosts.first { $0.blocked != nil }?.connections == 2)
+        #expect(hosts.first { $0.blocked != nil }?.sent == 0)
+        #expect(hosts.first { $0.flags.contains(.largeUpload) }?.sent == 11_000_010)
+    }
+
+    @Test func aReturningSocketCannotCountLifetimeTrafficTwice() throws {
+        let (table, store) = setup()
+        func sample(_ n: Int, _ bytes: UInt64, showingSocket: Bool) {
+            let socket = connection("104.16.5.34", received: bytes, sent: bytes)
+            let row = ProcessTraffic(pid: 102, process: "npm", received: bytes, sent: bytes, connections: showingSocket ? [socket] : [])
+            store.consume(TrafficSnapshot(timestamp: table.origin + Double(n), processes: [row]))
+        }
+        sample(0, 20_000_000, showingSocket: true)
+        sample(1, 20_000_005, showingSocket: false)
+        sample(2, 20_000_007, showingSocket: true)
+        let entry = try #require(store.report.first)
+        #expect(entry.sent == 7 && entry.received == 7)
+        #expect(entry.unmatchedSent == 5 && entry.hosts.first?.sent == 2)
+        #expect(entry.hosts.first?.flags.contains(.largeUpload) == false)
+    }
+
+    @Test func clearForgetsCachedHostNamesAtTheSameAddress() throws {
+        let (table, store) = setup()
+        func sample(_ n: Int) {
+            store.consume(TrafficSnapshot(timestamp: table.origin + Double(n), processes: [
+                process(102, "npm", [connection("203.0.113.9", received: UInt64(n), sent: 0)])
+            ]))
+        }
+        sample(0); sample(1)
+        #expect(store.knownHosts == ["example.org"])
+        store.clear()
+        store.filterNames = { ["203.0.113.9": "other.example"] }
+        sample(2)
+        #expect(store.knownHosts == ["other.example"])
+    }
+
+    @Test func expiredRecordsCannotPromoteBlockedOrReverseLookupsToKnownHosts() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let date = Date() - AgentNetworkLog.retention - 600
+        var session = AgentNetworkSession(key: "1@1", agent: AgentIdentity(id: "codex", name: "Codex"), pid: 1, start: date)
+        session.end = date + 30
+        session.hosts = ["blocked.example", "reverse.example", "allowed.example"].map {
+            AgentHostRecord(process: "node", address: "192.0.2.1", port: "443", transport: "TCP", host: $0,
+                            nameSource: $0 == "reverse.example" ? "reverse" : "filter", first: date, last: date,
+                            blocked: $0 == "blocked.example" ? "agentGuard" : nil)
+        }
+        try AgentLogFile(recording: true, updated: date, sessions: [session]).data().write(to: dir.appendingPathComponent("agent-network-log.json"))
+        let store = AgentNetworkLogStore(directory: dir, tree: AgentProcessTree(source: FakeTable().source))
+        #expect(store.knownHosts == ["allowed.example"])
+    }
+
+    @Test func aLongRunningAgentDoesNotPreventTrimmingFinishedSessions() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let date = Date() - 5_000
+        var sessions: [AgentNetworkSession] = []
+        for index in 0...AgentNetworkLogStore.maxSessions {
+            var run = AgentNetworkSession(key: "\(index)@1", agent: AgentIdentity(id: "codex", name: "Codex"), pid: Int32(index + 1), start: date + Double(index))
+            if index != 0 { run.end = run.start + 1 }
+            run.hosts = [AgentHostRecord(process: "curl", address: "192.0.2.1", port: "443", transport: "TCP",
+                                         host: "\(index).example", nameSource: "filter", first: run.start, last: run.start)]
+            sessions.append(run)
+        }
+        try AgentLogFile(recording: true, updated: date, sessions: sessions).data().write(to: dir.appendingPathComponent("agent-network-log.json"))
+        let store = AgentNetworkLogStore(directory: dir, tree: AgentProcessTree(source: FakeTable().source))
+        #expect(store.sessions.count == AgentNetworkLogStore.maxSessions)
+        #expect(store.sessions.first?.id == sessions.first?.id)
+        #expect(store.pastHosts == ["1.example"])
+    }
+
     @Test func hiddenViewsAreToldOnlyOnceSomeoneCanSee() {
         let (table, store) = setup()
         var hidden = true
@@ -303,6 +409,117 @@ struct AgentProcessTreeTests {
     }
 }
 
+struct AgentLogPersistenceTests {
+    private func fixture(count: Int) -> AgentLogFile {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let sessions = (0..<count).map { index in
+            var run = AgentNetworkSession(key: "\(index)@1", agent: AgentIdentity(id: "codex", name: "Codex"),
+                                          pid: Int32(index + 1), start: start + Double(index))
+            if index < count - 1 { run.end = run.start + 1 }
+            run.hosts = (1...4).map { number in
+                AgentHostRecord(process: "curl", address: "192.0.2.\(number)", port: "443", transport: "TCP",
+                                host: "host\(number).example", nameSource: "filter", first: run.start, last: run.start, sent: 500)
+            }
+            return run
+        }
+        return AgentLogFile(recording: true, updated: start + Double(count), sessions: sessions, pastHosts: ["old.example"])
+    }
+
+    @Test func aBusyLogOnlyRewritesChangesBetweenCheckpoints() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("agent-network-log.json"), delta = url.appendingPathExtension("changes")
+        let writer = AgentLogWriter()
+        var log = fixture(count: 1_000)
+        func save() {
+            writer.enqueue(log, to: url) { Issue.record("Failed to save agent log") }
+            writer.wait()
+        }
+        save()
+        let original = try Data(contentsOf: url)
+        #expect(AgentLogFile.load(url) == log)
+        var written = 0
+        for _ in 1...10 {
+            log.updated += 10
+            log.sessions[999].hosts[0].sent += 77
+            save()
+            written += try Data(contentsOf: delta).count
+        }
+        let wholeBytes = original.count * 10
+        print("Kilobat log fixture: \(written) change bytes vs \(wholeBytes) full bytes for ten updates")
+        #expect(written < wholeBytes / 20)
+        #expect(try Data(contentsOf: url) == original)
+        #expect(AgentLogFile.load(url) == log)
+        // Adding, updating and retiring sessions must all survive a restart in the same order.
+        log.sessions.removeFirst()
+        log.sessions[0].hosts[0].host = "late-lookup.example"
+        log.sessions.append(fixture(count: 1).sessions[0])
+        log.pastHosts.insert("first.example", at: 0)
+        log.recording = false
+        save()
+        #expect(AgentLogFile.load(url) == log)
+        let prior = try Data(contentsOf: delta)
+        log.updated += 600
+        save()
+        #expect(!FileManager.default.fileExists(atPath: delta.path))
+        try prior.write(to: delta)
+        #expect(AgentLogFile.load(url) == log, "A leftover changes file must not override a newer snapshot")
+        log.updated += 10
+        log.sessions.removeLast()
+        save()
+        try writer.flush(log, to: url, force: false)
+        #expect(!FileManager.default.fileExists(atPath: delta.path))
+        #expect(AgentLogFile.load(url) == log)
+    }
+
+    @Test func offlineEraseSeesNewHostsAndInvalidatesOldChanges() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("agent-network-log.json"), delta = url.appendingPathExtension("changes")
+        let writer = AgentLogWriter()
+        var log = fixture(count: 100)
+        writer.enqueue(log, to: url) { Issue.record("Failed to save agent log") }
+        log.sessions[99].hosts[0].host = "forget.example"
+        log.updated += 10
+        writer.enqueue(log, to: url) { Issue.record("Failed to save changes") }
+        writer.wait()
+        let old = try Data(contentsOf: delta)
+        let match = try #require(HostMatch("forget.example"))
+        #expect(try AgentLogFile.erase(.forget(match), at: url) == 1)
+        #expect(!FileManager.default.fileExists(atPath: delta.path))
+        try old.write(to: delta)
+        log.sessions[99].hosts.removeFirst()
+        #expect(AgentLogFile.load(url) == log)
+        #expect(try AgentLogFile.erase(.clear(.all), at: url) > 0)
+        #expect(AgentLogFile.load(url)?.sessions.last?.hosts.isEmpty == true)
+        #expect(!FileManager.default.fileExists(atPath: delta.path))
+    }
+
+    @Test func aDamagedChangeFileDoesNotHideTheLastCompleteLog() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("agent-network-log.json")
+        let writer = AgentLogWriter(), log = fixture(count: 100)
+        writer.enqueue(log, to: url) { Issue.record("Failed to save agent log") }
+        writer.wait()
+        try Data("{".utf8).write(to: url.appendingPathExtension("changes"))
+        #expect(AgentLogFile.load(url)?.sessions.count == 100)
+        #expect(throws: (any Error).self) { try AgentLogFile.erase(.clear(.all), at: url) }
+    }
+
+    @Test func clearAllResetsByteOnlyRecordsOnDisk() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("agent-network-log.json")
+        var log = fixture(count: 1)
+        log.sessions[0].hosts = []; log.pastHosts = []; log.sessions[0].unmatchedSent = 42
+        try log.data().write(to: url)
+        #expect(try AgentLogFile.erase(.clear(.all), at: url) == 0)
+        #expect(AgentLogFile.load(url)?.sessions.first?.unmatchedSent == 0)
+    }
+}
+
 struct AgentHostFlagTests {
     private func session(_ agent: String, start: Date, _ records: [AgentHostRecord]) -> AgentNetworkSession {
         var session = AgentNetworkSession(key: UUID().uuidString, agent: AgentIdentity(id: agent, name: agent), pid: 1, start: start)
@@ -351,6 +568,26 @@ struct AgentHostFlagTests {
         let review = AgentNetworkLog.markdown(entry, onlyReview: true)
         #expect(review.contains("upload.example.org") && review.contains("send.trycloudflare.com"))
         #expect(!review.contains("first-seen.example.org") && !review.contains("read.trycloudflare.com"))
+    }
+
+    @MainActor @Test func aBlockedOrGuessedHostIsStillNewOnFirstContact() throws {
+        let start = Date() - 6_000
+        var blocked = record("curl", "attempt.example", sent: 0)
+        blocked.blocked = "agentGuard"; blocked.received = 0
+        let prior = session("codex", start: start, [blocked, record("curl", "guess.example", source: "reverse")])
+        let actual = session("codex", start: start + 100, [record("curl", "attempt.example", sent: 11_000_000), blocked, record("curl", "guess.example")])
+        let report = AgentNetworkLog.report([prior, actual])
+        let rows = try #require(report.first?.hosts)
+        #expect(Set(rows.map(\.id)).count == 3)
+        #expect(rows.filter { $0.flags.contains(.newHost) }.count == 2)
+        #expect(rows.first { $0.flags.contains(.largeUpload) }?.sent == 11_000_000)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try AgentLogFile(recording: true, updated: Date(), sessions: [prior, actual], pastHosts: []).data()
+            .write(to: directory.appendingPathComponent("agent-network-log.json"))
+        let store = AgentNetworkLogStore(directory: directory)
+        #expect(store.report.first?.hosts.filter { $0.flags.contains(.newHost) }.count == 2)
     }
 
     @Test func aHostIsNewOnlyTheFirstTime() {

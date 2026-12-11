@@ -69,10 +69,35 @@ public struct SavedSpeedTest: Codable, Identifiable, Sendable {
     public private(set) var persistenceError: String?
     public var speedTests: [SavedSpeedTest] = []
     public private(set) var joinAttempts: [WiFiJoinAttempt] = []
+    @ObservationIgnored private var startingSSID: String?
 
-    public func record(_ attempt: WiFiJoinAttempt) {
+    public func record(_ attempt: WiFiJoinAttempt, startingSSID: String? = nil) {
+        self.startingSSID = startingSSID
         joinAttempts = Array((joinAttempts + [attempt]).suffix(48))
         save(joinAttempts, "wifi-join-attempts.json")
+    }
+
+    public func latestJoinNotice(now: Date = .now) -> WiFiJoinAttempt? {
+        guard let attempt = joinAttempts.last, attempt.problem, attempt.noticeDismissed != true,
+              now < attempt.noticeExpiresAt else { return nil }
+        return attempt
+    }
+
+    public func dismissJoinNotice(_ id: UUID) {
+        guard let index = joinAttempts.lastIndex(where: { $0.id == id }),
+              joinAttempts[index].noticeDismissed != true else { return }
+        joinAttempts[index].noticeDismissed = true
+        save(joinAttempts, "wifi-join-attempts.json")
+    }
+
+    /// A confirmed move to another network clears the menu reminder. A return to the old network
+    /// after the failed join still leaves the reminder available.
+    func observeWorkingAssociation(_ sample: DiagnosticSnapshot, associatedAt: Date, startedAt: Date) {
+        guard let attempt = latestJoinNotice(now: sample.date), let startingSSID,
+              let ssid = sample.radio.ssid, ssid != attempt.name, ssid != startingSSID,
+              associatedAt > (attempt.steps.last?.date ?? attempt.started), associatedAt <= startedAt,
+              sample.wiredInterface == nil, sample.reachability == .up, sample.captivePortal == false else { return }
+        dismissJoinNotice(attempt.id)
     }
 
     func observeJoin(_ sample: DiagnosticSnapshot, startedAt: Date, probesRan: Bool) {
@@ -372,14 +397,7 @@ enum HealthSampleFile {
         return data.split(separator: 0x0A).compactMap { try? decoder.decode(DiagnosticSnapshot.self, from: Data($0)) }
     }
     static func append(_ row: DiagnosticSnapshot, directory: URL) throws {
-        let file = directory.appendingPathComponent(tail)
-        var line = try JSONEncoder().encode(row)
-        line.append(0x0A)
-        guard FileManager.default.fileExists(atPath: file.path) else { try line.write(to: file, options: .atomic); return }
-        let handle = try FileHandle(forWritingTo: file)
-        defer { try? handle.close() }
-        try handle.seekToEnd()
-        try handle.write(contentsOf: line)
+        try HistoryLines.append(row, to: directory.appendingPathComponent(tail))
     }
     static func removeTail(directory: URL) { try? FileManager.default.removeItem(at: directory.appendingPathComponent(tail)) }
 }

@@ -141,6 +141,20 @@ struct SweepProtectionRetryTests {
         #expect(!later.isEmpty && !later.contains("docs.example"))
     }
 
+    @Test func laterLookupsReachAddressesBeyondTheFirstBatch() async throws {
+        let table = table(), asked = Asked()
+        let log = AgentNetworkLogStore(tree: AgentProcessTree(source: table.source),
+            lookup: HostLookup(forward: { _ in [] }, reverse: { address in asked.note(address); return nil }))
+        let addresses = (1...70).map { "192.0.2.\($0)" }
+        let rows = addresses.map { connection($0, received: 1, sent: 1) }
+        log.consume(TrafficSnapshot(timestamp: table.origin, processes: [process(102, "npm", [])]))
+        for time in [1.0, 32.0] {
+            log.consume(TrafficSnapshot(timestamp: table.origin + time, processes: [process(102, "npm", rows)]))
+            try await settle()
+        }
+        #expect(Set(asked.all).count == addresses.count)
+    }
+
     @Test func aForgottenHostIsNoLongerResolved() async throws {
         let asked = Asked()
         let (table, store) = store(asked)
@@ -309,6 +323,22 @@ struct SweepServiceWatchTests {
         store.consume(sample(hourAgo + 1, 2_000))
         store.consume(sample(hourAgo + 32, 3_000))
         #expect(store.usage.count == 1)
+    }
+
+    @Test func aClockSetBackDoesNotLoseNewTrafficOnRelaunch() throws {
+        let (store, directory) = store()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = Date()
+        try JSONEncoder().encode([UsageEntry(date: now + 90, received: 10, sent: 0, apps: [:], networkKey: "home")])
+            .write(to: directory.appendingPathComponent(UsageFile.name))
+        let reopened = TrafficStore(directory: directory, startMonitoring: false)
+        reopened.startTime = { _ in nil }; reopened.ownerPath = { _ in nil }
+        reopened.consume(sample(now, 0))
+        reopened.consume(sample(now + 1, 20))
+        reopened.flush(at: now + 1)
+        reopened.shutdown()
+        #expect(UsageFile.read(directory).map(\.received).sorted() == [10, 20])
+        store.shutdown()
     }
 
     @Test func aFinishedPackKeepsWhatItUsed() throws {

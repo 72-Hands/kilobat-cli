@@ -1089,9 +1089,13 @@ public final class TrafficStore {
                                 localBytes: pendingLocal, appsLocal: pendingAppsLocal.isEmpty ? nil : pendingAppsLocal, unattributed: countsInterfaces ? gap : nil,
                                 metered: metered ? true : nil,
                                 excludedCoreDeviceBytes: pendingApps[CoreDeviceAttribution.name, default: 0] > 0 ? ByteCount() : nil)
+        // The tail reader discards rows at or before the latest checkpoint. After a clock
+        // correction, fold such a row into the checkpoint itself, in chronological order.
+        let outOfOrder = usage.last.map { date <= $0.date } ?? false
         appendingUsageRow = true
         usage.append(row)
         appendingUsageRow = false
+        if outOfOrder { usage.sort { $0.date < $1.date } }
         let cutoff = date.addingTimeInterval(-Double(preferences.historyDays ?? 365) * 86_400)
         let needsRetain = !allowanceHistory.isEmpty
             || (usage.first.map { $0.date < cutoff } ?? false)
@@ -1100,7 +1104,7 @@ public final class TrafficStore {
         let prunedUsage = needsRetain ? retainUsage(at: date) : false
         if needsRetain { lastCompacted = date }
         // The new row is all that's new: the whole file only about once an hour, not every 30 seconds.
-        if prunedUsage || abs(date.timeIntervalSince(usageRewritten)) >= Self.usageRewriteEvery || usageTailRows >= Self.usageTailLimit {
+        if outOfOrder || prunedUsage || abs(date.timeIntervalSince(usageRewritten)) >= Self.usageRewriteEvery || usageTailRows >= Self.usageTailLimit {
             persistUsage(); usageRewritten = date; usageTailRows = 0
         } else { appendUsage(row); usageTailRows += 1 }
         networkSessions[networkKey] = session
@@ -1298,7 +1302,6 @@ public final class TrafficStore {
     }
 }
 
-/// Unreadable files are moved aside as `<name>.corrupt` so the next save cannot destroy them.
 /// Usage history on disk: the whole of it in usage.json, rewritten about once an hour, and each row since then appended to a
 /// small tail, so history doesn't rewrite megabytes every 30 seconds. Readers go through `read`, which puts the two together.
 enum UsageFile {
@@ -1318,16 +1321,28 @@ enum UsageFile {
         return data.split(separator: 0x0A).compactMap { try? decoder.decode(UsageEntry.self, from: Data($0)) }
     }
     static func append(_ row: UsageEntry, directory: URL) throws {
-        let file = directory.appendingPathComponent(tail)
+        try HistoryLines.append(row, to: directory.appendingPathComponent(tail))
+    }
+    static func removeTail(directory: URL) { try? FileManager.default.removeItem(at: directory.appendingPathComponent(tail)) }
+}
+
+enum HistoryLines {
+    /// A crash can leave either a partial object or a complete one without its newline.
+    /// Separate it from the next sample so the reader can recover every complete row.
+    static func append(_ row: some Encodable, to file: URL) throws {
         var line = try JSONEncoder().encode(row)
         line.append(0x0A)
         guard FileManager.default.fileExists(atPath: file.path) else { try line.write(to: file, options: .atomic); return }
-        let handle = try FileHandle(forWritingTo: file)
+        let handle = try FileHandle(forUpdating: file)
         defer { try? handle.close() }
-        try handle.seekToEnd()
+        let end = try handle.seekToEnd()
+        if end > 0 {
+            try handle.seek(toOffset: end - 1)
+            if try handle.read(upToCount: 1)?.first != 0x0A { line.insert(0x0A, at: 0) }
+            try handle.seek(toOffset: end)
+        }
         try handle.write(contentsOf: line)
     }
-    static func removeTail(directory: URL) { try? FileManager.default.removeItem(at: directory.appendingPathComponent(tail)) }
 }
 
 /// Who may move an unreadable file aside. The app owns the files in Application Support/Kilobat and does (the

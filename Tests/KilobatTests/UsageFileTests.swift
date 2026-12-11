@@ -92,6 +92,8 @@ struct UsageFileTests {
         let handle = try FileHandle(forWritingTo: dir.appendingPathComponent(UsageFile.tail))
         try handle.seekToEnd(); try handle.write(contentsOf: Data("{\"date\":3".utf8)); try handle.close()
         #expect(UsageFile.read(dir).map(\.received) == [2])
+        try UsageFile.append(row(300, 3), directory: dir)
+        #expect(UsageFile.read(dir).map(\.received) == [2, 3])
     }
 
     @Test func removingTheTailLeavesTheWholeFile() throws {

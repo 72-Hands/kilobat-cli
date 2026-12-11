@@ -7,6 +7,26 @@ struct WiFiJoinReportTests {
     let bssid = "aa:bb:cc:dd:ee:12"
     let ssid = "Hotel <Guest>"
 
+    @Test func waitsForHotspotToAppearAfterCachedScans() async throws {
+        let results: [String?] = [nil, nil, "Hotspot"]
+        var scans = results.makeIterator()
+        let found = try await WiFiConnection.waitForNetwork(nil, retries: 3, interval: .zero) {
+            scans.next() ?? nil
+        }
+        #expect(found == "Hotspot")
+    }
+
+    @Test func stopsScanningWhenTheHotspotDoesNotAppear() async {
+        var scans = 0
+        await #expect(throws: (any Error).self) {
+            let _: String = try await WiFiConnection.waitForNetwork(nil, retries: 3, interval: .zero) {
+                scans += 1
+                return nil
+            }
+        }
+        #expect(scans == 3)
+    }
+
     private func attempt(stage: WiFiJoinAttempt.Stage, date: Date, bssid: String) -> WiFiJoinAttempt {
         var value = WiFiJoinAttempt(name: ssid, started: date)
         let ap = WiFiJoinAttempt.accessPoint(bssid)
@@ -34,6 +54,88 @@ struct WiFiJoinReportTests {
         #expect(report.text.contains("ee:12"))
         #expect(report.summary.contains("could not confirm"))
         #expect(report.html.contains("Hotel &lt;Guest&gt;"))
+    }
+
+    @Test @MainActor func joinNoticeExpiresAfterOneHourAndKeepsLegacyReport() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let id = UUID()
+        let legacy = """
+        [{
+            "id": "\(id.uuidString)",
+            "name": "Guest Wi-Fi",
+            "started": \(now.timeIntervalSinceReferenceDate),
+            "steps": [{"date": \(now.timeIntervalSinceReferenceDate + 1), "stage": "joinFailed", "domain": "com.apple.wifi", "code": -3958}],
+            "checks": []
+        }]
+        """
+        try Data(legacy.utf8).write(to: dir.appendingPathComponent("wifi-join-attempts.json"))
+        let journal = NetworkJournal(directory: dir)
+        #expect(journal.latestJoinNotice(now: now + 3599)?.id == id)
+        #expect(journal.latestJoinNotice(now: now + 3600) == nil)
+        let failure = try #require(journal.joinAttempts.last)
+        #expect(failure.problem)
+        #expect(journal.joinReport(failure).text.contains("-3958"))
+    }
+
+    @Test @MainActor func dismissalSurvivesRelaunchAndLeavesTheNextFailureVisible() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let journal = NetworkJournal(directory: dir)
+        let first = attempt(stage: .joinFailed, date: now, bssid: bssid)
+        journal.record(first)
+        #expect(journal.latestJoinNotice(now: now + 3)?.id == first.id)
+        journal.dismissJoinNotice(first.id)
+        #expect(journal.latestJoinNotice(now: now + 3) == nil)
+
+        let reopened = NetworkJournal(directory: dir)
+        #expect(reopened.latestJoinNotice(now: now + 4) == nil)
+        let recordedFailure = try #require(reopened.joinAttempts.last)
+        #expect(recordedFailure.problem)
+        #expect(reopened.joinReport(recordedFailure).text == journal.joinReport(first).text)
+
+        let retry = attempt(stage: .joinFailed, date: now + 10, bssid: bssid)
+        reopened.record(retry)
+        reopened.dismissJoinNotice(first.id)
+        #expect(reopened.latestJoinNotice(now: now + 13)?.id == retry.id)
+    }
+
+    @Test @MainActor func onlyANewWorkingWiFiAssociationClearsTheNotice() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let journal = NetworkJournal(directory: dir)
+        let failure = attempt(stage: .joinFailed, date: now, bssid: bssid)
+        journal.record(failure, startingSSID: "Original Wi-Fi")
+
+        func sample(_ name: String, internet: Bool = true, portal: Bool? = false, wired: Bool = false) -> DiagnosticSnapshot {
+            let radio = RadioSample.basic(bssid: bssid, ssid: name, interface: "en0", rssi: -54, noise: nil, transmitMbps: nil, channel: 44, band: "5 GHz")
+            var sample = DiagnosticSnapshot(date: now + 10, radio: radio, gateway: nil, router: nil,
+                                            internet: .init(host: "test", samples: internet ? [8] : [], lossPercent: internet ? 0 : 100),
+                                            dnsMilliseconds: nil, dnsServers: [], captivePortal: portal, networkService: nil)
+            if wired { sample.wiredInterface = "en5" }
+            return sample
+        }
+
+        let next = "Another Wi-Fi"
+        let associated = now + 5, checkStarted = now + 7
+        journal.observeWorkingAssociation(sample("Original Wi-Fi"), associatedAt: associated, startedAt: checkStarted)
+        journal.observeWorkingAssociation(sample(failure.name), associatedAt: associated, startedAt: checkStarted)
+        journal.observeWorkingAssociation(sample(next), associatedAt: now - 1, startedAt: checkStarted)
+        journal.observeWorkingAssociation(sample(next), associatedAt: associated, startedAt: now + 4)
+        journal.observeWorkingAssociation(sample(next, internet: false), associatedAt: associated, startedAt: checkStarted)
+        journal.observeWorkingAssociation(sample(next, portal: true), associatedAt: associated, startedAt: checkStarted)
+        journal.observeWorkingAssociation(sample(next, portal: nil), associatedAt: associated, startedAt: checkStarted)
+        journal.observeWorkingAssociation(sample(next, wired: true), associatedAt: associated, startedAt: checkStarted)
+        #expect(journal.latestJoinNotice(now: now + 10)?.id == failure.id)
+
+        let restarted = NetworkJournal(directory: dir)
+        restarted.observeWorkingAssociation(sample(next), associatedAt: associated, startedAt: checkStarted)
+        #expect(restarted.latestJoinNotice(now: now + 10)?.id == failure.id)
+        journal.observeWorkingAssociation(sample(next), associatedAt: associated, startedAt: checkStarted)
+        #expect(journal.latestJoinNotice(now: now + 10) == nil)
+        #expect(NetworkJournal(directory: dir).latestJoinNotice(now: now + 11) == nil)
+        #expect(journal.joinAttempts.last?.problem == true)
     }
 
     @Test func healthRequiresAJoinedTargetAndAFreshCheckOnItsRadio() {

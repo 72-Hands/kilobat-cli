@@ -190,20 +190,27 @@ extension HistoryEraser {
 }
 
 extension DestinationHistoryFile {
-    static func load(_ url: URL) -> DestinationHistoryFile? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
+    static func load(_ url: URL) -> DestinationHistoryFile? { try? read(url) }
+    private static func read(_ url: URL) throws -> DestinationHistoryFile {
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(DestinationHistoryFile.self, from: data)
+        return try decoder.decode(DestinationHistoryFile.self, from: Data(contentsOf: url))
     }
     func data() throws -> Data {
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
         return try encoder.encode(self)
     }
+    func save(to url: URL) throws {
+        if records.isEmpty { try removeHistoryFile(url); return }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data().write(to: url, options: .atomic)
+    }
     /// For the command line while the app isn't running.
     public static func erase(_ action: HistoryAction, at url: URL, now: Date = Date()) throws -> Int {
-        guard var file = load(url) else { return 0 }
+        var file: DestinationHistoryFile
+        do { file = try read(url) }
+        catch CocoaError.fileReadNoSuchFile { return 0 }
         let removed = HistoryEraser.apply(action, to: &file.records, now: now)
-        if removed > 0 { try file.data().write(to: url, options: .atomic) }
+        if removed > 0 { try file.save(to: url) }
         return removed
     }
 }

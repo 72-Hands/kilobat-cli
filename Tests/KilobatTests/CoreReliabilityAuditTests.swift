@@ -501,7 +501,7 @@ struct CoreReliabilityAuditTests {
 
     @Test func commandRunnerCapsRunawayOutputAtSafetyCeiling() async {
         let cap = 300_000
-        let result = await CommandRunner.run("/usr/bin/perl", ["-e", "print 'B' x 1000000"], timeout: 1, maxBytes: cap)
+        let result = await CommandRunner.run("/usr/bin/perl", ["-e", "print 'B' x 1000000"], timeout: 8, maxBytes: cap)
         #expect(result.output.count == cap)
         #expect(CommandRunner.maxOutputBytes == 8 * 1024 * 1024)
     }

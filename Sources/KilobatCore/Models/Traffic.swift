@@ -32,6 +32,49 @@ public struct TrafficSnapshot: Sendable {
     public let processes: [ProcessTraffic]
 }
 
+/// Process and socket counters from the same nettop sample, used by both site histories.
+struct SocketSample {
+    let at: Date
+    let total: ByteCount
+    private var sockets: [String: ByteCount] = [:]
+
+    init(_ process: ProcessTraffic, at: Date, includeLocal: Bool = true) {
+        self.at = at
+        total = ByteCount(received: process.received, sent: process.sent)
+        for socket in process.connections where includeLocal || socket.route != .local {
+            sockets[socket.id, default: ByteCount()] += ByteCount(received: socket.received, sent: socket.sent)
+        }
+    }
+
+    /// A socket can disappear for a sample and return with lifetime counters. Charge continuing
+    /// sockets first and never exceed the process's delta. Return bytes with no matching socket.
+    @discardableResult func changes(since before: SocketSample?, record: (String, ByteCount, Bool) -> Void) -> ByteCount {
+        var remaining = total - (before?.total ?? ByteCount())
+        var opened: [(String, ByteCount)] = []
+        for (id, current) in sockets {
+            guard let old = before?.sockets[id], current.received >= old.received, current.sent >= old.sent else {
+                opened.append((id, current))
+                continue
+            }
+            let delta = (current - old).capped(remaining)
+            remaining = remaining - delta
+            if delta != ByteCount() { record(id, delta, false) }
+        }
+        guard !opened.isEmpty else { return remaining }
+        // If several new sockets overclaim a direction, leave those bytes unmatched instead
+        // of assigning them to whichever site the dictionary happens to yield first.
+        let claimed = opened.reduce(ByteCount()) { $0 + $1.1 }
+        let limit = ByteCount(received: opened.count == 1 || claimed.received <= remaining.received ? remaining.received : 0,
+                              sent: opened.count == 1 || claimed.sent <= remaining.sent ? remaining.sent : 0)
+        for (id, bytes) in opened {
+            let delta = bytes.capped(limit)
+            remaining = remaining - delta
+            record(id, delta, true)
+        }
+        return remaining
+    }
+}
+
 /// One process's rates in the latest sample.
 public struct ProcessRate: Sendable, Equatable {
     public var down: Double

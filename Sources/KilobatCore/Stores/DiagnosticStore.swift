@@ -462,7 +462,12 @@ public final class DiagnosticStore: NSObject, @preconcurrency CLLocationManagerD
             let reachable = sample.internet.average != nil || other.average != nil || fallback == true
             sample.setupNetwork = SetupNetworks.judge(ssid: sample.radio.ssid, gateway: sample.gateway, internetReachable: reachable, saved: DeviceNotesStore.networks())
         }
-        if pathRevision == beforePath, sleepCount == slept { journal.observeJoin(sample, startedAt: started, probesRan: !offline) }
+        if pathRevision == beforePath, sleepCount == slept {
+            journal.observeJoin(sample, startedAt: started, probesRan: !offline)
+            if !offline, let associatedAt, sample.radio.ssid == radio?.ssid {
+                journal.observeWorkingAssociation(sample, associatedAt: associatedAt, startedAt: started)
+            }
+        }
         snapshot = sample; onSnapshot?(sample)
         localReach.observe(sample, portal: portal.record != nil)
         let onPortal = portal.record != nil

@@ -9,6 +9,9 @@ public struct WiFiJoinAttempt: Codable, Identifiable, Sendable {
     public let started: Date
     var steps: [Step] = []
     var checks: [Check] = []
+    var noticeDismissed: Bool?
+
+    public var noticeExpiresAt: Date { started.addingTimeInterval(3600) }
 
     enum Stage: String, Codable {
         case seen, scanFailed, unavailable, joining, joinFailed, joined, unconfirmed

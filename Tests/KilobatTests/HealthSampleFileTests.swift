@@ -108,6 +108,8 @@ import Testing
         let handle = try FileHandle(forWritingTo: dir.appendingPathComponent(HealthSampleFile.tail))
         try handle.seekToEnd(); try handle.write(contentsOf: Data("{\"date\":3".utf8)); try handle.close()
         #expect(HealthSampleFile.read(dir).map(\.date) == [minute(1)])
+        try HealthSampleFile.append(sample(minute(2)), directory: dir)
+        #expect(HealthSampleFile.read(dir).map(\.date) == [minute(1), minute(2)])
     }
 
     @Test func rowsInBothFilesAreNotCountedTwice() throws {

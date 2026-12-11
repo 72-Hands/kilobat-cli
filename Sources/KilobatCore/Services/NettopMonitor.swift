@@ -24,7 +24,10 @@ public final class NettopMonitor: @unchecked Sendable {
     /// columns): the connections after it belong to that process, not to the one before, so they are dropped.
     static func parse(_ line: String, into rows: inout [ProcessTraffic], orphaned: inout Bool) {
         let columns = line.split(separator: ",", omittingEmptySubsequences: false)
-        guard columns.count >= 4 else { return }
+        guard columns.count >= 4 else {
+            if !line.isEmpty && !columns[0].contains("<->") { orphaned = true }
+            return
+        }
         let counters = UInt64(columns[2]).flatMap { received in UInt64(columns[3]).map { (received, $0) } }
         if columns[0].contains("<->") {
             guard !orphaned, !rows.isEmpty, let (received, sent) = counters else { return }

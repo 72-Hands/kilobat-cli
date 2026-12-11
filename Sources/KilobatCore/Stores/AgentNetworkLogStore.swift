@@ -55,9 +55,10 @@ public struct HostLookup: Sendable {
     @ObservationIgnored public let tree: AgentProcessTree
     @ObservationIgnored private let lookup: HostLookup
     @ObservationIgnored private let file: URL?
+    @ObservationIgnored private let writer = AgentLogWriter()
     @ObservationIgnored private var live: [String: UUID] = [:]
     /// Each process's last counters, by `pid@start`: its totals and each connection's.
-    @ObservationIgnored private var previous: [String: (received: UInt64, sent: UInt64, connections: [String: (UInt64, UInt64)], at: Date)] = [:]
+    @ObservationIgnored private var previous: [String: SocketSample] = [:]
     @ObservationIgnored private var lastSample: Date?
     /// When recording began: a process started since then moved nothing Kilobat didn't see, so all its bytes count.
     @ObservationIgnored private var firstSample: Date?
@@ -68,6 +69,7 @@ public struct HostLookup: Sendable {
     @ObservationIgnored private var commandHosts: [String: Date] = [:]
     @ObservationIgnored private var argumentsRead: Set<String> = []
     @ObservationIgnored private var resolving = false
+    @ObservationIgnored private var lookupGeneration: UInt64 = 0
     @ObservationIgnored private var lastResolve = Date.distantPast
     @ObservationIgnored private var dirty = false
     /// A session, a host or a name came or went since the last save, not just byte counts.
@@ -128,6 +130,9 @@ public struct HostLookup: Sendable {
 
     /// Every session with at least one host, newest first, flagged.
     public var report: [AgentLogEntry] {
+        // A second view can hit the cache on its very first read. It still needs a subscription.
+        access(keyPath: \.sessions)
+        access(keyPath: \.pastHosts)
         let running = runningKeys
         if let cached = cachedReport, cached.version == reportVersion, cached.running == running {
             return cached.entries
@@ -138,7 +143,7 @@ public struct HostLookup: Sendable {
             if let cached = settled[session.id], cached.records == session.hosts.count,
                cached.hosts.allSatisfy({ known.contains($0.name) == $0.known }) {
                 entries.append(cached.entry); kept[session.id] = cached
-                for host in cached.hosts { known.insert(host.name) }
+                for host in cached.entry.hosts where host.contacted { known.insert(host.host.lowercased()) }
                 continue
             }
             // One session reported against the hosts known before it gives the same entry as the whole loop.
@@ -146,7 +151,7 @@ public struct HostLookup: Sendable {
             entries.append(entry)
             let names = Set(entry.hosts.map { $0.host.lowercased() })
             if let end = session.end, now.timeIntervalSince(end) >= 3_600 { kept[session.id] = (entry, session.hosts.count, names.map { ($0, known.contains($0)) }) }
-            known.formUnion(names)
+            for host in entry.hosts where host.contacted { known.insert(host.host.lowercased()) }
         }
         settled = kept
         let result = Array(entries.reversed())
@@ -163,32 +168,35 @@ public struct HostLookup: Sendable {
         // Running agents keep their sessions; only what they recorded so far goes.
         for index in sessions.indices { sessions[index].hosts = []; sessions[index].unmatchedSent = 0; sessions[index].unmatchedReceived = 0 }
         sessions.removeAll { $0.end != nil }
-        pastHosts = []; commandHosts = [:]; settled = [:]; reportVersion &+= 1
+        pastHosts = []; resetLookups(); settled = [:]; reportVersion &+= 1
         dirty = true; structureChanged = true; persist(now: Date(), force: true)
+    }
+
+    private func resetLookups() {
+        lookupGeneration &+= 1
+        names = [:]; commandHosts = [:]; reverseTried = []; forwardChecked = [:]
+        lastResolve = .distantPast
     }
 
     /// Clears a period or forgets a site (see `HistoryEraser`), and saves at once. Returns how many hosts went.
     @discardableResult public func erase(_ action: HistoryAction, now: Date = Date()) throws -> Int {
-        let removed = HistoryEraser.apply(action, to: &sessions, pastHosts: &pastHosts, now: now)
+        var updated = sessions, remembered = pastHosts
+        let removed = HistoryEraser.apply(action, to: &updated, pastHosts: &remembered, now: now)
+        if let file, !previewing {
+            let saved = AgentLogFile(recording: allowed(), updated: now, sessions: updated.filter { !$0.hosts.isEmpty || $0.end == nil }, pastHosts: remembered.sorted())
+            // Finish earlier saves before committing the deletion to the visible log.
+            try writer.flush(saved, to: file, force: true)
+        }
+        sessions = updated; pastHosts = remembered
         // The name a forgotten host's address had goes too, so a later connection there isn't named from it.
         switch action {
         case .forget(let match):
+            lookupGeneration &+= 1
             names = names.filter { !match.matches($0.value.host) && !match.matches($0.key) }
             commandHosts = commandHosts.filter { !match.matches($0.key) }
-        case .clear(.all): names = [:]; commandHosts = [:]
-        case .clear: break
+        case .clear: resetLookups()
         }
-        settled = [:]; reportVersion &+= 1
-        dirty = true
-        if let file, !previewing {
-            let saved = AgentLogFile(recording: allowed(), updated: now, sessions: sessions.filter { !$0.hosts.isEmpty || $0.end == nil }, pastHosts: pastHosts.sorted())
-            // Through the writer, after any save already waiting there: written directly, an older save could land
-            // later and put the forgotten hosts back.
-            try Self.writer.sync {
-                try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try saved.data().write(to: file, options: .atomic)
-            }
-        }
+        settled = [:]; hostIndex = [:]; reportVersion &+= 1
         dirty = false; structureChanged = false; lastPersist = now
         return removed
     }
@@ -219,7 +227,7 @@ public struct HostLookup: Sendable {
             let session = AgentNetworkSession(key: root.key, agent: root.agent, pid: root.pid, start: root.start ?? now, cwd: root.cwd, executable: root.path, hostApp: root.hostApp)
             sessions.append(session); live[root.key] = session.id; structureChanged = true; reportVersion &+= 1
         }
-        var seen: [String: (received: UInt64, sent: UInt64, connections: [String: (UInt64, UInt64)], at: Date)] = [:]
+        var seen: [String: SocketSample] = [:]
         if !live.isEmpty {
             var index: [UUID: Int] = [:]
             index.reserveCapacity(live.count)
@@ -234,12 +242,8 @@ public struct HostLookup: Sendable {
                 if !member.process.hasPrefix(process.process) { member.process = process.process }
                 let key = AgentProcessTree.key(process.pid, member.start)
                 let before = previous[key]
-                var connections: [String: (UInt64, UInt64)] = [:]
-                for connection in process.connections {
-                    let old = connections[connection.id] ?? (0, 0)
-                    connections[connection.id] = (old.0 + connection.received, old.1 + connection.sent)
-                }
-                seen[key] = (process.received, process.sent, connections, now)
+                let current = SocketSample(process, at: now)
+                seen[key] = current
                 // Seen first now: everything counts if it started after recording began (or is already gone), else this sets its baseline.
                 // Not "after the last sample": nettop reports a new socket a sample late, so a process can start just before one.
                 let fresh = before == nil
@@ -248,22 +252,14 @@ public struct HostLookup: Sendable {
                 if Self.fetchers.contains(member.process), argumentsRead.insert(key).inserted, let arguments = tree.arguments(process.pid) {
                     for host in AgentHostRules.hosts(inArguments: arguments) { commandHosts[host] = now }
                 }
-                let totalReceived = before.map { process.received >= $0.received ? process.received - $0.received : process.received } ?? process.received
-                let totalSent = before.map { process.sent >= $0.sent ? process.sent - $0.sent : process.sent } ?? process.sent
-                var matchedReceived: UInt64 = 0, matchedSent: UInt64 = 0
-                for (id, bytes) in connections {
-                    let old = before?.connections[id]
-                    let isNew = old == nil
-                    let received = old.map { bytes.0 >= $0.0 ? bytes.0 - $0.0 : bytes.0 } ?? bytes.0
-                    let sent = old.map { bytes.1 >= $0.1 ? bytes.1 - $0.1 : bytes.1 } ?? bytes.1
-                    matchedReceived += received; matchedSent += sent
-                    guard let endpoint = Self.endpoint(id), isNew || received + sent > 0 else { continue }
-                    record(endpoint, process: member.process, received: received, sent: sent, opened: isNew, at: now, in: position, filterNames: names)
+                let remaining = current.changes(since: before) { id, delta, opened in
+                    guard let endpoint = Self.endpoint(id) else { return }
+                    record(endpoint, process: member.process, received: delta.received, sent: delta.sent, opened: opened,
+                           at: now, in: position, filterNames: names)
                 }
                 // Only when something moved: writing even a zero tells every view showing the log to redraw.
-                if totalReceived > matchedReceived { sampleSessions[position].unmatchedReceived += totalReceived - matchedReceived; reportVersion &+= 1 }
-                if totalSent > matchedSent { sampleSessions[position].unmatchedSent += totalSent - matchedSent; reportVersion &+= 1 }
-                if totalReceived + totalSent > 0 { dirty = true }
+                if remaining.received > 0 { sampleSessions[position].unmatchedReceived += remaining.received; reportVersion &+= 1; dirty = true }
+                if remaining.sent > 0 { sampleSessions[position].unmatchedSent += remaining.sent; reportVersion &+= 1; dirty = true }
             }
         }
         // A process keeps its counters while it runs, even through samples without it, so it is never counted again from scratch.
@@ -327,7 +323,7 @@ public struct HostLookup: Sendable {
         var port = ""
         if let colon = event.endpoint.lastIndex(of: ":"), event.endpoint[event.endpoint.index(after: colon)...].allSatisfy(\.isNumber) { port = String(event.endpoint[event.endpoint.index(after: colon)...]) }
         let address = HostName.isAddress(detail.host) ? detail.host : ""
-        let key = process + "|" + (address.isEmpty ? detail.host : address) + "|" + port + "|TCP"
+        let key = process + "|" + (address.isEmpty ? detail.host : address) + "|" + port + "|TCP|blocked"
         if let at = sessions[position].hosts.firstIndex(where: { $0.key == key }) {
             sessions[position].hosts[at].connections += 1; sessions[position].hosts[at].last = event.date
             sessions[position].hosts[at].blocked = detail.kind.rawValue; sessions[position].hosts[at].blockedBy = detail.list
@@ -374,7 +370,7 @@ public struct HostLookup: Sendable {
     /// Names for addresses that have none: well-known hosts and hosts in the agents' commands resolved on this Mac (their
     /// addresses then carry the name), and reverse DNS for the rest. At most every half minute, one pass at a time.
     private func resolveIfNeeded(now: Date) {
-        guard !resolving, now.timeIntervalSince(lastResolve) >= 30 else { return }
+        guard !resolving, now < lastResolve || now.timeIntervalSince(lastResolve) >= 30 else { return }
         let unnamed = Set(sessions.filter { $0.end == nil || now.timeIntervalSince($0.end ?? now) < 3_600 }.flatMap(\.hosts).filter { $0.host == nil || $0.nameSource == "reverse" }.map(\.address))
         guard !unnamed.isEmpty else { return }
         resolving = true; lastResolve = now
@@ -384,8 +380,9 @@ public struct HostLookup: Sendable {
         forwardChecked = forwardChecked.filter { commandHosts[$0.key] != nil || AgentHostRules.wellKnown.contains($0.key) }
         let candidates = hosts.filter { forwardChecked[$0].map { now.timeIntervalSince($0) >= 600 } ?? true }
         let tryReverse = unnamed.subtracting(reverseTried)
-        let lookup = lookup
+        let lookup = lookup, generation = lookupGeneration
         Task { [weak self] in
+            defer { self?.resolving = false }
             // All at once: forward answers usually come from the cache; a reverse lookup with no answer can take seconds.
             let found = await withTaskGroup(of: (String, [String]).self) { group in
                 for host in candidates { group.addTask { (host, await lookup.forward(host)) } }
@@ -393,15 +390,17 @@ public struct HostLookup: Sendable {
                 for await (host, addresses) in group { for address in addresses where forward[address] == nil { forward[address] = host } }
                 return forward
             }
+            guard self?.lookupGeneration == generation else { return }
             self?.resolved(forward: found, reverse: [:], checked: candidates, tried: [], now: now)
+            let batch = Set(tryReverse.subtracting(found.keys).prefix(64))
             let reverse = await withTaskGroup(of: (String, String?).self) { group in
-                for address in tryReverse.subtracting(found.keys).prefix(64) { group.addTask { (address, await lookup.reverse(address)) } }
+                for address in batch { group.addTask { (address, await lookup.reverse(address)) } }
                 var names: [String: String] = [:]
                 for await (address, name) in group { if let name { names[address] = name } }
                 return names
             }
-            self?.resolved(forward: [:], reverse: reverse, checked: [], tried: tryReverse, now: now)
-            self?.resolving = false
+            guard self?.lookupGeneration == generation else { return }
+            self?.resolved(forward: [:], reverse: reverse, checked: [], tried: batch, now: now)
         }
     }
 
@@ -424,34 +423,38 @@ public struct HostLookup: Sendable {
         let cutoff = now.addingTimeInterval(-AgentNetworkLog.retention)
         let old = sessions.filter { ($0.end ?? now) < cutoff }
         guard !old.isEmpty || sessions.count > Self.maxSessions else { return }
-        let gone = old + (sessions.count - old.count > Self.maxSessions ? Array(sessions.filter { ($0.end ?? now) >= cutoff }.sorted { $0.start < $1.start }.prefix(sessions.count - old.count - Self.maxSessions)) : [])
+        let excess = max(0, sessions.count - old.count - Self.maxSessions)
+        let gone = old + (excess > 0 ? Array(sessions.filter { ($0.end ?? .distantPast) >= cutoff }
+            .sorted { $0.start < $1.start }.prefix(excess)) : [])
+        guard !gone.isEmpty else { return }
         let ids = Set(gone.map(\.id))
-        for summary in AgentNetworkLog.report(gone).flatMap(\.hosts) where pastHosts.count < 10_000 { pastHosts.insert(summary.host.lowercased()) }
+        // A blocked attempt or reverse DNS label must not become a known destination as it ages out.
+        if pastHosts.count < 10_000 {
+            for host in Self.knownHosts(gone, pastHosts: []) where pastHosts.count < 10_000 { pastHosts.insert(host) }
+        }
         sessions.removeAll { ids.contains($0.id) && $0.end != nil }
         dirty = true; structureChanged = true; reportVersion &+= 1
     }
 
-    /// Within ten seconds of a new session, host or name, so `kilobat agent-log` sees a running session; byte counts
-    /// alone once a minute, since each save encodes the whole month.
+    /// Within ten seconds of a new session, host or name; byte counts alone once a minute.
     public func persist(now: Date = Date(), force: Bool = false) {
-        guard let file, dirty, !previewing, force || now.timeIntervalSince(lastPersist) >= (structureChanged ? 10 : 60) else { return }
+        guard let file, !previewing, force || (dirty && (now < lastPersist || now.timeIntervalSince(lastPersist) >= (structureChanged ? 10 : 60))) else { return }
+        let hasChanges = dirty
         dirty = false; structureChanged = false; lastPersist = now
         let saved = AgentLogFile(recording: allowed(), updated: now, sessions: sessions.filter { !$0.hosts.isEmpty || $0.end == nil }, pastHosts: pastHosts.sorted())
-        // Encoding a long log takes real time, so it's done off the main thread, in order. A forced save finishes first.
-        let write: @Sendable () -> Void = {
-            try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? saved.data().write(to: file, options: [.atomic])
+        if force {
+            do { try writer.flush(saved, to: file, force: hasChanges) }
+            catch { dirty = true; structureChanged = true }
+        } else {
+            writer.enqueue(saved, to: file) { [weak self] in
+                Task { @MainActor [weak self] in self?.dirty = true; self?.structureChanged = true }
+            }
         }
-        if force { Self.writer.sync(execute: write) } else { Self.writer.async(execute: write) }
     }
-    public func shutdown() {
-        persist(force: true)
-        Self.writer.sync {}
-    }
+    public func shutdown() { persist(force: true) }
 
-    private nonisolated static let writer = DispatchQueue(label: "co.seifi.kilobat.agent-log-write", qos: .utility)
     /// Returns once every save queued so far has been written (for tests).
-    func waitForWrites() { Self.writer.sync {} }
+    func waitForWrites() { writer.wait() }
     @ObservationIgnored private var hostIndex: [UUID: [String: Int]] = [:]
 
     #if DEBUG

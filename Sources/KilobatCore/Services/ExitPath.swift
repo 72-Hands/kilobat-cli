@@ -37,7 +37,7 @@ public struct ExitPath: Codable, Sendable, Equatable {
     public var port: String?
     /// The default IPv6 route, when one exists.
     public var ipv6Interface: String?
-    /// Addressed physical interfaces, including secondary USB and Bluetooth links.
+    /// Routed physical interfaces and other ports with an assigned address, including USB and Bluetooth.
     public var connectedPorts: [String: String]?
 
     public static func connectionSymbol(port: String?, tunnel: Bool = false) -> String? {
@@ -216,11 +216,13 @@ public struct ExitPath: Codable, Sendable, Equatable {
             let names = hardwarePorts(await hardware)
             if !path.tunnel, let interface = path.interface { path.port = names[interface] }
             if let store = SCDynamicStoreCreate(nil, "Kilobat connection overview" as CFString, nil, nil) {
+                let routed = Set([path.interface, path.ipv6Interface].compactMap { $0 })
                 path.connectedPorts = names.filter { device, _ in
-                    ["IPv4", "IPv6"].contains { family in
+                    routed.contains(device) || ["IPv4", "IPv6"].contains { family in
                         let key = "State:/Network/Interface/\(device)/\(family)" as CFString
                         let state = SCDynamicStoreCopyValue(store, key) as? [String: Any]
-                        return !(state?["Addresses"] as? [String] ?? []).isEmpty
+                        let addresses = state?["Addresses"] as? [String] ?? []
+                        return addresses.contains { !TrafficRoute.isLinkLocalOrLoopback($0) }
                     }
                 }
             }

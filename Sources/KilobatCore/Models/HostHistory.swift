@@ -1,4 +1,13 @@
 import Foundation
+import Darwin
+
+/// The histories are single files. Never recurse into a directory at a history path.
+func removeHistoryFile(_ url: URL) throws {
+    if unlink(url.path) != 0 {
+        let code = errno
+        if code != ENOENT { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+    }
+}
 
 // Clear and "Forget this site" for every history Kilobat keeps that names hosts: Blocked attempts (filter-events.json),
 // the agent network log (agent-network-log.json), the destinations of agent runs (sessions.json), Protection's
