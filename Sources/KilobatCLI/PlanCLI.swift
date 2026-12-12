@@ -29,26 +29,26 @@ import KilobatCore
             days = value
         }
         let output = summaries(days: days)
-        if args.contains("--json") { print(String(decoding: try DiagnosticsCLI.encode(output), as: UTF8.self)); return }
+        if args.contains("--json") { CLIOutput.json(try DiagnosticsCLI.encode(output)); return }
         if output.networks.isEmpty {
-            print("No plan to compare with yet. Set your plan's download speed for this network in Kilobat (under a speed test result, or Settings › Checks › Plan speed), or with kilobat settings plan-mbps 500, then run a few speed tests.")
+            CLIOutput.text("No plan to compare with yet. Set your plan's download speed for this network in Kilobat (under a speed test result, or Settings › Checks › Plan speed), or with kilobat settings plan-mbps 500, then run a few speed tests.")
         }
         for (index, entry) in output.networks.enumerated() {
             let summary = entry.summary
-            if index > 0 { print("") }
-            print("\(entry.network) \(Terminal.dot) plan \(PlanSummary.mbps(entry.planMbps))" + (entry.planSource == "default" ? " (the plan from settings plan-mbps)" : ""))
-            print("  \(entry.headline)")
-            print("  \(entry.sentence)")
+            if index > 0 { CLIOutput.text("") }
+            CLIOutput.text("\(entry.network) · plan \(PlanSummary.mbps(entry.planMbps))" + (entry.planSource == "default" ? " (the plan from settings plan-mbps)" : ""))
+            CLIOutput.text("  \(entry.headline)")
+            CLIOutput.text("  \(entry.sentence)")
             var detail = ["upload \(PlanSummary.mbps(summary.uploadMedianMbps))"]
             if let peak = summary.peakMedianMbps { detail.append("evenings \(PlanSummary.mbps(peak)) (\(summary.peakChecks))") }
             if let rest = summary.offPeakMedianMbps { detail.append("rest of the day \(PlanSummary.mbps(rest)) (\(summary.offPeakChecks))") }
             detail.append("under half the plan \(PlanSummary.percent(summary.underHalfPercent))")
             detail.append("range \(PlanSummary.mbps(summary.slowestMbps))–\(PlanSummary.mbps(summary.fastestMbps))")
-            print("  " + detail.joined(separator: " \(Terminal.dot) "))
-            if !summary.scheduledOnly { print("  Counts the tests you ran: fewer than \(PlanSummary.enoughScheduled) scheduled checks so far.") }
+            CLIOutput.text("  " + detail.joined(separator: " · "))
+            if !summary.scheduledOnly { CLIOutput.text("  Counts the tests you ran: fewer than \(PlanSummary.enoughScheduled) scheduled checks so far.") }
         }
         if !output.planCheck {
-            print("\nScheduled plan checks are off. Turn on Settings › Checks › Plan check in Kilobat (Pro), or run kilobat settings plan-check on.")
+            CLIOutput.text("\nScheduled plan checks are off. Turn on Settings › Checks › Plan check in Kilobat (Pro), or run kilobat settings plan-check on.")
         }
     }
 

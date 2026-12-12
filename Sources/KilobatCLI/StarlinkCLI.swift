@@ -15,7 +15,7 @@ import KilobatCore
         }
         let reading = await read(hours: hours)
         if args.contains("--json") { try WiFiCLI.printObject(json(reading, hours: hours)); return }
-        print(text(reading, hours: hours))
+        CLIOutput.text(text(reading, hours: hours))
     }
 
     struct Reading {
@@ -92,16 +92,16 @@ import KilobatCore
         func ms(_ value: Double?) -> String { value.map { String(format: "%.0f ms", $0) } ?? "—" }
         func mbps(_ bps: Double?) -> String { bps.map { String(format: $0 < 10e6 ? "%.1f Mbps" : "%.0f Mbps", $0 / 1e6) } ?? "—" }
         let state = status.online ? Terminal.success(status.stateTitle) : Terminal.failure(status.stateTitle)
-        var head = "Starlink \(Terminal.dot) \(state)"
-        if let software = status.software { head += " \(Terminal.dot) software \(software)" }
-        if let uptime = status.uptimeSeconds, uptime.isFinite, uptime >= 0 { head += " \(Terminal.dot) up \(Duration.seconds(min(uptime, 1e9)).formatted(.units(allowed: [.days, .hours, .minutes], width: .abbreviated, maximumUnitCount: 2)))" }
+        var head = "Starlink · \(state)"
+        if let software = status.software { head += " · software \(software)" }
+        if let uptime = status.uptimeSeconds, uptime.isFinite, uptime >= 0 { head += " · up \(Duration.seconds(min(uptime, 1e9)).formatted(.units(allowed: [.days, .hours, .minutes], width: .abbreviated, maximumUnitCount: 2)))" }
         var lines = [head]
-        lines.append(pad("Ground station") + "\(ms(status.popLatencyMs)) \(Terminal.dot) drop \(String(format: "%.1f%%", (status.popDropRate ?? 0) * 100))")
+        lines.append(pad("Ground station") + "\(ms(status.popLatencyMs)) · drop \(String(format: "%.1f%%", (status.popDropRate ?? 0) * 100))")
         lines.append(pad("Live") + "↓ \(mbps(status.downlinkBps))  ↑ \(mbps(status.uplinkBps))  (every device on the dish)")
         if let fraction = status.fractionObstructed {
             var line = pad("Obstructed") + String(format: "%.1f%% of the time", fraction * 100)
             if let valid = status.obstructionValidSeconds, valid.isFinite, valid > 0 { line += " over \(Duration.seconds(min(valid, 1e9)).formatted(.units(allowed: [.days, .hours, .minutes], width: .abbreviated, maximumUnitCount: 1)))" }
-            line += status.currentlyObstructed == true ? " \(Terminal.dot) " + Terminal.failure("blocked now") : " \(Terminal.dot) clear now"
+            line += status.currentlyObstructed == true ? " · " + Terminal.failure("blocked now") : " · clear now"
             lines.append(line)
         }
         if let every = status.obstructionIntervalSeconds, let duration = status.obstructionDurationSeconds {
@@ -109,7 +109,7 @@ import KilobatCore
         }
         if status.alerts.isEmpty { lines.append(pad("Alerts") + "none") }
         for (index, alert) in status.alerts.enumerated() {
-            lines.append(pad(index == 0 ? "Alerts" : "") + (alert.severity == .problem ? Terminal.failure(alert.title) : alert.title) + Terminal.dim(" \(Terminal.dot) " + alert.advice))
+            lines.append(pad(index == 0 ? "Alerts" : "") + (alert.severity == .problem ? Terminal.failure(alert.title) : alert.title) + Terminal.dim(" · " + alert.advice))
         }
         if let map = reading.map {
             lines += ["", "Sky map" + Terminal.dim(map.earthFrame ? " (north up)" : " (as the dish faces)")] + sky(map)
@@ -130,7 +130,7 @@ import KilobatCore
     static func outageLines(_ outages: [StarlinkOutage], hours: Int) -> [String] {
         let evidence = StarlinkEvidence.make(outages: outages, status: nil, since: Date().addingTimeInterval(-Double(hours) * 3600))
         let totals = [(StarlinkOutage.Side.setup, evidence.setupSeconds), (.network, evidence.networkSeconds), (.dish, evidence.dishSeconds)]
-            .map { "\($0.0.title) \(length($0.1))" }.joined(separator: " \(Terminal.dot) ")
+            .map { "\($0.0.title) \(length($0.1))" }.joined(separator: " · ")
         return ["  " + totals] + outages.suffix(12).reversed().map { outage in
             "  \(outage.start.formatted(.dateTime.weekday(.abbreviated).hour().minute().second()))  \(length(outage.seconds).padding(toLength: 8, withPad: " ", startingAt: 0)) \(outage.cause.title) " + Terminal.dim("(\(outage.side.title))")
         }
@@ -157,7 +157,7 @@ import KilobatCore
                         if value >= 0 { seen = true; worst = min(worst, value) }
                     }
                 }
-                line += !seen ? Terminal.muted(Terminal.dot) : worst < 0.5 ? Terminal.failure("█") : Terminal.live
+                line += !seen ? Terminal.dim("·") : worst < 0.5 ? Terminal.failure("█") : Terminal.live
             }
             if row == 0, map.earthFrame { line += Terminal.dim("  N ↑") }
             lines.append(line)

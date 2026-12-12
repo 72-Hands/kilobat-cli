@@ -308,8 +308,15 @@ public struct LeakTest: Codable, Sendable, Equatable {
 
     /// Two public STUN servers, the second asked when the first doesn't answer (Google's drops some requests).
     public static let stunServers: [(host: String, port: UInt16)] = [("stun.l.google.com", 19302), ("stun.cloudflare.com", 3478)]
-    static func stunAny(interface: String? = nil) -> String? {
-        stunServers.lazy.compactMap { stun(host: $0.host, port: $0.port, interface: interface) }.first
+    static func stunAny(
+        interface: String? = nil,
+        send: (String, UInt16, String?) -> String? = { stun(host: $0, port: $1, interface: $2) }
+    ) -> String? {
+        // Reading the first element of a lazy compactMap can evaluate the same probe twice.
+        for server in stunServers {
+            if let mapped = send(server.host, server.port, interface) { return mapped }
+        }
+        return nil
     }
 
     /// The Wi-Fi or Ethernet interface with an IPv4 address that isn't link-local: what the VPN runs over.

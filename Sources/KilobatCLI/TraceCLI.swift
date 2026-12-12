@@ -12,7 +12,7 @@ import os
     private static let interrupted = OSAllocatedUnfairLock(initialState: false)
 
     /// "5s", "15m", "2h" or plain seconds.
-    static func seconds(_ text: String) -> Double? {
+    nonisolated static func seconds(_ text: String) -> Double? {
         let lower = text.lowercased()
         let units: [(String, Double)] = [("ms", 0.001), ("s", 1), ("m", 60), ("h", 3600)]
         for (suffix, scale) in units where lower.hasSuffix(suffix) {
@@ -37,7 +37,7 @@ import os
 
     static func json<T: Encodable>(_ value: T) throws {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]; encoder.dateEncodingStrategy = .iso8601
-        print(String(decoding: try encoder.encode(value), as: UTF8.self))
+        CLIOutput.json(try encoder.encode(value))
     }
 
     /// A watch and what it shows, as `--json` prints it and MCP returns it.
@@ -78,14 +78,14 @@ import os
             rounds = count
         }
         if rounds == 1 && !args.contains("--json") {
-            let result = try await ExpertTools.route(to: host, options: options); journal.saveRoute(host: host, output: result); print(result); return
+            let result = try await ExpertTools.route(to: host, options: options); journal.saveRoute(host: host, output: result); CLIOutput.text(result); return
         }
         try await ExpertTools.routeRounds(to: host, rounds: rounds, options: options) { output in
             journal.saveRoute(host: host, output: output)
-            FileHandle.standardError.write(Data("Trace \(journal.routes.filter { $0.host == host }.count) saved.\n".utf8))
+            CLIOutput.diagnostic("Trace \(journal.routes.filter { $0.host == host }.count) saved.")
         }
         let history = RouteHistory(host: host, routes: journal.routes, watches: journal.watches)
-        if args.contains("--json") { try json(history) } else { print(history.text) }
+        if args.contains("--json") { try json(history) } else { CLIOutput.text(history.text) }
     }
 
     static func watch(host: String, args: [String], options: TraceOptions, journal: SurveyJournal) async throws {
@@ -113,6 +113,16 @@ import os
         let watch = try await ExpertTools.watchRoute(host: host, options: options, interval: interval, duration: duration,
                                                      stop: { interrupted.withLock { $0 } ? .stopped : nil }) { watch in
             guard let round = watch.rounds.last, watch.running else { return }
+            if CLIOutput.streaming {
+                struct Sample: Encodable {
+                    let event: String
+                    let id: UUID
+                    let host: String
+                    let date: Date
+                    let hops: [Double?]
+                }
+                try? json(Sample(event: "round", id: watch.id, host: host, date: watch.date(round), hops: round.ms))
+            }
             let time = watch.date(round).formatted(date: .omitted, time: .standard)
             let destination = watch.destinationMs(round).map { "destination \(Int($0.rounded())) ms" } ?? (watch.destinationAnswers ? "destination: no reply" : "destination hasn't answered")
             log.write(Data("\(time)  \(round.ms.count) hops  \(destination)\n".utf8))
@@ -124,10 +134,11 @@ import os
         }
         journal.saveWatch(watch)
         if let line = watch.endLine { log.write(Data("\(line) after \(watch.rounds.count) rounds. Saved; see kilobat route-history --watch \(watch.id.uuidString.prefix(8)).\n".utf8)) }
-        if watch.end == .failed { throw CLIError("traceroute got no answer from \(host). Check the name, or try --protocol icmp.") }
-        if args.contains("--csv") { print(watch.csv, terminator: ""); return }
+        if watch.end == .stopped && CLIOutput.machine { throw CLIError("Cancelled. The rounds were saved.", status: .cancelled) }
+        if watch.end == .failed { throw CLIError("traceroute got no answer from \(host). Check the name, or try --protocol icmp.", status: .unavailable) }
+        if args.contains("--csv") { CLIOutput.text(watch.csv, terminator: ""); return }
         if args.contains("--json") { try json(WatchReport(watch)); return }
-        print(text(watch))
+        CLIOutput.text(text(watch))
     }
 
     /// The watch's table, its destination line and where the route changed.
@@ -157,11 +168,11 @@ import os
         if args.contains("--watches") {
             try KilobatCLI.allow(args, ["--watches", "--json"])
             let rows = journal.watches.reversed().map(WatchReport.init)
-            if args.contains("--json") || !Terminal.interactive { try json(rows.map(\.watch)); return true }
-            if rows.isEmpty { print("No watched routes yet. Run kilobat trace <host> --watch."); return true }
+            if args.contains("--json") || (CLIOutput.active?.format == .legacy && !Terminal.interactive) { try json(rows.map(\.watch)); return true }
+            if rows.isEmpty { CLIOutput.text("No watched routes yet. Run kilobat trace <host> --watch."); return true }
             for row in rows {
                 let summary = row.watch
-                print("\(summary.id.uuidString.prefix(8))  \(summary.started.formatted(date: .abbreviated, time: .shortened))  \(summary.label ?? summary.host)  \(summary.rounds) rounds  \(summary.end ?? "running")")
+                CLIOutput.text("\(summary.id.uuidString.prefix(8))  \(summary.started.formatted(date: .abbreviated, time: .shortened))  \(summary.label ?? summary.host)  \(summary.rounds) rounds  \(summary.end ?? "running")")
             }
             return true
         }
@@ -172,9 +183,9 @@ import os
         guard matches.count == 1, let watch = matches.first else {
             throw CLIError(matches.isEmpty ? "No watched route \(id). List them with kilobat route-history --watches." : "\(id) matches several watches; give more of the id.")
         }
-        if args.contains("--csv") { print(watch.csv, terminator: "") }
+        if args.contains("--csv") { CLIOutput.text(watch.csv, terminator: "") }
         else if args.contains("--json") { try json(WatchReport(watch)) }
-        else { print(text(watch)) }
+        else { CLIOutput.text(text(watch)) }
         return true
     }
 }

@@ -35,20 +35,20 @@ import KilobatCore
         let network = currentNetwork(store, app: app)
         if args.count == 1 {
             let budget = budgetJSON(store, app: app)
-            guard budget["mode"] as? String != NetworkBudgetMode.off.rawValue else { print("Budget: off"); return }
+            guard budget["mode"] as? String != NetworkBudgetMode.off.rawValue else { CLIOutput.text("Budget: off"); return }
             let used = (budget["usedBytes"] as? UInt64) ?? 0
-            print("Budget: \(store.preferences.limitGB.formatted()) GB \(Terminal.dot) \(store.budgetCycle.summary())")
-            if network != nil { print("  " + store.budgetCycle.progress(used: used, limitGB: store.preferences.limitGB)) }
-            print("  Alerts: " + (store.budgetCycle.thresholds.isEmpty ? "none" : store.budgetCycle.thresholds.map { "\($0)%" }.joined(separator: ", ")))
-            print(Terminal.dim("  Usage is sampled, so the cap is approximate. Blocking needs the app's network filter."))
+            CLIOutput.text("Budget: \(store.preferences.limitGB.formatted()) GB · \(store.budgetCycle.summary())")
+            if network != nil { CLIOutput.text("  " + store.budgetCycle.progress(used: used, limitGB: store.preferences.limitGB)) }
+            CLIOutput.text("  Alerts: " + (store.budgetCycle.thresholds.isEmpty ? "none" : store.budgetCycle.thresholds.map { "\($0)%" }.joined(separator: ", ")))
+            CLIOutput.text(Terminal.dim("  Usage is sampled, so the cap is approximate. Blocking needs the app's network filter."))
             return
         }
         try applyBudget(store, gb: gb, cycle: cycle, resetDay: resetDay, alerts: alerts, network: network, mode: mode)
         let selected = network.map { store.preferences.budgetMode(for: $0) } ?? .off
-        guard selected != .off else { print("\(Terminal.done) Budget: off"); return }
+        guard selected != .off else { CLIOutput.text("\(Terminal.done) Budget: off"); return }
         let thresholds = store.budgetCycle.thresholds
-        print("\(Terminal.done) Budget: \(store.preferences.limitGB.formatted()) GB \(Terminal.dot) \(store.budgetCycle.summary()) \(Terminal.dot) alerts \(thresholds.isEmpty ? "off" : "at " + thresholds.map { "\($0)%" }.joined(separator: ", "))")
-        print("  Mode: \(selected.title).")
+        CLIOutput.text("\(Terminal.done) Budget: \(store.preferences.limitGB.formatted()) GB · \(store.budgetCycle.summary()) · alerts \(thresholds.isEmpty ? "off" : "at " + thresholds.map { "\($0)%" }.joined(separator: ", "))")
+        CLIOutput.text("  Mode: \(selected.title).")
     }
 
     /// Shared by `limit` and the set_budget MCP tool. `network` also records the budget for that network,
@@ -103,28 +103,28 @@ import KilobatCore
             guard values.isEmpty, flags.isSubset(of: ["--list", "--json"]) else { throw CLIError("Use quota --list [--json].") }
             let quotas = quotasJSON(store, app: app)
             if flags.contains("--json") {
-                print(String(decoding: try JSONSerialization.data(withJSONObject: ["network": network as Any? ?? NSNull(), "quotas": quotas] as [String: Any], options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
+                CLIOutput.json(try JSONSerialization.data(withJSONObject: ["network": network as Any? ?? NSNull(), "quotas": quotas] as [String: Any], options: [.sortedKeys, .withoutEscapingSlashes]))
                 return
             }
-            if quotas.isEmpty { print("No app quotas. Set one with kilobat quota <bundle-id> <GB>."); return }
+            if quotas.isEmpty { CLIOutput.text("No app quotas. Set one with kilobat quota <bundle-id> <GB>."); return }
             for quota in quotas {
                 let used = TrafficFormat.bytes(quota["usedBytes"] as? UInt64 ?? 0), limit = TrafficFormat.bytes(quota["limitBytes"] as? UInt64 ?? 0)
                 let scope = quota["network"] is NSNull ? "every network" : (quota["network"] as? String) == network ? "this network" : "another network"
-                print("\((quota["reached"] as? Bool) == true ? Terminal.failed : Terminal.pending) \(KilobatCLI.pad(quota["name"] as? String ?? "", 24))\(used) of \(limit)\((quota["uploadOnly"] as? Bool) == true ? " uploaded" : "") \(Terminal.dot) \(scope)")
+                CLIOutput.text("\((quota["reached"] as? Bool) == true ? Terminal.failed : Terminal.pending) \(KilobatCLI.pad(quota["name"] as? String ?? "", 24))\(used) of \(limit)\((quota["uploadOnly"] as? Bool) == true ? " uploaded" : "") · \(scope)")
             }
-            print(Terminal.dim("  Usage is sampled, so quotas are approximate. Blocking needs the app's network filter."))
+            CLIOutput.text(Terminal.dim("  Usage is sampled, so quotas are approximate. Blocking needs the app's network filter."))
             return
         }
         guard let id = values.first else { throw CLIError("Use quota <bundle-id> <GB> [--upload] [--all-networks], quota <bundle-id> --remove or quota --list.") }
         if flags.contains("--remove") {
             guard values.count == 1, flags == ["--remove"] else { throw CLIError("Use quota <bundle-id> --remove.") }
-            print(removeQuota(id, store: store) ? "\(Terminal.done) Removed the quota for \(id)." : "No quota for \(id).")
+            CLIOutput.text(removeQuota(id, store: store) ? "\(Terminal.done) Removed the quota for \(id)." : "No quota for \(id).")
             return
         }
         guard values.count == 2, let gb = Double(values[1]) else { throw CLIError("Use quota <bundle-id> <GB> [--upload] [--all-networks].") }
         let quota = try setQuota(id, gb: gb, uploadOnly: flags.contains("--upload"), everyNetwork: flags.contains("--all-networks"), network: network, store: store)
-        print("\(Terminal.done) \(quota.name) may use \(TrafficFormat.bytes(quota.bytes))\(quota.uploadOnly ? " of uploads" : "") \(quota.network == nil ? "on every network" : "on this network") \(Terminal.dot) " + quota.resolvedCycle(budget: budget(for: quota, store: store, network: network)).resets() + ".")
-        print(quota.blocks ? "  With the app's network filter on, its new connections stop once it's used up. Usage is sampled, so it's approximate."
+        CLIOutput.text("\(Terminal.done) \(quota.name) may use \(TrafficFormat.bytes(quota.bytes))\(quota.uploadOnly ? " of uploads" : "") \(quota.network == nil ? "on every network" : "on this network") · " + quota.resolvedCycle(budget: budget(for: quota, store: store, network: network)).resets() + ".")
+        CLIOutput.text(quota.blocks ? "  With the app's network filter on, its new connections stop once it's used up. Usage is sampled, so it's approximate."
                            : "  Kilobat notifies you as it's used up; it doesn't block. Usage is sampled, so it's approximate.")
     }
 

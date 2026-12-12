@@ -8,8 +8,8 @@ import KilobatCore
     static func run(_ args: [String]) async throws {
         guard case .report(let json) = try SmartHomeCommand.parse(args) else { return }
         let report = await self.report()
-        if json { print(String(decoding: try DiagnosticsCLI.encode(report), as: UTF8.self)); return }
-        print(text(report))
+        if json { CLIOutput.json(try DiagnosticsCLI.encode(report)); return }
+        CLIOutput.text(text(report))
     }
 
     /// The Wi-Fi name and scan come from the running app when macOS hides them from the CLI.
@@ -25,19 +25,19 @@ import KilobatCore
     }
 
     static func text(_ report: SmartHomeReport) -> String {
-        var lines = ["Smart home \(Terminal.dot) \(report.headline)"]
+        var lines = ["Smart home · \(report.headline)"]
         if !report.threadNetworks.isEmpty || !report.idleBorderRouters.isEmpty {
             lines.append("Thread")
             for network in report.threadNetworks {
                 let count = network.borderRouters.count
-                lines.append("  \(network.name ?? "Unnamed network") \(Terminal.dot) \(count) border router\(count == 1 ? "" : "s") \(Terminal.dot) \(network.makers.joined(separator: ", "))"
-                             + (network.credentialSharing ? " \(Terminal.dot) Thread 1.4 credential sharing" : ""))
+                lines.append("  \(network.name ?? "Unnamed network") · \(count) border router\(count == 1 ? "" : "s") · \(network.makers.joined(separator: ", "))"
+                             + (network.credentialSharing ? " · Thread 1.4 credential sharing" : ""))
                 for router in network.borderRouters {
                     let details = [router.maker, router.threadVersion.map { "Thread \($0)" }, router.state.map { $0.role.rawValue }].compactMap { $0 }
-                    lines.append("    \(KilobatCLI.pad(router.label, 34))\(details.joined(separator: " \(Terminal.dot) "))")
+                    lines.append("    \(KilobatCLI.pad(router.label, 34))\(details.joined(separator: " · "))")
                 }
             }
-            for router in report.idleBorderRouters { lines.append("  \(router.label) \(Terminal.dot) \(router.maker) \(Terminal.dot) not on a Thread network now") }
+            for router in report.idleBorderRouters { lines.append("  \(router.label) · \(router.maker) · not on a Thread network now") }
         }
         let matter = report.matter
         if matter.devices > 0 || !matter.commissionable.isEmpty {

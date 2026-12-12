@@ -10,7 +10,7 @@ import KilobatCore
     static func run(_ args: [String]) async {
         let verbose = args.contains("--verbose")
         // stderr, never stdout: Claude Code and Codex add a hook's stdout to the model's context.
-        func say(_ text: String) { if verbose { FileHandle.standardError.write(Data("kilobat: \(text)\n".utf8)) } }
+        func say(_ text: String) { if verbose { CLIOutput.diagnostic("kilobat: \(text)") } }
         var options = Array(args.dropFirst()), payload: [String: Any]?
         // Codex `notify` appends its JSON as the last argument.
         if options.contains("--json-arg"), let last = options.last, last.hasPrefix("{") { options.removeLast(); payload = object(Data(last.utf8)) }
@@ -47,7 +47,7 @@ import KilobatCore
         let record = AgentEvent(kind: event, agent: agent, session: session.flatMap { $0.count <= 128 ? $0 : nil },
                                 cwd: cwd.count <= 1024 ? cwd : nil, message: message, pid: pid)
         guard record.valid, let json = try? JSONEncoder().encode(record) else { return say("The agent name must be 1 to 40 characters.") }
-        let label = "\(event.rawValue) for \(AgentCatalog.name(agent) ?? agent)" + (record.session.map { " \(Terminal.dot) session \($0)" } ?? "") + (record.cwd.map { " \(Terminal.dot) " + $0 } ?? "")
+        let label = "\(event.rawValue) for \(AgentCatalog.name(agent) ?? agent)" + (record.session.map { " · session \($0)" } ?? "") + (record.cwd.map { " · " + $0 } ?? "")
         // An app too old to know agent events doesn't answer, so the event waits for a newer one.
         if await AppRelay.ask("agent|" + String(decoding: json, as: UTF8.self), timeout: .milliseconds(500)) != nil { return say("Sent \(label) to the Kilobat app.") }
         do {

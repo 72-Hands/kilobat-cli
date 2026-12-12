@@ -18,8 +18,10 @@ struct TerminalStyle: Sendable {
         let env = ProcessInfo.processInfo.environment
         let term = env["TERM"]?.lowercased() ?? ""
         let force = env["CLICOLOR_FORCE"].map { !$0.isEmpty && $0 != "0" } ?? false
-        if term == "dumb" { depth = .dumb }
-        else if noColor || (!force && (isatty(descriptor) == 0 || env["NO_COLOR"] != nil)) { depth = .plain }
+        let disableColour = noColor || env["NO_COLOR"]?.isEmpty == false ||
+            ["1", "true", "yes", "on"].contains(env["KILOBAT_NO_COLOR"]?.lowercased() ?? "")
+        if term == "dumb" || env["LC_ALL"] == "C" { depth = .dumb }
+        else if disableColour || (!force && isatty(descriptor) == 0) { depth = .plain }
         else if ["truecolor", "24bit"].contains(env["COLORTERM"]?.lowercased() ?? "") || term.hasSuffix("-direct") { depth = .trueColour }
         else if term.contains("256color") { depth = .ansi256 }
         else { depth = .ansi16 }
@@ -44,16 +46,16 @@ struct TerminalStyle: Sendable {
     private func colour(_ rgb: Int, _ index: Int, _ ansi: Int, background: Bool = false) -> String {
         let prefix = background ? 48 : 38
         switch depth {
-        case .trueColour: return "\u{1b}[\(prefix);2;\(rgb >> 16);\(rgb >> 8 & 255);\(rgb & 255)m"
-        case .ansi256: return "\u{1b}[\(prefix);5;\(index)m"
-        case .ansi16: return "\u{1b}[\(ansi + (background ? 10 : 0))m"
+        case .trueColour: return Terminal.marker("\(prefix);2;\(rgb >> 16);\(rgb >> 8 & 255);\(rgb & 255)")
+        case .ansi256: return Terminal.marker("\(prefix);5;\(index)")
+        case .ansi16: return Terminal.marker(String(ansi + (background ? 10 : 0)))
         case .plain, .dumb: return ""
         }
     }
 
     func paint(_ role: Role, _ text: String) -> String {
         guard coloured, role != .text, !text.isEmpty else { return text }
-        let bold = "\u{1b}[1m"
+        let bold = Terminal.marker("1")
         let prefix: String
         switch role {
         case .text: return text
@@ -68,7 +70,7 @@ struct TerminalStyle: Sendable {
         case .tile: prefix = colour(0x5b3fd9, 62, 95)
         case .mark: prefix = bold + colour(0xffffff, 231, 97) + colour(0x5b3fd9, 62, 95, background: true)
         }
-        return prefix + text + "\u{1b}[0m"
+        return prefix + text + Terminal.marker("0")
     }
 
     var dot: String { depth == .dumb ? "-" : "·" }

@@ -9,10 +9,10 @@ import KilobatCore
         do { command = try LocalCommand.parse(args) } catch let error as DiagnosticError { throw CLIError(error.message) }
         switch command {
         case .check(let json, let quick):
-            if !json { FileHandle.standardError.write(Data("Looking for TVs, speakers and printers on this network…\n".utf8)) }
+            if !json { CLIOutput.diagnostic("Looking for TVs, speakers and printers on this network…") }
             let summary = await summary(quick: quick)
-            if json { print(String(decoding: try DiagnosticsCLI.encode(summary), as: UTF8.self)); return }
-            print(text(summary))
+            if json { CLIOutput.json(try DiagnosticsCLI.encode(summary)); return }
+            CLIOutput.text(text(summary))
         }
     }
 
@@ -106,10 +106,10 @@ import KilobatCore
         if let advice = summary.advice { lines.append(advice) }
         if !summary.devices.isEmpty {
             lines.append("")
-            for device in summary.devices { lines.append("  \(device.kind == "printer" ? "Printer" : device.kind == "cast" ? "Chromecast" : "AirPlay ")  \(device.name)\(device.model.map { Terminal.dim(" \(Terminal.dot) " + $0) } ?? "")") }
+            for device in summary.devices { lines.append("  \(device.kind == "printer" ? "Printer" : device.kind == "cast" ? "Chromecast" : "AirPlay ")  \(device.name)\(device.model.map { Terminal.dim(" · " + $0) } ?? "")") }
         } else {
             let peers = summary.peers
-            lines.append(Terminal.dim("Neighbours \(peers.neighbours) \(Terminal.dot) answered ping \(peers.answered)/\(peers.pinged) \(Terminal.dot) Bonjour devices \(peers.bonjourDevices)\(peers.routerAliases > 0 ? " \(Terminal.dot) \(peers.routerAliases) answered as the router" : "")\(peers.swept ? "" : " \(Terminal.dot) no sweep")"))
+            lines.append(Terminal.dim("Neighbours \(peers.neighbours) · answered ping \(peers.answered)/\(peers.pinged) · Bonjour devices \(peers.bonjourDevices)\(peers.routerAliases > 0 ? " · \(peers.routerAliases) answered as the router" : "")\(peers.swept ? "" : " · no sweep")"))
         }
         if let cast = summary.casting {
             lines += ["", cast.risks.isEmpty ? Terminal.dim(cast.headline) : Terminal.failure(cast.headline), cast.detail]

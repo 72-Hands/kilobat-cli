@@ -14,8 +14,8 @@ enum ExplainCLI {
             throw CLIError("Kilobat's explainer database isn't installed. It comes with the Kilobat app, in /Applications/Kilobat.app.")
         }
         let explanations = queries.map { explainer.explain(subject($0)) }
-        if json { print(String(decoding: try encode(explanations), as: UTF8.self)); return }
-        print(explanations.map(text).joined(separator: "\n\n"))
+        if json { CLIOutput.json(try encode(explanations)); return }
+        CLIOutput.text(explanations.map(text).joined(separator: "\n\n"))
     }
 
     static func subject(_ query: ExplainQuery) -> ExplainSubject {
@@ -53,7 +53,7 @@ enum ExplainCLI {
     static func text(_ explanation: Explanation) -> String {
         var lines: [String] = []
         if let p = explanation.process {
-            lines.append("\(Terminal.bold(p.name))  \(Terminal.dim("\(Terminal.dot) " + p.maker))")
+            lines.append("\(Terminal.bold(p.name))  \(Terminal.dim("· " + p.maker))")
             lines.append(p.summary)
             lines.append("Normal: " + p.normal)
             if !p.heavy.isEmpty { lines.append("Uses a lot when: " + p.heavy.joined(separator: "; ") + ".") }
@@ -64,7 +64,7 @@ enum ExplainCLI {
         }
         if let h = explanation.host {
             if !lines.isEmpty { lines.append("") }
-            lines.append("\(Terminal.bold(h.host))  \(Terminal.dim("\(Terminal.dot) " + h.owner))")
+            lines.append("\(Terminal.bold(h.host))  \(Terminal.dim("· " + h.owner))")
             lines.append(h.summary)
             lines.append(verdictLine(h.verdict, h.block))
             lines += h.breaks.map { "  • " + $0 }

@@ -9,21 +9,21 @@ extension KilobatCLI {
     static func quickHelp(includeHeading: Bool = true) -> String {
         let style = Terminal.output
         let examples = [
-            ("kb status --watch", "Live per-app traffic"),
-            ("kilobat diagnose", "Find what is wrong with this network"),
-            ("kilobat speedtest", "Speed and loaded latency")
+            ("kb traffic watch", "Live per-app traffic"),
+            ("kilobat connection diagnose", "Find what is wrong with this network"),
+            ("kilobat speed run", "Speed and loaded latency")
         ]
         let groups = [
-            ("Monitor", [("status", "Live per-app traffic and session budget"),
-                         ("report", "Export locally recorded usage history"),
-                         ("bandwidth", "Sent and received for one app or all")]),
-            ("Diagnose", [("diagnose", "Wi-Fi, router, internet and DNS checks"),
-                          ("speedtest", "Speed, loaded latency and call verdicts"),
-                          ("radar", "Signal score and best-spot finder")]),
-            ("Control", [("profile", "List or select a profile"),
-                         ("block", "Save a block rule"),
-                         ("awake", "Keep the Mac awake, network-aware")]),
-            ("Setup", [("menu", "Open the interactive menu"),
+            ("Monitor", [("traffic show", "Live per-app traffic and session budget"),
+                         ("usage list", "Export locally recorded usage history"),
+                         ("bandwidth show", "Sent and received for one app or all")]),
+            ("Diagnose", [("connection diagnose", "Wi-Fi, router, internet and DNS checks"),
+                          ("speed run", "Speed, loaded latency and call verdicts"),
+                          ("radar show", "Signal score and best-spot finder")]),
+            ("Control", [("profiles list", "List or select a profile"),
+                         ("rules block", "Save a block rule"),
+                         ("awake run", "Keep the Mac awake, network-aware")]),
+            ("Setup", [("schema", "Inspect commands and JSON output"),
                        ("doctor", "Check your setup"),
                        ("completion", "Print a shell completion script")])
         ]
@@ -35,26 +35,18 @@ extension KilobatCLI {
             return ([Terminal.bold(title)] + rows).joined(separator: "\n")
         }
         var sections = includeHeading ? [style.heading] : []
-        sections += [usageLine, section("Start here", examples, width: 20, start: true)]
+        sections += [usageLine, section("Start here", examples, width: (examples.map { $0.0.count }.max() ?? 0) + 3, start: true)]
         let featured = groups.flatMap { $0.1.map { $0.0 } }
         let width = (featured.map(\.count).max() ?? 0) + 2
         for (title, items) in groups { sections.append(section(title, items, width: width)) }
-        var options: [(TerminalStyle.Role, String)] = [(.text, "  --json")]
-        for option in ["--no-color", "--help", "--version"] { options += [(.muted, " \(style.dot) "), (.text, option)] }
-        // The completion list omits the menu and these two shorthand commands.
-        let remaining = Set(commands.map(\.name)).union(["menu", "version", "watch"]).subtracting(featured).count
+        var options: [(TerminalStyle.Role, String)] = [(.text, "  -o human|json|jsonl")]
+        for option in ["--non-interactive", "--no-color", "-q", "-v"] { options += [(.muted, " \(style.dot) "), (.text, option)] }
+        let remaining = Set(CLICommands.routes.map(\.name)).subtracting(featured).count
         let footer = "  kilobat <command> --help for details \(style.dot) kilobat help --all for \(remaining) more"
         sections.append([Terminal.bold("Options"), style.line(options), style.line([(.muted, footer)])].joined(separator: "\n"))
         return sections.joined(separator: "\n\n")
     }
 
-    static func referenceHelp() -> String {
-        [Terminal.output.heading, usageLine, reference.components(separatedBy: "\n").map(referenceLine).joined(separator: "\n")]
-            .joined(separator: "\n\n")
-    }
-
-    /// Keep the original plain usage catalogue as the source for topic lookup.
-    /// Style it only after filtering, so colour and wrapping cannot hide commands.
     static func referenceLine(_ raw: String) -> String {
         let style = Terminal.output
         var text = raw
@@ -65,6 +57,9 @@ extension KilobatCLI {
             }
         }
         if text.isEmpty { return "" }
+        if text.hasPrefix("Usage: ") {
+            return style.line([(.muted, "Usage  "), (.text, String(text.dropFirst(7)))])
+        }
         if !text.hasPrefix(" ") {
             return style.line([(text.hasSuffix(".") ? .muted : .bold, text)])
         }

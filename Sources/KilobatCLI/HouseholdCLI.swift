@@ -7,8 +7,8 @@ enum HouseholdCLI {
     static func run(_ args: [String]) async throws {
         guard case .list(let json) = try HouseholdCommand.parse(args) else { return }
         let report = await self.report()
-        if json { print(String(decoding: try DiagnosticsCLI.encode(report), as: UTF8.self)); return }
-        print(text(report))
+        if json { CLIOutput.json(try DiagnosticsCLI.encode(report)); return }
+        CLIOutput.text(text(report))
     }
 
     /// The app's answer, which asks each paired Mac once; without the app, the paired Macs from household.json.
@@ -23,19 +23,19 @@ enum HouseholdCLI {
     }
 
     static func text(_ report: HouseholdReport) -> String {
-        var lines = ["Household Macs \(Terminal.dot) this Mac is “\(report.name)” \(Terminal.dot) sharing \(report.sharing ? (report.answering == false ? "on, but not on a home network now" : "on") : "off")"]
+        var lines = ["Household Macs · this Mac is “\(report.name)” · sharing \(report.sharing ? (report.answering == false ? "on, but not on a home network now" : "on") : "off")"]
         if report.localNetwork == LocalNetworkAccess.denied.rawValue { lines.append("\(Terminal.failed) Local Network access is off for Kilobat: System Settings › Privacy & Security › Local Network.") }
         if report.peers.isEmpty { lines.append("No paired Macs yet.") }
         for peer in report.peers {
             let status: String
-            if !peer.onThisNetwork { status = report.appRunning ? "paired on \(peer.network)" : "paired on \(peer.network) \(Terminal.dot) open the app to see what it’s doing" }
+            if !peer.onThisNetwork { status = report.appRunning ? "paired on \(peer.network)" : "paired on \(peer.network) · open the app to see what it’s doing" }
             else if report.pro == false { status = "live usage needs Kilobat Pro in the app" }
             else if let live = peer.live {
                 var parts = ["↓ \(TrafficFormat.rate(live.down))  ↑ \(TrafficFormat.rate(live.up))"]
                 if !live.apps.isEmpty { parts.append(live.apps.joined(separator: ", ")) }
                 if live.call { parts.append("on a call") }
                 if peer.busy == true { parts.append("busy") }
-                status = parts.joined(separator: " \(Terminal.dot) ")
+                status = parts.joined(separator: " · ")
             } else if let refused = peer.refused { status = refused == "notPaired" ? "doesn’t know this Mac any more; pair again in the app" : "sharing is off on that Mac" }
             else if peer.reachable == false { status = "not reachable" }
             else { status = "no answer yet" }

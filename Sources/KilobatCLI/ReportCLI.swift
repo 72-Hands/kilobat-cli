@@ -17,9 +17,9 @@ import KilobatCore
         guard let totalText = options["--total"] else { throw CLIError("Pass --total, the router's or provider's figure, such as --total 40GB. " + usage) }
         let comparison = try comparison(total: totalText, unit: options["--unit"], direction: options["--direction"], from: options["--from"], to: options["--to"],
                                         period: options["--period"], networks: networks)
-        if args.contains("--json") { print(String(decoding: try comparison.json(), as: UTF8.self)); return }
-        if args.contains("--csv") { print(comparison.csv(), terminator: ""); return }
-        print(text(comparison).joined(separator: "\n"))
+        if args.contains("--json") { CLIOutput.json(try comparison.json()); return }
+        if args.contains("--csv") { CLIOutput.text(comparison.csv(), terminator: ""); return }
+        CLIOutput.text(text(comparison).joined(separator: "\n"))
     }
 
     /// Shared with the MCP tool, which passes a bare number as `total` and its unit apart.
@@ -70,22 +70,22 @@ import KilobatCore
     static func text(_ result: UsageComparison) -> [String] {
         let formatter = DateFormatter(); formatter.dateFormat = "d MMM yyyy HH:mm"; formatter.timeZone = TimeZone(identifier: result.timeZone)
         let amount = result.amount, hours = UsageComparison.Text().hours
-        var lines = ["Kilobat and your figure \(Terminal.dot) \(formatter.string(from: result.start)) – \(formatter.string(from: result.end)), \(result.timeZone) \(Terminal.dot) \(result.direction.title.lowercased())", ""]
-        let alternate = result.alternateUnit.flatMap { unit in result.alternateBytes.map { " \(Terminal.dot) \(amount($0)) if it means \(unit.rawValue)" } } ?? ""
+        var lines = ["Kilobat and your figure · \(formatter.string(from: result.start)) – \(formatter.string(from: result.end)), \(result.timeZone) · \(result.direction.title.lowercased())", ""]
+        let alternate = result.alternateUnit.flatMap { unit in result.alternateBytes.map { " · \(amount($0)) if it means \(unit.rawValue)" } } ?? ""
         lines.append("  Your figure    \(amount(result.externalBytes))\(alternate)")
-        lines.append("  Kilobat        \(amount(result.kilobatBytes)) \(Terminal.dot) ↓ \(amount(result.downloadBytes))  ↑ \(amount(result.uploadBytes)) \(Terminal.dot) " + result.scopeName)
+        lines.append("  Kilobat        \(amount(result.kilobatBytes)) · ↓ \(amount(result.downloadBytes))  ↑ \(amount(result.uploadBytes)) · " + result.scopeName)
         let percent = result.differencePercent.map { " (\(Int(abs($0).rounded()))%)" } ?? ""
         lines.append("  Difference     " + (result.differenceBytes == 0 ? "none" : "\(amount(result.differenceBytes.magnitude)) \(result.differenceBytes > 0 ? "less" : "more") on Kilobat\(percent)"))
-        lines.append("  Recorded       \(hours(result.recordedHours)) of \(hours(result.periodHours)) hours (\(Int((result.coverage * 100).rounded()))%)" + (result.gaps.isEmpty ? "" : " \(Terminal.dot) \(result.gaps.count) gap\(result.gaps.count == 1 ? "" : "s")"))
+        lines.append("  Recorded       \(hours(result.recordedHours)) of \(hours(result.periodHours)) hours (\(Int((result.coverage * 100).rounded()))%)" + (result.gaps.isEmpty ? "" : " · \(result.gaps.count) gap\(result.gaps.count == 1 ? "" : "s")"))
         for gap in result.gaps.sorted(by: { $0.hours > $1.hours }).prefix(5) {
             lines.append("    \(formatter.string(from: gap.start)) – \(formatter.string(from: gap.end))  \(hours(gap.hours)) h  \(gap.detail)")
         }
         if result.gaps.count > 5 { lines.append("    and \(result.gaps.count - 5) more in --json or --csv") }
         if result.networks.count > 1 || !result.allNetworks {
             let shown = result.networks.filter { $0.bytes > 0 || $0.counted }
-            lines.append("  Networks       " + shown.prefix(6).map { "\($0.name) \(amount($0.bytes))\($0.counted ? "" : ", not counted")" }.joined(separator: " \(Terminal.dot) ") + (shown.count > 6 ? " \(Terminal.dot) \(shown.count - 6) more" : ""))
+            lines.append("  Networks       " + shown.prefix(6).map { "\($0.name) \(amount($0.bytes))\($0.counted ? "" : ", not counted")" }.joined(separator: " · ") + (shown.count > 6 ? " · \(shown.count - 6) more" : ""))
         }
-        if !result.topApps.isEmpty { lines.append("  Top apps       " + result.topApps.map { "\($0.name) \(amount($0.bytes))" }.joined(separator: " \(Terminal.dot) ")) }
+        if !result.topApps.isEmpty { lines.append("  Top apps       " + result.topApps.map { "\($0.name) \(amount($0.bytes))" }.joined(separator: " · ")) }
         lines += ["", result.summary, "", "Likely reasons"]
         lines += result.reasons.map { "  • " + $0.text }
         lines += ["", "--json or --csv exports the period, scope, coverage and every gap to share with your provider."]

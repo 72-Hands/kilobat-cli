@@ -10,10 +10,10 @@ enum DiagnosticsCLI {
             let path = await ExitPath.current()
             let snapshot = await DiagnosticProbe().snapshot(path: path)
             let ssid = snapshot.radio.ssid == nil ? await WiFiCLI.appSSID() : nil
-            if args.contains("--json") { print(String(decoding: try diagnoseJSON(snapshot, ssid: ssid, ipv6: await IPv6Probe.summary()), as: UTF8.self)) }
+            if args.contains("--json") { CLIOutput.json(try diagnoseJSON(snapshot, ssid: ssid, ipv6: await IPv6Probe.summary())) }
             else {
                 let report = DiagnosticStore.report(snapshot)
-                print(ssid.map { report.replacingOccurrences(of: "Network: Name unavailable (Location permission may be required)", with: "Network: " + $0) } ?? report)
+                CLIOutput.text(ssid.map { report.replacingOccurrences(of: "Network: Name unavailable (Location permission may be required)", with: "Network: " + $0) } ?? report)
             }
         case "scan": try await WiFiCLI.scan(Array(args.dropFirst()))
         case "radar":
@@ -27,17 +27,17 @@ enum DiagnosticsCLI {
                 best = max(best, radio.score ?? 0)
                 if args.contains("--json") { try printJSON(RadioOutput(radio: radio, ssid: radio.ssid ?? appSSID, score: radio.score, signalNoiseRatio: radio.snr)) }
                 else {
-                    if watch && Terminal.output.depth != .dumb && isatty(STDOUT_FILENO) == 1 { print("\u{1b}[2J\u{1b}[H", terminator: "") }
-                    print("Kilobat Radar \(Terminal.dot) \(radio.ssid ?? appSSID ?? "Wi-Fi name unavailable")")
-                    print("Signal \(radio.rssi.map { "\($0) dBm" } ?? "unavailable") \(Terminal.dot) SNR \(radio.snr.map { "\($0) dB" } ?? "unavailable")")
-                    print("Score \(radio.score.map(String.init) ?? "—")/100 \(Terminal.dot) Best \(best)")
-                    print(best - (radio.score ?? best) >= 10 ? "Go back — the previous spot was stronger." : "Walk around to compare signal. q + Return to exit.")
+                    if watch && Terminal.interactive { Terminal.clear() }
+                    CLIOutput.text("Kilobat Radar · \(radio.ssid ?? appSSID ?? "Wi-Fi name unavailable")")
+                    CLIOutput.text("Signal \(radio.rssi.map { "\($0) dBm" } ?? "unavailable") · SNR \(radio.snr.map { "\($0) dB" } ?? "unavailable")")
+                    CLIOutput.text("Score \(radio.score.map(String.init) ?? "—")/100 · Best \(best)")
+                    CLIOutput.text(best - (radio.score ?? best) >= 10 ? "Go back — the previous spot was stronger." : "Walk around to compare signal. q + Return to exit.")
                 }
                 fflush(stdout)
                 if watch {
                     // Asks whether input is waiting instead of making the terminal, shared with whatever runs next, non-blocking.
                     var waiting = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
-                    if poll(&waiting, 1, 0) > 0 {
+                    if Terminal.interactive && poll(&waiting, 1, 0) > 0 {
                         var input = [UInt8](repeating: 0, count: 32)
                         let count = read(STDIN_FILENO, &input, input.count)
                         if count == 0 || (count > 0 && input.prefix(count).contains(113)) { break }
@@ -61,7 +61,7 @@ enum DiagnosticsCLI {
             if args.contains("--single") { streams = 1 }
             if args.contains("--parallel") { streams = SpeedTest.parallelStreams }
             // --progress: one JSON line per update on stderr, for tools that draw the test live.
-            let live = args.contains("--progress")
+            let live = args.contains("--progress") && CLIOutput.active?.options.quiet != true
             let result = try await SpeedTest.run(maximumBytes: budget * 1_000_000, streams: streams, updates: { update in
                 guard live else { return }
                 var line: [String: Any] = ["phase": update.phase.rawValue, "fraction": update.fraction, "bytes": update.bytes]
@@ -70,19 +70,19 @@ enum DiagnosticsCLI {
                     FileHandle.standardError.write(data + Data("\n".utf8))
                 }
             }) { progress in
-                FileHandle.standardError.write(Data((progress + "\n").utf8))
+                CLIOutput.diagnostic(progress)
             }
-            if args.contains("--json") { print(String(decoding: try speedJSON(result), as: UTF8.self)) }
+            if args.contains("--json") { CLIOutput.json(try speedJSON(result)) }
             else {
-                print(String(format: "↓ %.1f Mbps   ↑ %.1f Mbps", result.downloadMbps, result.uploadMbps) + "   \(result.server ?? "Cloudflare") \(Terminal.dot) \(streams == 1 ? "1 connection" : "\(streams) connections")"
-                      + (result.context?.vpn.map { " \(Terminal.dot) through \($0)" } ?? ""))
-                print("Bufferbloat: \(result.bufferbloat)")
-                if let latency = result.addedLatency { print(String(format: "Added latency: %.1f ms", latency)) }
-                else { print("Insufficient sustained load or ping replies for a reliable bufferbloat comparison.") }
-                print("Video calls: \(result.videoReadiness)   Streaming: \(result.streamingReadiness)")
-                for warning in result.callCautionReasons { print("  ! \(warning)") }
-                print("\(TrafficFormat.bytes(UInt64(result.transferredBytes))) transferred to/from Cloudflare")
-                print("How it measures: " + SpeedTest.method(streams: result.streams))
+                CLIOutput.text(String(format: "↓ %.1f Mbps   ↑ %.1f Mbps", result.downloadMbps, result.uploadMbps) + "   \(result.server ?? "Cloudflare") · \(streams == 1 ? "1 connection" : "\(streams) connections")"
+                      + (result.context?.vpn.map { " · through \($0)" } ?? ""))
+                CLIOutput.text("Bufferbloat: \(result.bufferbloat)")
+                if let latency = result.addedLatency { CLIOutput.text(String(format: "Added latency: %.1f ms", latency)) }
+                else { CLIOutput.text("Insufficient sustained load or ping replies for a reliable bufferbloat comparison.") }
+                CLIOutput.text("Video calls: \(result.videoReadiness)   Streaming: \(result.streamingReadiness)")
+                for warning in result.callCautionReasons { CLIOutput.text("  ! \(warning)") }
+                CLIOutput.text("\(TrafficFormat.bytes(UInt64(result.transferredBytes))) transferred to/from Cloudflare")
+                CLIOutput.text("How it measures: " + SpeedTest.method(streams: result.streams))
             }
         case "dns":
             do {
@@ -90,11 +90,11 @@ enum DiagnosticsCLI {
             } catch let error as FastestDNSCommand.CommandError { throw CLIError(error.message) }
             guard args.count <= 2 else { throw CLIError("Use dns [automatic|cloudflare|google|quad9|<IP address>|flush]. Changes require administrator approval. " + FastestDNSCommand.usage) }
             if args.count == 2 && args[1] == "flush" {
-                try await NetworkTools.flushDNS(); print("\(Terminal.done) DNS cache flushed."); return
+                try await NetworkTools.flushDNS(); CLIOutput.text("\(Terminal.done) DNS cache flushed."); return
             }
-            if args.count == 1 { print("Resolvers: " + (await DiagnosticProbe().snapshot()).dnsServers.joined(separator: ", ")); return }
+            if args.count == 1 { CLIOutput.text("Resolvers: " + (await DiagnosticProbe().snapshot()).dnsServers.joined(separator: ", ")); return }
             let (choice, service) = try await setDNS(args[1])
-            print("\(Terminal.done) \(service) now uses \(choice.isNetwork ? "Network DNS" : choice.name + " for DNS").")
+            CLIOutput.text("\(Terminal.done) \(service) now uses \(choice.isNetwork ? "Network DNS" : choice.name + " for DNS").")
         default: throw CLIError("Unknown diagnostics command.")
         }
     }
@@ -137,7 +137,7 @@ enum DiagnosticsCLI {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]; encoder.dateEncodingStrategy = .iso8601
         return try encoder.encode(value)
     }
-    private static func printJSON<T: Encodable>(_ value: T) throws { print(String(decoding: try encode(value), as: UTF8.self)) }
+    private static func printJSON<T: Encodable>(_ value: T) throws { CLIOutput.json(try encode(value)) }
     /// One of Health's findings as the app words it: the title, its evidence and its tone.
     private struct Finding: Encodable {
         let title: String, evidence: String, tone: String

@@ -14,20 +14,20 @@ import KilobatCore
         do { query = try AgentLogQuery.parse(args) } catch let failure as AgentLogQuery.Failure { throw CLIError(failure.message) }
         let (recording, updated, entries) = load(query)
         if query.json {
-            print(String(decoding: try DiagnosticsCLI.encode(Output(recording: recording, updated: updated, sessions: entries)), as: UTF8.self)); return
+            CLIOutput.json(try DiagnosticsCLI.encode(Output(recording: recording, updated: updated, sessions: entries))); return
         }
         guard updated != nil else {
-            print("No agent network log yet. With Kilobat Pro, the app records every host Claude Code, Codex, Cursor and other agents")
-            print("contact, with the processes they start. Without it, `kilobat agent-log --watch` records live in this terminal.")
+            CLIOutput.text("No agent network log yet. With Kilobat Pro, the app records every host Claude Code, Codex, Cursor and other agents")
+            CLIOutput.text("contact, with the processes they start. Without it, `kilobat agent-log --watch` records live in this terminal.")
             return
         }
-        if recording == false { print(Terminal.dim("The app isn't recording: the agent network log is part of Kilobat Pro. `kilobat agent-log --watch` records here.")) }
+        if recording == false { CLIOutput.text(Terminal.dim("The app isn't recording: the agent network log is part of Kilobat Pro. `kilobat agent-log --watch` records here.")) }
         guard !entries.isEmpty else {
-            print(query.agent.map { "No sessions for \($0) in the log." } ?? (query.since == nil ? "No agent sessions in the log yet." : "No agent sessions in that period."))
+            CLIOutput.text(query.agent.map { "No sessions for \($0) in the log." } ?? (query.since == nil ? "No agent sessions in the log yet." : "No agent sessions in that period."))
             return
         }
-        print("Kilobat \(Terminal.dot) agent network log")
-        for entry in entries { print(""); print(lines(entry, flagged: query.flagged).joined(separator: "\n")) }
+        CLIOutput.text("Kilobat · agent network log")
+        for entry in entries { CLIOutput.text(""); CLIOutput.text(lines(entry, flagged: query.flagged).joined(separator: "\n")) }
     }
 
     struct Output: Encodable {
@@ -60,7 +60,7 @@ import KilobatCore
         let when = entry.start.formatted(date: .abbreviated, time: .shortened) + " – " + (entry.running ? "running" : entry.end.map { $0.formatted(date: .omitted, time: .shortened) } ?? "ended")
         let count = entry.hostCount == 1 ? "1 host" : "\(entry.hostCount) hosts"
         var out = [Terminal.bold(entry.title) + Terminal.dim("  " + when)]
-        out.append(Terminal.dim("  \(count) \(Terminal.dot) ↑ \(TrafficFormat.bytes(entry.sent)) ↓ \(TrafficFormat.bytes(entry.received))" + (entry.flaggedCount > 0 ? " \(Terminal.dot) \(entry.flaggedCount) flagged" : "")))
+        out.append(Terminal.dim("  \(count) · ↑ \(TrafficFormat.bytes(entry.sent)) ↓ \(TrafficFormat.bytes(entry.received))" + (entry.flaggedCount > 0 ? " · \(entry.flaggedCount) flagged" : "")))
         if let cwd = entry.cwd { out.append(Terminal.dim("  " + cwd)) }
         let groups = entry.processes.map { ($0.process, flagged ? $0.hosts.filter(\.flagged) : $0.hosts) }.filter { !$0.1.isEmpty }
         if groups.isEmpty { out.append("  " + (flagged ? "Nothing flagged." : "No connections recorded.")) }
@@ -89,7 +89,7 @@ import KilobatCore
                       onError: { error in Task { @MainActor in AgentLogCLI.failure = error } })
         signal(SIGINT) { _ in AgentLogCLI.interrupted = true }
         signal(SIGTERM) { _ in AgentLogCLI.interrupted = true }
-        if !query.json { print("Watching what AI agents contact. Ctrl-C to stop; nothing is saved." + (query.agent.map { " Only \($0)." } ?? "")) }
+        if !query.json { CLIOutput.text("Watching what AI agents contact. Ctrl-C to stop; nothing is saved." + (query.agent.map { " Only \($0)." } ?? "")) }
         var printed: Set<String> = []
         while !interrupted && failure == nil {
             try? await Task.sleep(for: .milliseconds(500))
@@ -97,21 +97,22 @@ import KilobatCore
                 for host in entry.hosts where (!query.flagged || host.flagged) && printed.insert(entry.id.uuidString + host.id).inserted {
                     if query.json {
                         struct Line: Encodable { let agent: String; let hostApp: String?; let pid: Int32; let project: String?; let host: AgentHostSummary }
-                        print(String(decoding: try DiagnosticsCLI.encode(Line(agent: entry.agent, hostApp: entry.hostApp, pid: entry.pid, project: entry.project, host: host)), as: UTF8.self))
+                        CLIOutput.json(try DiagnosticsCLI.encode(Line(agent: entry.agent, hostApp: entry.hostApp, pid: entry.pid, project: entry.project, host: host)))
                     } else {
                         let mark = host.flagged ? Terminal.warning("! ") : "  "
-                        print("\(mark)\(KilobatCLI.pad(entry.label, 14))\(KilobatCLI.pad(host.process, 18))\(host.host):\(host.port)" + (host.flagged ? "  " + Terminal.failure(host.notes) : ""))
+                        CLIOutput.text("\(mark)\(KilobatCLI.pad(entry.label, 14))\(KilobatCLI.pad(host.process, 18))\(host.host):\(host.port)" + (host.flagged ? "  " + Terminal.failure(host.notes) : ""))
                     }
                     fflush(stdout)
                 }
             }
         }
         monitor.stop()
-        if let failure { throw CLIError(failure) }
+        if let failure { throw CLIError(failure, status: .internalFailure) }
+        if interrupted && CLIOutput.machine { throw CLIError("Cancelled.", status: .cancelled) }
         if !query.json {
             let entries = store.report.filter(query.matches)
-            print(entries.isEmpty ? "\nNo agent traffic while watching." : "")
-            for entry in entries { print(lines(entry, flagged: query.flagged).joined(separator: "\n")); print("") }
+            CLIOutput.text(entries.isEmpty ? "\nNo agent traffic while watching." : "")
+            for entry in entries { CLIOutput.text(lines(entry, flagged: query.flagged).joined(separator: "\n")); CLIOutput.text("") }
         }
     }
 }

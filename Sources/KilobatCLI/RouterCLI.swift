@@ -17,8 +17,8 @@ enum RouterCLI {
         case .connect(let kind, let json): try connect(kind, json: json)
         case .devices(let json):
             let report = await home()
-            if json { print(String(decoding: try DiagnosticsCLI.encode(report), as: UTF8.self)); return }
-            print(text(report))
+            if json { CLIOutput.json(try DiagnosticsCLI.encode(report)); return }
+            CLIOutput.text(text(report))
         case .disconnect(let json): try await disconnect(json: json)
         }
     }
@@ -28,16 +28,16 @@ enum RouterCLI {
         let kinds = kind.map { [$0] } ?? RouterKind.connectable
         if json {
             let value = kinds.map { ["kind": $0.rawValue, "name": $0.name, "steps": RouterSetup.steps($0)] as [String: Any] }
-            print(String(decoding: try JSONSerialization.data(withJSONObject: ["routers": value, "privacy": RouterSetup.privacy], options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
+            CLIOutput.json(try JSONSerialization.data(withJSONObject: ["routers": value, "privacy": RouterSetup.privacy], options: [.sortedKeys, .withoutEscapingSlashes]))
             return
         }
-        print("Connect your router in the Kilobat app (Kilobat Pro): Devices › Connect your router. The CLI never takes a router password.")
+        CLIOutput.text("Connect your router in the Kilobat app (Kilobat Pro): Devices › Connect your router. The CLI never takes a router password.")
         for kind in kinds {
-            print("\n\(kind.name)")
-            for (index, step) in RouterSetup.steps(kind).enumerated() { print("  \(index + 1). \(step)") }
+            CLIOutput.text("\n\(kind.name)")
+            for (index, step) in RouterSetup.steps(kind).enumerated() { CLIOutput.text("  \(index + 1). \(step)") }
         }
-        print("\n\(RouterSetup.privacy)")
-        print("Then: kilobat router devices")
+        CLIOutput.text("\n\(RouterSetup.privacy)")
+        CLIOutput.text("Then: kilobat router devices")
     }
 
     /// The app's view of the router, which signs in with the Keychain's password; without the app, what it last saved.
@@ -63,18 +63,18 @@ enum RouterCLI {
     static func disconnect(json: Bool) async throws {
         if let data = await AppRelay.ask("router|disconnect", timeout: .seconds(8)),
            let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            if json { print(String(decoding: data, as: UTF8.self)); return }
-            if let name = value["disconnected"] as? String { print("\(Terminal.done) Disconnected \(name). Its password is gone from the Keychain.") }
-            else { print("No router is connected for this network.") }
+            if json { CLIOutput.json(data); return }
+            if let name = value["disconnected"] as? String { CLIOutput.text("\(Terminal.done) Disconnected \(name). Its password is gone from the Keychain.") }
+            else { CLIOutput.text("No router is connected for this network.") }
             return
         }
         let gone = try HomeUsageStore.forget(network: nil)
         if json {
-            print(String(decoding: try JSONSerialization.data(withJSONObject: ["disconnected": (gone?.model ?? gone?.kind.name).map { $0 as Any } ?? NSNull(), "appRunning": false], options: [.sortedKeys]), as: UTF8.self))
+            CLIOutput.json(try JSONSerialization.data(withJSONObject: ["disconnected": (gone?.model ?? gone?.kind.name).map { $0 as Any } ?? NSNull(), "appRunning": false], options: [.sortedKeys]))
             return
         }
-        guard let gone else { print("No router is connected."); return }
-        print("\(Terminal.done) Disconnected \(gone.model ?? gone.kind.name) on \(gone.networkName). The app removes its password from the Keychain when it next opens.")
+        guard let gone else { CLIOutput.text("No router is connected."); return }
+        CLIOutput.text("\(Terminal.done) Disconnected \(gone.model ?? gone.kind.name) on \(gone.networkName). The app removes its password from the Keychain when it next opens.")
     }
 
     static func text(_ report: HomeUsageReport) -> String {
@@ -92,8 +92,8 @@ enum RouterCLI {
         var lines: [String] = []
         if let router = report.router {
             let measures = router.measures == "perDevice" ? "each device" : router.measures == "wholeHome" ? "whole home only" : "not read yet"
-            var head = "\(router.name) \(Terminal.dot) \(router.address) \(Terminal.dot) \(measures)"
-            if let uptime = router.uptimeSeconds { head += " \(Terminal.dot) up \(Duration.seconds(uptime).formatted(.units(allowed: [.days, .hours, .minutes], width: .narrow, maximumUnitCount: 2)))" }
+            var head = "\(router.name) · \(router.address) · \(measures)"
+            if let uptime = router.uptimeSeconds { head += " · up \(Duration.seconds(uptime).formatted(.units(allowed: [.days, .hours, .minutes], width: .narrow, maximumUnitCount: 2)))" }
             lines.append(head)
         }
         if let error = report.error { lines.append("! \(error)") }
@@ -102,7 +102,7 @@ enum RouterCLI {
             else if let installed = update.installed { lines.append("  \(update.product) \(installed), up to date as far as the router knows") }
         }
         if let home = report.home {
-            lines.append("  Home now ↓ \(rate(home.down)) ↑ \(rate(home.up)) \(Terminal.dot) today \(bytes(home.todayDown, home.todayUp))")
+            lines.append("  Home now ↓ \(rate(home.down)) ↑ \(rate(home.up)) · today \(bytes(home.todayDown, home.todayUp))")
         }
         if !report.devices.isEmpty {
             lines.append("  \(KilobatCLI.pad("DEVICE", 30))\(KilobatCLI.pad("↓ NOW", 12))\(KilobatCLI.pad("↑ NOW", 12))TODAY")
@@ -122,14 +122,14 @@ enum RouterCLI {
 
     static func checkup(_ options: RouterReport.Options) throws {
         let output = reports(all: options.all)
-        if options.json { print(String(decoding: try DiagnosticsCLI.encode(output), as: UTF8.self)); return }
+        if options.json { CLIOutput.json(try DiagnosticsCLI.encode(output)); return }
         guard !output.routers.isEmpty else {
-            print("No router history yet. With the Kilobat app running, each background check adds to it; after 7 days with quiet checks Kilobat knows what's normal for your router.")
+            CLIOutput.text("No router history yet. With the Kilobat app running, each background check adds to it; after 7 days with quiet checks Kilobat knows what's normal for your router.")
             return
         }
         for (index, report) in output.routers.enumerated() {
-            if index > 0 { print("") }
-            print(text(report))
+            if index > 0 { CLIOutput.text("") }
+            CLIOutput.text(text(report))
         }
     }
 
@@ -141,10 +141,10 @@ enum RouterCLI {
 
     static func text(_ report: RouterReport) -> String {
         let ms = RouterReport.ms
-        var lines = ["\(report.name)" + (report.mac.map { " \(Terminal.dot) router \($0)" } ?? "")]
-        lines.append("  \(report.state == .degraded ? Terminal.failed : report.state == .normal ? Terminal.done : Terminal.dot) \(report.headline)")
+        var lines = ["\(report.name)" + (report.mac.map { " · router \($0)" } ?? "")]
+        lines.append("  \(report.state == .degraded ? Terminal.failed : report.state == .normal ? Terminal.done : "·") \(report.headline)")
         for line in [report.detail, report.advice, report.followUp].compactMap({ $0 }) { lines.append("  \(line)") }
-        if let firmware = report.firmware { lines.append("  \(Terminal.dot) \(firmware.line)" + (firmware.guide.map { " How: \($0)" } ?? "")) }
+        if let firmware = report.firmware { lines.append("  · \(firmware.line)" + (firmware.guide.map { " How: \($0)" } ?? "")) }
         if let uptime = report.uptimeSeconds {
             lines.append("  Up for \(Duration.seconds(uptime).formatted(.units(allowed: [.days, .hours, .minutes], width: .wide, maximumUnitCount: 2))), as the connected router says")
         }
@@ -152,12 +152,12 @@ enum RouterCLI {
             var normal = ["router \(ms(base.routerMs)) (p90 \(ms(base.routerP90Ms)))", String(format: "loss %.1f%%", base.lossPercent)]
             if let dns = base.dnsMs { normal.append("lookups \(ms(dns))") }
             normal.append(String(format: "%.1f drops a day", base.dropsPerDay))
-            lines.append("  Normal (\(base.days) days): " + normal.joined(separator: " \(Terminal.dot) "))
+            lines.append("  Normal (\(base.days) days): " + normal.joined(separator: " · "))
         }
         if !report.recent.isEmpty {
             lines.append("  Recent:  " + report.recent.map { day in
                 "\(day.day.formatted(.dateTime.weekday(.abbreviated).day())) \(ms(day.routerMs))" + (day.drops > 0 ? ", \(day.drops) drops" : "")
-            }.joined(separator: " \(Terminal.dot) "))
+            }.joined(separator: " · "))
         }
         if report.trend.count > 3 { lines.append("  Trend:   " + report.trend.map { String(format: "%.0f", $0.routerMs) }.joined(separator: " ") + " ms (last \(report.trend.count) days with data)") }
         if !report.restarts.isEmpty {

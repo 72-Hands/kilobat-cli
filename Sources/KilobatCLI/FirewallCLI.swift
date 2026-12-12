@@ -23,41 +23,41 @@ import KilobatCore
                 }
             }
             let result = bandwidth(app: app, range: range, back: back)
-            if json { print(String(decoding: try object(result), as: UTF8.self)); return }
+            if json { CLIOutput.json(try object(result)); return }
             let period = result["period"] as? [String: Any] ?? [:]
-            print("\(app ?? "All apps") \(Terminal.dot) \(period["label"] as? String ?? "")")
-            print("↑ \(TrafficFormat.bytes(result["sentBytes"] as? UInt64 ?? 0)) sent  ↓ \(TrafficFormat.bytes(result["receivedBytes"] as? UInt64 ?? 0)) received")
-            if let peak = result["peakBytesPerSecond"] as? Double { print("Peak \(TrafficFormat.rate(peak)) at \(result["peakAt"] as? String ?? "")") }
+            CLIOutput.text("\(app ?? "All apps") · \(period["label"] as? String ?? "")")
+            CLIOutput.text("↑ \(TrafficFormat.bytes(result["sentBytes"] as? UInt64 ?? 0)) sent  ↓ \(TrafficFormat.bytes(result["receivedBytes"] as? UInt64 ?? 0)) received")
+            if let peak = result["peakBytesPerSecond"] as? Double { CLIOutput.text("Peak \(TrafficFormat.rate(peak)) at \(result["peakAt"] as? String ?? "")") }
             if app != nil, (result["receivedBytes"] as? UInt64 ?? 0) + (result["sentBytes"] as? UInt64 ?? 0) == 0 {
-                print("No traffic recorded under this name. Names match `kilobat report --summary`.")
+                CLIOutput.text("No traffic recorded under this name. Names match `kilobat report --summary`.")
             }
         case "access-policy":
             guard words.count == 2 else { throw CLIError("Use access-policy <bundle-id|app-path> [--json].") }
             let result = try policy(app: words[1])
-            if json { print(String(decoding: try object(result), as: UTF8.self)); return }
-            guard result["declared"] as? Bool == true else { print("\(words[1]) doesn’t declare its connections."); return }
-            if let description = result["description"] as? String { print(description) }
+            if json { CLIOutput.json(try object(result)); return }
+            guard result["declared"] as? Bool == true else { CLIOutput.text("\(words[1]) doesn’t declare its connections."); return }
+            if let description = result["description"] as? String { CLIOutput.text(description) }
             for connection in result["connections"] as? [[String: Any]] ?? [] {
-                print("")
-                print("\((connection["hosts"] as? [String] ?? []).joined(separator: ", "))\(connection["essential"] as? Bool == true ? "  \(Terminal.dot) essential" : "")")
-                print("  \(connection["purpose"] as? String ?? "")")
-                if let consequence = connection["denyConsequences"] as? String { print("  If denied: \(consequence)") }
+                CLIOutput.text("")
+                CLIOutput.text("\((connection["hosts"] as? [String] ?? []).joined(separator: ", "))\(connection["essential"] as? Bool == true ? "  · essential" : "")")
+                CLIOutput.text("  \(connection["purpose"] as? String ?? "")")
+                if let consequence = connection["denyConsequences"] as? String { CLIOutput.text("  If denied: \(consequence)") }
             }
         case "block-host", "unblock-host":
             guard words.count == 2 || (words.count == 4 && words[2] == "--app") else { throw CLIError("Use \(words[0]) <domain|IP|CIDR> [--app <bundle-id|process:name>].") }
             let result = try blockDestination(words[1], app: words.count == 4 ? words[3] : nil, block: words[0] == "block-host", store: TrafficStore(startMonitoring: false))
-            if json { print(String(decoding: try object(result), as: UTF8.self)); return }
-            print("\(Terminal.done) \(result["blocked"] as? Bool == true ? "Blocked" : "Unblocked") \(result["target"] as? String ?? "") for \(result["app"] as? String ?? "all apps").")
-            print("  Enforcement requires the open app and its active signed filter.")
+            if json { CLIOutput.json(try object(result)); return }
+            CLIOutput.text("\(Terminal.done) \(result["blocked"] as? Bool == true ? "Blocked" : "Unblocked") \(result["target"] as? String ?? "") for \(result["app"] as? String ?? "all apps").")
+            CLIOutput.text("  Enforcement requires the open app and its active signed filter.")
         case "approvals":
             guard words.count == 1 else { throw CLIError("Use approvals [--json].") }
             let pending = try await approvals()
-            if json { print(String(decoding: try encode(pending), as: UTF8.self)); return }
-            if pending.isEmpty { print("Nothing is waiting for approval."); return }
+            if json { CLIOutput.json(try encode(pending)); return }
+            if pending.isEmpty { CLIOutput.text("Nothing is waiting for approval."); return }
             for item in pending {
-                print("\(item.app)\(item.site.map { "  new site \($0)" } ?? "")  \(item.requests) request\(item.requests == 1 ? "" : "s") \(Terminal.dot) \(item.signatureValid ? "valid signature" : "signature not valid")\(item.signer.map { " \(Terminal.dot) " + $0 } ?? "")")
-                if let id = item.approvalID { print("  approval id \(id.uuidString)") }
-                for destination in item.destinations.prefix(5) { print("  \(Terminal.next) \(destination.label)") }
+                CLIOutput.text("\(item.app)\(item.site.map { "  new site \($0)" } ?? "")  \(item.requests) request\(item.requests == 1 ? "" : "s") · \(item.signatureValid ? "valid signature" : "signature not valid")\(item.signer.map { " · " + $0 } ?? "")")
+                if let id = item.approvalID { CLIOutput.text("  approval id \(id.uuidString)") }
+                for destination in item.destinations.prefix(5) { CLIOutput.text("  \(Terminal.next) \(destination.label)") }
             }
         case "approve", "deny":
             let usage = "Use \(words[0]) <app-id|approval-id> [--minutes 1…1440 | --duration once|until-quit|hour|forever] [--scope host|domain|anywhere]."
@@ -75,11 +75,11 @@ import KilobatCore
             }
             guard minutes == nil || duration == nil else { throw CLIError(usage) }
             let result = try await decide(words[1], allowed: words[0] == "approve", minutes: minutes, duration: duration, scope: scope)
-            if json { print(String(decoding: try object(["app": words[1], "decided": result.decided, "confirming": result.confirming, "duration": duration?.rawValue ?? (minutes == nil ? "forever" : "minutes")]), as: UTF8.self)); return }
-            if result.confirming { print("Kilobat is asking you to confirm allowing \(words[1]) in its approval window.") }
+            if json { CLIOutput.json(try object(["app": words[1], "decided": result.decided, "confirming": result.confirming, "duration": duration?.rawValue ?? (minutes == nil ? "forever" : "minutes")])); return }
+            if result.confirming { CLIOutput.text("Kilobat is asking you to confirm allowing \(words[1]) in its approval window.") }
             else {
                 let span = minutes.map { " for \($0) minutes" } ?? duration.map { [.once: " once", .untilQuit: " until it quits", .hour: " for an hour", .forever: ""][$0] ?? "" } ?? ""
-                print(result.decided ? "\(Terminal.done) Blocked \(words[1])\(span)." : "\(words[1]) isn’t waiting for approval.")
+                CLIOutput.text(result.decided ? "\(Terminal.done) Blocked \(words[1])\(span)." : "\(words[1]) isn’t waiting for approval.")
             }
         default: throw CLIError("Unknown firewall command.")
         }
@@ -189,16 +189,16 @@ import KilobatCore
             }
             let result = try saveDestinationRule(store, allowed: words[1] == "allow", app: words[2], destination: words[3], port: options["--port"],
                                                  transport: options["--protocol"], direction: options["--direction"], exact: exact, profile: profile, minutes: minutes)
-            if json { print(String(decoding: try object(result), as: UTF8.self)); return }
+            if json { CLIOutput.json(try object(result)); return }
             let proto = (result["protocol"] as? String).map { " over " + $0.uppercased() } ?? ""
-            print("\(Terminal.done) Saved: \(words[1]) \(result["destination"] as? String ?? "") for \(words[2]) in \(result["profile"] as? String ?? "")\(proto)\(exact ? ", exact host only" : "").")
-            print("  Rule id \(result["id"] as? String ?? ""). Enforcement requires the open app and its active signed filter.")
+            CLIOutput.text("\(Terminal.done) Saved: \(words[1]) \(result["destination"] as? String ?? "") for \(words[2]) in \(result["profile"] as? String ?? "")\(proto)\(exact ? ", exact host only" : "").")
+            CLIOutput.text("  Rule id \(result["id"] as? String ?? ""). Enforcement requires the open app and its active signed filter.")
         case "remove":
             guard words.count == 2, let id = UUID(uuidString: words[1]) else { throw CLIError(ruleUsage) }
             guard store.preferences.connectionRules?.contains(where: { $0.id == id }) == true else { throw CLIError("No destination rule has the id \(words[1]). See kilobat rules --json.") }
             store.preferences.connectionRules?.removeAll { $0.id == id }
-            if json { print(String(decoding: try object(["id": words[1], "removed": true]), as: UTF8.self)); return }
-            print("\(Terminal.done) Rule removed.")
+            if json { CLIOutput.json(try object(["id": words[1], "removed": true])); return }
+            CLIOutput.text("\(Terminal.done) Rule removed.")
         default: throw CLIError(ruleUsage)
         }
     }
@@ -225,8 +225,8 @@ import KilobatCore
     }
 
     static func approvals() async throws -> [PendingApproval] {
-        guard AppRelay.appRunning else { throw CLIError("Approvals need the Kilobat app running with its network filter on.") }
-        guard let data = await AppRelay.ask("approvals") else { throw CLIError("The Kilobat app didn’t answer.") }
+        guard AppRelay.appRunning else { throw CLIError("Approvals need the Kilobat app running with its network filter on.", status: .unavailable, hint: "kilobat open") }
+        guard let data = await AppRelay.ask("approvals") else { throw CLIError("The Kilobat app didn’t answer.", status: .deadline, hint: "kilobat doctor") }
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
         return try decoder.decode([PendingApproval].self, from: data)
     }
@@ -234,11 +234,11 @@ import KilobatCore
     /// Blocks apply at once. An allow opens Kilobat's approval window for the person to confirm, so `confirming`
     /// comes back true and `decided` false.
     static func decide(_ app: String, allowed: Bool, minutes: Int?, duration: ApprovalDuration? = nil, scope: ApprovalAnswer.Scope? = nil) async throws -> (decided: Bool, confirming: Bool) {
-        guard AppRelay.appRunning else { throw CLIError("Approvals need the Kilobat app running with its network filter on.") }
+        guard AppRelay.appRunning else { throw CLIError("Approvals need the Kilobat app running with its network filter on.", status: .unavailable, hint: "kilobat open") }
         guard !app.contains("|") else { throw CLIError("Use an app id or an approval id from kilobat approvals.") }
         let length = duration?.rawValue ?? minutes.map(String.init) ?? ""
         guard let data = await AppRelay.ask("decide|\(allowed ? "allow" : "block")|\(app)|\(length)\(scope.map { "," + $0.rawValue } ?? "")"),
-              let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw CLIError("The Kilobat app didn’t answer.") }
+              let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw CLIError("The Kilobat app didn’t answer.", status: .deadline, hint: "kilobat doctor") }
         return (reply["decided"] as? Bool == true, reply["confirming"] as? Bool == true)
     }
 

@@ -11,11 +11,11 @@ import KilobatCore
         case []:
             let value = await report(store)
             if json { try WiFiCLI.printObject(object(value)); return }
-            print(lines(value).joined(separator: "\n"))
+            CLIOutput.text(lines(value).joined(separator: "\n"))
         case ["on"], ["off"]:
             let result = try await set(rest[0] == "on", store: store)
             if json { try WiFiCLI.printObject(result); return }
-            print("\(Terminal.done) " + (result["effect"] as? String ?? ""))
+            CLIOutput.text("\(Terminal.done) " + (result["effect"] as? String ?? ""))
         default: throw CLIError("Use updaters [--json], or updaters on|off.")
         }
     }
@@ -53,11 +53,11 @@ import KilobatCore
 
     static func lines(_ report: UpdaterPause.Report) -> [String] {
         let filter = report.filterActive.map { $0 ? "filter on" : "filter off" } ?? "filter state unknown without the app"
-        var lines = ["Kilobat \(Terminal.dot) updaters",
-                     "  Pause on metered networks: \(report.enabled ? "on" : "off") \(Terminal.dot) \(report.metered ? "metered" : "unmetered") \(Terminal.dot) \(filter)",
+        var lines = ["Kilobat · updaters",
+                     "  Pause on metered networks: \(report.enabled ? "on" : "off") · \(report.metered ? "metered" : "unmetered") · \(filter)",
                      "  " + report.summary, "", "Covered"]
         for helper in report.covered {
-            lines.append("  \(KilobatCLI.pad(helper.name, 24))\(helper.downloads ? "" : Terminal.dim("installs only \(Terminal.dot) "))\(helper.detail)")
+            lines.append("  \(KilobatCLI.pad(helper.name, 24))\(helper.downloads ? "" : Terminal.dim("installs only · "))\(helper.detail)")
         }
         lines += ["", "Got through on this network"]
         switch report.gotThrough {
@@ -65,7 +65,7 @@ import KilobatCore
         case let rows? where rows.isEmpty: lines.append("  No update bytes seen on this network.")
         case let rows?:
             for row in rows {
-                let shared = row.shared ? Terminal.dim(" \(Terminal.dot) shared with other downloads, for " + row.forUpdaters.joined(separator: ", ")) : ""
+                let shared = row.shared ? Terminal.dim(" · shared with other downloads, for " + row.forUpdaters.joined(separator: ", ")) : ""
                 lines.append("  \(KilobatCLI.pad(row.name, 24))\(TrafficFormat.bytes(row.bytes))\(shared)")
             }
         }

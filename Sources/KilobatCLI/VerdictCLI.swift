@@ -57,19 +57,19 @@ import KilobatCore
         let options = try parse(args)
         if let count = options.blocked {
             let inspections = await blocked(count)
-            if options.json { print(String(decoding: try FirewallCLI.encode(Array(inspections)), as: UTF8.self)); return }
-            if inspections.isEmpty { print("No blocked attempts recorded. They appear once Kilobat's network filter is on and blocks something."); return }
+            if options.json { CLIOutput.json(try FirewallCLI.encode(Array(inspections))); return }
+            if inspections.isEmpty { CLIOutput.text("No blocked attempts recorded. They appear once Kilobat's network filter is on and blocks something."); return }
             for inspection in inspections {
                 let when = inspection.date?.formatted(date: .abbreviated, time: .standard) ?? ""
-                print(Terminal.dim(when) + "  " + subject(inspection))
-                print(text(inspection, indent: "  ") + "\n")
+                CLIOutput.text(Terminal.dim(when) + "  " + subject(inspection))
+                CLIOutput.text(text(inspection, indent: "  ") + "\n")
             }
             return
         }
         let inspection = await inspect(host: options.host, app: options.app, port: options.port, direction: options.direction)
-        if options.json { print(String(decoding: try FirewallCLI.encode(inspection), as: UTF8.self)); return }
-        print(subject(inspection))
-        print(text(inspection, indent: ""))
+        if options.json { CLIOutput.json(try FirewallCLI.encode(inspection)); return }
+        CLIOutput.text(subject(inspection))
+        CLIOutput.text(text(inspection, indent: ""))
     }
 
     /// Asks the running app first: it knows who holds an app (Send later, call mode, a stream) and whether its filter runs.
@@ -105,18 +105,18 @@ import KilobatCore
     static func subject(_ inspection: RuleInspection) -> String {
         let destination = (inspection.host ?? inspection.address).map { $0 + (inspection.port.map { ":" + $0 } ?? "") }
         let who = inspection.appName ?? "Any app"
-        return [destination.map { "\(who) \(Terminal.next) \($0)" } ?? who, inspection.direction].joined(separator: " \(Terminal.dot) ")
+        return [destination.map { "\(who) \(Terminal.next) \($0)" } ?? who, inspection.direction].joined(separator: " · ")
     }
 
     static func text(_ inspection: RuleInspection, indent: String) -> String {
         var lines: [String] = []
         for rule in inspection.rules {
             let line: String = switch rule.role {
-            case .decided: rule.verdict == .block ? Terminal.warning(rule.line) : Terminal.success(rule.line)
+            case .decided: rule.verdict == .block ? Terminal.accent(rule.line) : Terminal.accent(rule.line)
             case .alsoMatched, .note: rule.line
             }
             lines.append(indent + line)
-            lines.append(indent + Terminal.dim("  change: " + rule.change.label + (rule.change.command.map { " \(Terminal.dot) " + $0 } ?? "")))
+            lines.append(indent + Terminal.dim("  change: " + rule.change.label + (rule.change.command.map { " · " + $0 } ?? "")))
         }
         lines.append(indent + Terminal.dim(inspection.recorded ? "As the filter recorded it, in the order it checks rules." : "Your rules as they are now, in the order the filter checks them."))
         if let note = inspection.note { lines.append(indent + note) }

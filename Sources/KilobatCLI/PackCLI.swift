@@ -11,7 +11,7 @@ import KilobatCore
         let app = await WiFiCLI.connection()
         let result = try perform(parsed.command, store: store, app: app)
         if parsed.json { try WiFiCLI.printObject(result); return }
-        print(lines(parsed.command, result: result, store: store).joined(separator: "\n"))
+        CLIOutput.text(lines(parsed.command, result: result, store: store).joined(separator: "\n"))
     }
 
     /// Shared by the CLI and MCP: carries out the command and returns its JSON.
@@ -122,17 +122,17 @@ import KilobatCore
             return lines
         }
         if !lines.isEmpty { lines.append("") }
-        lines.append("Kilobat \(Terminal.dot) data packs")
+        lines.append("Kilobat · data packs")
         let current = result["current"] as? String
         for status in packs {
             let live = status.state == .active || status.state == .usedUp || status.state == .upcoming
-            let marker = status.pack.id.uuidString == current ? Terminal.live : live ? Terminal.pending : Terminal.muted(Terminal.dot)
+            let marker = status.pack.id.uuidString == current ? Terminal.live : live ? Terminal.pending : Terminal.dim("·")
             let line = "\(marker) \(KilobatCLI.pad(status.pack.name, 20))\(status.line())"
             lines.append(status.early ? Terminal.failure(line) : live ? line : Terminal.dim(line))
             guard live else { continue }
-            var detail = "\(TrafficFormat.bytes(status.used)) of \(TrafficFormat.bytes(status.pack.bytes)) used \(Terminal.dot) \(status.pack.networks.summary)"
-            if let perDay = status.perDay, perDay > 0 { detail += " \(Terminal.dot) about \(TrafficFormat.bytes(UInt64(perDay))) a day" + (status.settling ? " so far" : "") }
-            if let correction = status.pack.correction { detail += " \(Terminal.dot) corrected \(correction.at.formatted(date: .abbreviated, time: .shortened))" }
+            var detail = "\(TrafficFormat.bytes(status.used)) of \(TrafficFormat.bytes(status.pack.bytes)) used · \(status.pack.networks.summary)"
+            if let perDay = status.perDay, perDay > 0 { detail += " · about \(TrafficFormat.bytes(UInt64(perDay))) a day" + (status.settling ? " so far" : "") }
+            if let correction = status.pack.correction { detail += " · corrected \(correction.at.formatted(date: .abbreviated, time: .shortened))" }
             lines.append(Terminal.dim("  " + KilobatCLI.pad("", 20) + detail))
         }
         lines += ["", Terminal.dim("  " + DataPackStatus.limits + " Run kilobat pack correct <GB-left>.")]

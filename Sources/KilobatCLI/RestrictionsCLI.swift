@@ -29,9 +29,9 @@ enum RestrictionsCLI {
             throw CLIError(error.localizedDescription)
         }
         if json {
-            print(String(decoding: try DiagnosticsCLI.encode(report), as: UTF8.self))
+            CLIOutput.json(try DiagnosticsCLI.encode(report))
             return
         }
-        print(report.text)
+        CLIOutput.text(report.text)
     }
 }
