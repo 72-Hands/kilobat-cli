@@ -111,6 +111,9 @@ swift build -c release
 .build/release/kilobat --help
 ```
 
+For a plain SwiftPM build, `kilobat version` reports the compiled version and `unknown` for the commit and date.
+Packaged builds read those fields from their accompanying `kilobat-build.txt`.
+
 Run the tests with `swift test`.
 
 ## MCP tool reference

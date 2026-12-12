@@ -267,7 +267,7 @@ struct KilobatCLI {
             }
         case "version":
             try allow(args, ["--json"])
-            let build = await CLIBuildVersion.load()
+            let build = CLIBuildVersion.load()
             if args.contains("--json") { try CLIOutput.object(build.fields) }
             else { CLIOutput.text("kilobat \(version) (\(build.commit) \(build.date))") }
         case "login", "logout", "auth":

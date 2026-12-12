@@ -1,5 +1,4 @@
 import Foundation
-import KilobatCore
 
 struct CLIBuildVersion {
     let commit: String
@@ -9,7 +8,7 @@ struct CLIBuildVersion {
         ["version": KilobatCLI.version, "commit": commit, "date": date]
     }
 
-    static func load() async -> Self {
+    static func load() -> Self {
         let executable = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
         let folder = executable.deletingLastPathComponent()
         let directories = folder.lastPathComponent == "Helpers"
@@ -19,16 +18,7 @@ struct CLIBuildVersion {
             if let data = try? String(contentsOf: directory.appendingPathComponent("kilobat-build.txt"), encoding: .utf8),
                let version = parse(data) { return version }
         }
-        // SwiftPM source builds have no packaging step. Only look in the checkout that contains
-        // the executable, never the user's working directory.
-        var parent = folder
-        for _ in 0..<6 {
-            if FileManager.default.fileExists(atPath: parent.appendingPathComponent("Sources/KilobatCLI/KilobatCLI.swift").path) {
-                let result = await CommandRunner.run("/usr/bin/git", ["-C", parent.path, "log", "-1", "--format=%h %cs"], timeout: 2)
-                if result.status == 0, let version = parse(result.output) { return version }
-            }
-            parent.deleteLastPathComponent()
-        }
+        // A plain SwiftPM build has no stamp, and the checkout can change after compilation.
         return Self(commit: "unknown", date: "unknown")
     }
 
