@@ -115,16 +115,21 @@ Run the tests with `swift test`.
 
 ## MCP tool reference
 
-The following names and titles are defined in [v0.54.3](https://github.com/seifip/kilobat-cli/tree/v0.54.3/Sources/KilobatCLI/MCPCLI.swift). Use your installed server's `tools/list` for its full descriptions, input schemas, and annotations. Availability and returned data can depend on the companion app, its license tier, permissions, and configuration.
+The table is generated from the tools registered by [the public CLI](Sources/KilobatCLI/MCPCLI.swift). Use your installed server's `tools/list` for its full descriptions, input schemas, and annotations. Availability and returned data can depend on the companion app, its license tier, permissions, and configuration.
+
+After building the CLI, run `python3 script/test_mcp.py` to check the table against MCP discovery over stdio. The check sends no tool calls. Run `python3 script/test_mcp.py --write-catalog` to refresh the table after changing a tool's name, title, or registration order.
 
 <details>
 <summary>Browse the MCP tools</summary>
 
-| Tool | Purpose |
+<!-- BEGIN MCP TOOL CATALOGUE -->
+| Tool | Title |
 | --- | --- |
 | `get_status` | Live traffic snapshot |
 | `diagnose_network` | Diagnose connection |
 | `scan_wifi` | Nearby Wi-Fi networks |
+| `watch_wifi` | Watch Wi-Fi signal over time |
+| `get_wifi_steering` | Band steering and sticky clients |
 | `run_speedtest` | Speed and bufferbloat test |
 | `get_usage_report` | Usage history |
 | `compare_usage` | Compare with a router or provider |
@@ -145,6 +150,7 @@ The following names and titles are defined in [v0.54.3](https://github.com/seifi
 | `list_connections` | Open connections by process |
 | `list_devices` | Devices on the local network |
 | `trace_route` | Trace the route to a host |
+| `watch_route` | Watch the route to a host over time |
 | `get_route_history` | Route to a host over time |
 | `compare_speed_tests` | Why two speed tests differ |
 | `get_plan_check` | Speed against the plan |
@@ -154,6 +160,7 @@ The following names and titles are defined in [v0.54.3](https://github.com/seifi
 | `get_service_speed` | Real speed to GitHub, iCloud, Steam and more |
 | `get_hotspot_throttling` | Is the carrier capping the phone hotspot? |
 | `get_exit_path` | Where traffic leaves: VPN and public IP |
+| `get_network_path` | Other software in the network path, and who answers DNS |
 | `run_lan_test` | Throughput to a device on the network |
 | `list_networks` | Known networks |
 | `get_conditions` | Conditions for a long run |
@@ -175,6 +182,7 @@ The following names and titles are defined in [v0.54.3](https://github.com/seifi
 | `get_household` | Paired Macs on the home network |
 | `get_home_usage` | Every device's usage at home |
 | `check_smart_home` | Matter, Thread and HomeKit check |
+| `get_country_restrictions` | Expected restrictions for a country |
 | `service_status` | Is it them or me? |
 | `explain_connection` | What is this process or host? |
 | `get_captive_portal` | Wi-Fi sign-in page (captive portal) |
@@ -192,14 +200,24 @@ The following names and titles are defined in [v0.54.3](https://github.com/seifi
 | `get_app_bandwidth` | One app's bandwidth over time |
 | `get_access_policy` | Connections an app declares |
 | `set_new_app_mode` | How new apps are treated |
+| `set_ask_destinations` | Ask before an app reaches a new destination |
+| `get_connection_log` | This session's allowed and blocked connections |
+| `list_new_apps` | New apps to review |
+| `get_settings` | Every Kilobat setting |
+| `change_settings` | Change Kilobat settings |
+| `get_approval_guide` | How to help the user decide about new apps |
+| `set_profile_goal` | Save what the user wants from this profile |
 | `list_approvals` | Apps waiting for approval |
 | `decide_approval` | Allow or block a waiting app |
 | `block_destination` | Block a domain or IP |
+| `set_destination_rule` | Allow or block one app's destination |
 | `list_blocked_connections` | Recently blocked connections |
 | `explain_verdict` | Why Kilobat allows or blocks a connection |
 | `clear_history` | Clear history or forget a site |
 | `check_host_reputation` | Is a host known to be malicious? |
 | `get_protection_status` | Protection status |
+| `get_blocklists` | Blocklist subscriptions |
+| `set_blocklist` | Subscribe to or remove a blocklist |
 | `set_protection` | Change Protection |
 | `run_stutter_test` | Find latency spikes |
 | `get_game_ping` | Ping game data centers |
@@ -207,6 +225,7 @@ The following names and titles are defined in [v0.54.3](https://github.com/seifi
 | `get_bluetooth_audio` | Bluetooth audio: why headphones crackle |
 | `check_local_network` | Can I cast or print here? |
 | `set_airdrop_visibility` | Change AirDrop visibility |
+<!-- END MCP TOOL CATALOGUE -->
 
 </details>
 

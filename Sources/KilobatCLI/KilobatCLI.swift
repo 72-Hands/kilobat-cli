@@ -9,9 +9,11 @@ struct KilobatCLI {
         // English whatever the Mac's language: scripts and agents parse what the CLI and MCP server print from KilobatCore.
         let defaults = UserDefaults.standard
         defaults.setVolatileDomain(defaults.volatileDomain(forName: UserDefaults.argumentDomain).merging(["AppleLanguages": ["en"]]) { $1 }, forName: UserDefaults.argumentDomain)
+        let arguments = Array(CommandLine.arguments.dropFirst())
         do {
-            try await run(Array(CommandLine.arguments.dropFirst()))
-            if LocalFiles.refusedWrites > 0 {
+            try await run(arguments)
+            // MCP reports refusals in the result of the individual tool call.
+            if arguments.first != "mcp", LocalFiles.refusedWrites > 0 {
                 FileHandle.standardError.write(Data("kilobat: nothing was changed. preferences.json was saved by a newer Kilobat than this command line; update the command line.\n".utf8))
                 exit(1)
             }

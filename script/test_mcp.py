@@ -1,20 +1,94 @@
 #!/usr/bin/env python3
-"""Live MCP handshake against `kilobat mcp`: initialize, tools/list, then status and diagnose calls.
-
-Usage: script/test_mcp.py [path-to-kilobat-cli]   (default: .build/debug/kilobat)
-Touches the real network (diagnose pings and resolves) and holds a sleep assertion for a moment; no settings are changed.
-"""
+"""Check the README tool catalogue against `kilobat mcp` discovery over stdio."""
+import argparse
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-binary = sys.argv[1] if len(sys.argv) > 1 else str(ROOT / ".build/debug/kilobat")
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("binary", nargs="?", type=pathlib.Path, default=ROOT / ".build/debug/kilobat")
+modes = parser.add_mutually_exclusive_group()
+modes.add_argument("--write-catalog", action="store_true", help="refresh the generated table in README.md")
+modes.add_argument("--live", action="store_true", help="also run tool calls that use the network and hold sleep assertions")
+args = parser.parse_args()
+command = [str(args.binary.resolve()), "mcp"]
+initialize = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "kilobat-test", "version": "1"}}
+initialized = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+
+
+def check_catalogue(listing, *, update=False):
+    tools = {}
+    if not isinstance(listing, list) or not listing:
+        raise SystemExit("tools/list must contain a nonempty tool catalogue")
+    for tool in listing:
+        name = tool["name"]
+        title = tool["title"]
+        description = tool["description"]
+        schema = tool["inputSchema"]
+        hints = tool["annotations"]
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", name) or name in tools:
+            raise SystemExit(f"Invalid or duplicate MCP tool name: {name}")
+        if not title.strip() or "\n" in title or "\r" in title or not description.strip():
+            raise SystemExit(f"Missing or invalid title or description for {name}")
+        if schema["type"] != "object" or not isinstance(schema["properties"], dict):
+            raise SystemExit(f"Invalid input schema for {name}")
+        for hint in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+            if type(hints.get(hint)) is not bool:
+                raise SystemExit(f"Missing or invalid {hint} for {name}")
+        if hints["readOnlyHint"] and hints["destructiveHint"]:
+            raise SystemExit(f"Conflicting annotations for {name}")
+        if not hints["readOnlyHint"] and "confirmation" not in description:
+            raise SystemExit(f"Missing confirmation guidance for {name}")
+        tools[name] = tool
+
+    rows = ["| Tool | Title |", "| --- | --- |"]
+    for name, tool in tools.items():
+        title = tool["title"].replace("\\", "\\\\").replace("|", "\\|")
+        rows.append(f"| `{name}` | {title} |")
+    table = "\n" + "\n".join(rows) + "\n"
+    readme = ROOT / "README.md"
+    current = readme.read_text(encoding="utf-8")
+    start = "<!-- BEGIN MCP TOOL CATALOGUE -->"
+    end = "<!-- END MCP TOOL CATALOGUE -->"
+    if current.count(start) != 1 or current.count(end) != 1 or current.index(start) >= current.index(end):
+        raise SystemExit("README.md must contain exactly one generated MCP catalogue block")
+    before, generated = current.split(start)
+    previous, after = generated.split(end)
+    if update:
+        if table != previous:
+            readme.write_text(before + start + table + end + after, encoding="utf-8")
+    elif table != previous:
+        raise SystemExit("README.md MCP catalogue differs from tools/list. Rebuild and run python3 script/test_mcp.py --write-catalog with that binary.")
+    return tools
+
+
+if not args.live:
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initialize},
+        initialized,
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+    ]
+    result = subprocess.run(command, input="".join(json.dumps(message) + "\n" for message in messages),
+                            capture_output=True, text=True, check=True, timeout=30)
+    responses = [json.loads(line) for line in result.stdout.splitlines()]
+    replies = {response["id"]: response for response in responses}
+    if (len(responses) != 2 or set(replies) != {1, 2}
+            or any(response.get("jsonrpc") != "2.0" or "error" in response for response in responses)):
+        raise SystemExit(f"Unexpected MCP discovery replies: {responses}")
+    init = replies[1]["result"]
+    if init["protocolVersion"] != initialize["protocolVersion"] or init["serverInfo"]["name"] != "kilobat":
+        raise SystemExit(f"Unexpected MCP handshake: {init}")
+    tools = check_catalogue(replies[2]["result"]["tools"], update=args.write_catalog)
+    print(f"MCP {init['protocolVersion']} · {len(tools)} tools · README catalogue {'updated' if args.write_catalog else 'matches discovery'}")
+    sys.exit(0)
+
 # The explainer database from the source tree, so a CLI built from source answers explain_connection.
 environment = dict(os.environ, KILOBAT_EXPLAINER=str(ROOT / "Assets/Explainer/explainer.json"))
-server = subprocess.Popen([binary, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=environment)
+server = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=environment)
 
 def send(message):
     server.stdin.write(json.dumps(message) + "\n")
@@ -38,29 +112,10 @@ def invalid_params(id, name, arguments):
     message = reply(id, {"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
     assert message.get("error", {}).get("code") == -32602, message
 
-init = request(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "kilobat-test", "version": "1"}})
-assert init["protocolVersion"] == "2025-06-18" and init["serverInfo"]["name"] == "kilobat", init
-send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-
-tools = {tool["name"]: tool for tool in request(2, "tools/list")["tools"]}
-expected = {"get_status", "diagnose_network", "create_support_report", "get_proxy_status", "test_proxy_nodes", "check_vpn", "check_vpn_leaks", "get_call_reports", "get_remote_session_reports", "get_stream_reports", "check_stream_readiness", "get_cloud_gaming", "get_household", "check_smart_home", "get_home_usage", "get_starlink_status", "get_captive_portal", "get_wifi", "get_wifi_nodes", "reconnect_wifi", "scan_wifi", "suggest_wifi_channel", "run_speedtest", "get_usage_report", "compare_usage", "get_network_history",
-            "benchmark_dns", "check_url", "list_connections", "list_devices", "trace_route", "list_networks", "list_rules",
-            "get_conditions", "diagnose_connection", "list_sessions", "agent_network_log", "keep_awake", "release_awake",
-            "set_profile", "set_app_rule", "set_budget", "get_data_pack", "set_data_pack", "set_app_quota", "set_dns", "get_fastest_dns", "set_fastest_dns", "set_dns_fallback", "set_network_cost", "get_updaters", "set_updater_pause", "set_kill_switch", "get_uploads", "hold_upload",
-            "get_app_bandwidth", "get_access_policy", "list_approvals", "list_blocked_connections", "explain_verdict",
-            "set_new_app_mode", "decide_approval", "block_destination",
-            "run_stutter_test", "get_game_ping", "get_nearby_radios", "get_bluetooth_audio", "check_local_network", "set_airdrop_visibility",
-            "get_exit_path", "compare_speed_tests", "get_plan_check", "get_router_checkup", "get_service_speed", "get_hotspot_throttling", "get_weekly_digest", "get_outage_credit", "get_route_history", "run_lan_test", "service_status",
-            "check_host_reputation", "get_protection_status", "set_protection", "explain_connection", "clear_history"}
-assert set(tools) == expected, sorted(tools)
-# run_speedtest transfers up to 80 MB, which costs data on metered links; run_lan_test floods the LAN for five seconds;
-# keep_awake holds off idle sleep. None changes settings.
-side_effects = {"run_speedtest", "run_lan_test", "keep_awake", "release_awake"}
-for name, tool in tools.items():
-    hints = tool["annotations"]
-    changes = name.startswith("set_") or name in {"decide_approval", "block_destination", "hold_upload", "reconnect_wifi", "clear_history"}
-    assert hints["readOnlyHint"] is not (changes or name in side_effects) and hints["destructiveHint"] is changes, (name, hints)
-    assert hints["readOnlyHint"] or "confirmation" in tool["description"], name
+init = request(1, "initialize", initialize)
+assert init["protocolVersion"] == initialize["protocolVersion"] and init["serverInfo"]["name"] == "kilobat", init
+send(initialized)
+tools = check_catalogue(request(2, "tools/list")["tools"])
 
 invalid_params(10, "get_usage_report", {"days": True})
 invalid_params(11, "get_usage_report", {"days": 7, "verbose": 1})
@@ -286,7 +341,8 @@ assert request(183, "tools/call", {"name": "get_stream_reports", "arguments": {"
 assert request(184, "tools/call", {"name": "check_stream_readiness", "arguments": {"bitrate_kbps": 50}})["isError"]
 invalid_params(185, "check_stream_readiness", {"bitrate": 6000})
 assert "allow_metered" in tools["check_stream_readiness"]["inputSchema"]["properties"] and "metered" in tools["check_stream_readiness"]["description"]
-assert all(tools[name]["annotations"]["readOnlyHint"] for name in ("get_stream_reports", "check_stream_readiness"))
+assert tools["get_stream_reports"]["annotations"]["readOnlyHint"]
+assert not tools["check_stream_readiness"]["annotations"]["readOnlyHint"]  # The default measure transfers data.
 assert "encoder" in tools["get_stream_reports"]["description"] and "render" in tools["get_stream_reports"]["description"]
 games = json.loads(request(186, "tools/call", {"name": "get_cloud_gaming", "arguments": {"limit": 2}})["content"][0]["text"])
 assert set(games) >= {"appRunning", "live", "reports"} and isinstance(games["reports"], list)

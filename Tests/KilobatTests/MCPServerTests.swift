@@ -106,6 +106,45 @@ import Testing
         #expect(output.reply(1) == nil)
     }
 
+    @Test func testRefusedPreferenceWriteBelongsToItsOwnConcurrentCall() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let writable = root.appendingPathComponent("writable")
+        let newer = root.appendingPathComponent("newer")
+        try FileManager.default.createDirectory(at: newer, withIntermediateDirectories: true)
+        let newerFile = newer.appendingPathComponent("preferences.json")
+        let newerBytes = Data("{\"schema\":\(SavedPreferences.currentSchema + 1)}".utf8)
+        try newerBytes.write(to: newerFile)
+
+        let (started, start) = AsyncStream<Void>.makeStream()
+        let (canSave, release) = AsyncStream<Void>.makeStream()
+        let tool = MCPTool(name: "fixture", title: "Fixture", description: "Save synthetic preferences", annotations: MCPToolAnnotations(readOnly: false)) { arguments, _ in
+            let refused = arguments["newer"] as? Bool == true
+            if !refused {
+                start.finish()
+                for await _ in canSave {}
+            }
+            defer { if refused { release.finish() } }
+            let store = TrafficStore(directory: refused ? newer : writable, startMonitoring: false, recordHistory: false, ownsFiles: false)
+            store.preferences.limitGB = 9
+            return .text("saved")
+        }
+        let output = Output(), server = server(output, tools: [tool])
+        server.receive(Data(#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fixture"}}"#.utf8))
+        for await _ in started {}
+        await send(server, #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fixture","arguments":{"newer":true}}}"#)
+
+        let accepted = try #require(output.reply(1)?["result"] as? [String: Any])
+        #expect(accepted["isError"] == nil)
+        #expect((accepted["content"] as? [[String: String]])?.first?["text"] == "saved")
+        let refused = try #require(output.reply(2)?["result"] as? [String: Any])
+        #expect(refused["isError"] as? Bool == true)
+        #expect((refused["content"] as? [[String: String]])?.first?["text"]?.contains("preferences.json was left unchanged") == true)
+        #expect(try Data(contentsOf: newerFile) == newerBytes)
+        let saved = try JSONDecoder().decode(SavedPreferences.self, from: Data(contentsOf: writable.appendingPathComponent("preferences.json")))
+        #expect(saved.limitGB == 9)
+    }
+
     @Test func testUsageSummaryTotalsDaysAndTopApps() {
         var calendar = Calendar(identifier: .gregorian); calendar.timeZone = TimeZone(identifier: "UTC")!
         let now = Date(timeIntervalSince1970: 1_800_000_000)   // 2027-01-15 08:00 UTC

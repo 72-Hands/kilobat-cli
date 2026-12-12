@@ -1,8 +1,31 @@
 import Foundation
 import Testing
+@testable import KilobatCLI
 @testable import KilobatCore
 
 struct PublicResourceTests {
+    @MainActor @Test func publicToolReferenceMatchesDiscovery() async throws {
+        let server = MCPServer(name: "kilobat", title: "Kilobat", version: "test", instructions: MCPCLI.instructions, tools: MCPCLI.tools) { _ in }
+        let reply = await server.respond(to: ["jsonrpc": "2.0", "method": "tools/list", "id": 1])
+        let result = try #require(reply?["result"] as? [String: Any])
+        let tools = try #require(result["tools"] as? [[String: Any]])
+        #expect(!tools.isEmpty)
+
+        let readme = try String(contentsOf: RepoFiles.root.appendingPathComponent("README.md"), encoding: .utf8)
+        let start = readme.components(separatedBy: "<!-- BEGIN MCP TOOL CATALOGUE -->")
+        try #require(start.count == 2)
+        let end = start[1].components(separatedBy: "<!-- END MCP TOOL CATALOGUE -->")
+        try #require(end.count == 2)
+        let rows = try tools.map { tool in
+            let name = try #require(tool["name"] as? String)
+            let title = try #require(tool["title"] as? String)
+            let escapedTitle = title.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "|", with: "\\|")
+            return "| `\(name)` | \(escapedTitle) |"
+        }
+        let table = (["", "| Tool | Title |", "| --- | --- |"] + rows + [""]).joined(separator: "\n")
+        #expect(end[0] == table, "Rebuild kilobat and run python3 script/test_mcp.py --write-catalog")
+    }
+
     @Test func publicPackageBundlesOfflineLookupData() throws {
         let resource = try #require(GeoIP.resources.first)
         // The first lookup is the SwiftPM module bundle, independent of an installed app.

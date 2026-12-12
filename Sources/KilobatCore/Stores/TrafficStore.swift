@@ -1351,13 +1351,19 @@ enum HistoryLines {
 public enum LocalFiles {
     private struct State { var moves = true; var refused = 0 }
     private static let state = OSAllocatedUnfairLock(initialState: State())
+    // Each MCP call gets its own flag, inherited across awaits and by child tasks.
+    @TaskLocal static var requestRefusedWrite: OSAllocatedUnfairLock<Bool>?
+
     public static var movesUnreadableAside: Bool {
         get { state.withLock { $0.moves } }
         set { state.withLock { $0.moves = newValue } }
     }
     /// Saves a visiting process declined because it couldn't read the file it would have replaced.
     public static var refusedWrites: Int { state.withLock { $0.refused } }
-    public static func noteRefusedWrite() { state.withLock { $0.refused += 1 } }
+    public static func noteRefusedWrite() {
+        state.withLock { $0.refused += 1 }
+        requestRefusedWrite?.withLock { $0 = true }
+    }
 }
 
 enum StoredJSON {
