@@ -161,12 +161,22 @@ import KilobatCore
             guard words.count == 2, BlocklistSubscription.set(words[1], on: words[0] == "on", in: &store.preferences) else { throw CLIError("No subscription has the id \(words.dropFirst().first ?? ""). See kilobat blocklists.") }
             if !json { CLIOutput.text("\(Terminal.done) \(words[1]) \(words[0]).") }
         case "update":
+            var steps = json ? nil : TerminalSteps("Update blocklists")
+            steps?.step(.running, "Checking subscriptions")
             let app = await ProtectCLI.appState()
             let lists = ProtectionPreferences.lists(store.preferences, pro: app.pro ?? true)
-            guard !ProtectionPreferences.subscriptions(store.preferences).isEmpty else { throw CLIError("No blocklist subscriptions are on. Add one with kilobat blocklists add <https-url>.") }
+            let subscriptions = ProtectionPreferences.subscriptions(store.preferences)
+            guard !subscriptions.isEmpty else { throw CLIError("No blocklist subscriptions are on. Add one with kilobat blocklists add <https-url>.") }
             let updater = ProtectionUpdater()
-            _ = await updater.update(ProtectionPreferences.subscriptions(store.preferences), force: true)
+            steps?.step(.done, "Subscriptions loaded")
+            steps?.group()
+            steps?.step(.running, "Refreshing blocklists")
+            let state = await updater.update(subscriptions, force: true)
+            steps?.downloads(subscriptions, state: state)
             updater.build(lists, known: ProtectCLI.knownHosts())
+            steps?.step(.done, "Filter index built")
+            steps?.group()
+            steps?.close("kilobat blocklists list", "Review subscriptions")
             if !json { CLIOutput.text("Updated. The app hands the new lists to its filter within a few minutes.") }
         default: throw CLIError(blocklistsUsage)
         }

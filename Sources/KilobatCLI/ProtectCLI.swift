@@ -23,12 +23,21 @@ import KilobatCore
             if on, parts.contains(where: { $0 != .trackers }), app.pro == false { CLIOutput.text("Threats and the agent guard are part of Kilobat Pro; the app enforces them once Pro is active.") }
             if on, app.filterActive != true { CLIOutput.text("Kilobat's network filter enforces it: open Kilobat and turn the filter on.") }
         case .update(let json):
+            var steps = json ? nil : TerminalSteps("Update protection")
+            steps?.step(.running, "Checking protection settings")
             let app = await appState()
             let lists = ProtectionPreferences.lists(store.preferences, pro: app.pro ?? true)
             guard !lists.isEmpty else { throw CLIError("Protection is off, so there's nothing to download. Turn it on with kilobat protect on.") }
             let updater = ProtectionUpdater()
+            steps?.step(.done, "Protection lists selected")
+            steps?.group()
+            steps?.step(.running, "Refreshing protection lists")
             let state = await updater.update(lists, force: true)
+            steps?.downloads(lists, state: state)
             let index = updater.build(lists, known: knownHosts())
+            steps?.step(.done, "Filter index built")
+            steps?.group()
+            steps?.close("kilobat protection show", "Check protection status")
             let status = ProtectionStatus.make(store.preferences, pro: app.pro, filterActive: app.filterActive, state: state, index: index)
             if json { CLIOutput.json(try encode(status)); return }
             for list in status.lists {

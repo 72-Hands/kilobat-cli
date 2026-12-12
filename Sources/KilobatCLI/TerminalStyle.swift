@@ -6,7 +6,7 @@ import Darwin
 struct TerminalStyle: Sendable {
     enum Depth { case dumb, plain, ansi16, ansi256, trueColour }
     enum Role {
-        case text, bold, accent, name, secondary, muted, success, warning, failure, tile, mark
+        case text, bold, accent, name, secondary, muted, success, warning, failure, tile, mark, url
     }
     let depth: Depth
     let light: Bool
@@ -20,7 +20,7 @@ struct TerminalStyle: Sendable {
         let force = env["CLICOLOR_FORCE"].map { !$0.isEmpty && $0 != "0" } ?? false
         let disableColour = noColor || env["NO_COLOR"]?.isEmpty == false ||
             ["1", "true", "yes", "on"].contains(env["KILOBAT_NO_COLOR"]?.lowercased() ?? "")
-        if term == "dumb" || env["LC_ALL"] == "C" { depth = .dumb }
+        if term == "dumb" || (descriptor == STDOUT_FILENO && env["LC_ALL"] == "C") { depth = .dumb }
         else if disableColour || (!force && isatty(descriptor) == 0) { depth = .plain }
         else if ["truecolor", "24bit"].contains(env["COLORTERM"]?.lowercased() ?? "") || term.hasSuffix("-direct") { depth = .trueColour }
         else if term.contains("256color") { depth = .ansi256 }
@@ -60,6 +60,7 @@ struct TerminalStyle: Sendable {
         switch role {
         case .text: return text
         case .bold: prefix = bold
+        case .url: prefix = Terminal.marker("4") + (depth == .trueColour ? Terminal.marker(light ? "58;2;110;110;110" : "58;2;143;143;143") : "")
         case .accent, .name:
             prefix = (role == .name ? bold : "") + (light ? colour(0x5b3fd9, 62, 95) : colour(0xb096fa, 141, 95))
         case .secondary: prefix = light ? colour(0x565656, 240, 30) : colour(0xa8a8a8, 248, 37)
@@ -79,8 +80,8 @@ struct TerminalStyle: Sendable {
 
     /// Wrap visible text before adding ANSI sequences. Keep arguments intact,
     /// preserve alignment gaps, and restart each style on continuation lines.
-    func line(_ spans: [(Role, String)], indent: Int = 2) -> String {
-        let limit = width
+    func line(_ spans: [(Role, String)], indent: Int = 2, inset: Int = 0) -> String {
+        let limit = max(1, width - inset)
         var output = "", column = 0, gap = 0
         for (role, value) in spans {
             var run = ""

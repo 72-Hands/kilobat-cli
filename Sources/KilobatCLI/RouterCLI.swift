@@ -31,6 +31,21 @@ enum RouterCLI {
             CLIOutput.json(try JSONSerialization.data(withJSONObject: ["routers": value, "privacy": RouterSetup.privacy], options: [.sortedKeys, .withoutEscapingSlashes]))
             return
         }
+        if var steps = TerminalSteps("Connect your router") {
+            steps.step(.done, "The CLI never takes a router password")
+            steps.action(1, "Open Kilobat Pro › Devices › Connect your router")
+            for kind in kinds {
+                steps.group()
+                steps.step(.waiting, kind.name)
+                for (index, step) in RouterSetup.steps(kind).enumerated() {
+                    steps.action(index + 1, step)
+                }
+            }
+            steps.group()
+            steps.detail(RouterSetup.privacy)
+            steps.close("kilobat router list", "Check device traffic")
+            return
+        }
         CLIOutput.text("Connect your router in the Kilobat app (Kilobat Pro): Devices › Connect your router. The CLI never takes a router password.")
         for kind in kinds {
             CLIOutput.text("\n\(kind.name)")

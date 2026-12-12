@@ -47,7 +47,9 @@ struct KilobatCLI {
             let deadline = options.timeout.map { seconds in
                 let timer = DispatchSource.makeTimerSource(queue: .global())
                 timer.schedule(deadline: .now() + seconds)
-                timer.setEventHandler {
+                // The main actor can be blocked reading stdin. The deadline
+                // must be able to report the error on the timer's own queue.
+                timer.setEventHandler { @Sendable in
                     Terminal.leave()
                     exit(CLIOutput.$active.withValue(output) {
                         output.finish(CLIError("The command timed out. Its outcome may be unknown.", status: .deadline))
@@ -235,6 +237,29 @@ struct KilobatCLI {
         case "update":
             try allow(args, [])
             let path = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().path
+            if var steps = TerminalSteps("Update Kilobat") {
+                switch CommandLineTool.source(resolved: path) {
+                case .app:
+                    steps.step(.done, "This copy updates with Kilobat.app")
+                    steps.group()
+                    steps.step(.waiting, "Check for updates in the app")
+                    steps.action(1, "Open the Kilobat menu")
+                    steps.action(2, "Choose Check for updates…")
+                case .homebrew:
+                    steps.step(.done, "Installed with Homebrew")
+                    steps.group()
+                    steps.step(.waiting, "Upgrade with Homebrew")
+                    steps.action(1, "Run brew upgrade seifip/kilobat/kilobat")
+                case .other:
+                    steps.step(.done, "Standalone command-line tool detected")
+                    steps.group()
+                    steps.step(.waiting, "Download the latest signed CLI")
+                    steps.action(1, "Open", url: "https://kilobat.app")
+                }
+                steps.group()
+                steps.close("kilobat --version", "Check the installed version")
+                return
+            }
             switch CommandLineTool.source(resolved: path) {
             case .app: CLIOutput.text("This copy updates with Kilobat.app. Open its menu and choose Check for updates…")
             case .homebrew: CLIOutput.text("Update with: brew upgrade seifip/kilobat/kilobat")
@@ -375,6 +400,36 @@ struct KilobatCLI {
                 ])
                 return
             }
+            if var steps = TerminalSteps("Check Kilobat setup") {
+                steps.step(.done, "macOS " + ProcessInfo.processInfo.operatingSystemVersionString)
+                let available = FileManager.default.isExecutableFile(atPath: "/usr/bin/nettop")
+                steps.step(available ? .done : .failed, available ? "Apple nettop available" : "Apple nettop unavailable")
+                steps.step(.done, "Shared local preferences and usage history")
+                steps.group()
+                steps.step(.running, "Checking the Kilobat app")
+                guard let app = await WiFiCLI.connection() else {
+                    steps.step(.skipped, "The Kilobat app is not running")
+                    steps.detail("History, Wi-Fi names and blocking need the app.")
+                    steps.group()
+                    steps.close("kilobat open", "Open the app")
+                    return
+                }
+                steps.step(.done, "Kilobat app running")
+                if let ssid = app["ssid"] as? String { steps.detail("Wi-Fi: " + ssid) }
+                switch app["filteringActive"] as? Bool {
+                case true?: steps.step(.done, "Network filter active")
+                case false?:
+                    steps.step(.skipped, "Network filter off")
+                    steps.detail("Rules are saved but not enforced. Turn on the filter in Kilobat › Profiles.")
+                default: steps.step(.skipped, "Filter status unavailable")
+                }
+                let pro = app["pro"] as? Bool == true
+                steps.step(pro ? .done : .skipped, pro ? "Kilobat Pro" : "Kilobat Free")
+                if !pro { steps.detail("Blocking, budgets and history need Pro in the app.") }
+                steps.group()
+                steps.close("kilobat traffic show", "Check live traffic")
+                return
+            }
             CLIOutput.text("\(Terminal.done) macOS \(ProcessInfo.processInfo.operatingSystemVersionString)")
             CLIOutput.text("\(FileManager.default.isExecutableFile(atPath: "/usr/bin/nettop") ? Terminal.done : Terminal.failed) Apple nettop traffic monitoring")
             CLIOutput.text("\(Terminal.done) Shared local preferences and usage history")
@@ -393,7 +448,7 @@ struct KilobatCLI {
         }
     }
 
-    static let version = "0.55.0"
+    static let version = "0.55.1"
 
     /// Rejects arguments a command doesn't know instead of silently ignoring them. `valued` flags take the next argument.
     static func allow(_ args: [String], _ flags: Set<String>, valued: Set<String> = []) throws {

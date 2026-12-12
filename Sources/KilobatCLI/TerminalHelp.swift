@@ -30,7 +30,7 @@ extension KilobatCLI {
         func section(_ title: String, _ items: [(String, String)], width: Int, start: Bool = false) -> String {
             let prefix = start ? style.arrow + " " : "  "
             let rows = items.map { command, summary in
-                style.line([(.accent, prefix), (.text, pad(command, width)), (.secondary, summary)], indent: prefix.count)
+                style.helpRow(prefix: prefix, label: command, column: prefix.count + width, summary: summary)
             }
             return ([Terminal.bold(title)] + rows).joined(separator: "\n")
         }
@@ -39,11 +39,10 @@ extension KilobatCLI {
         let featured = groups.flatMap { $0.1.map { $0.0 } }
         let width = (featured.map(\.count).max() ?? 0) + 2
         for (title, items) in groups { sections.append(section(title, items, width: width)) }
-        var options: [(TerminalStyle.Role, String)] = [(.text, "  -o human|json|jsonl")]
-        for option in ["--non-interactive", "--no-color", "-q", "-v"] { options += [(.muted, " \(style.dot) "), (.text, option)] }
+        let options = style.optionList(["-o human|json|jsonl", "--non-interactive", "--no-color", "-q", "-v"])
         let remaining = Set(CLICommands.routes.map(\.name)).subtracting(featured).count
         let footer = "  kilobat <command> --help for details \(style.dot) kilobat help --all for \(remaining) more"
-        sections.append([Terminal.bold("Options"), style.line(options), style.line([(.muted, footer)])].joined(separator: "\n"))
+        sections.append([Terminal.bold("Options"), options, style.line([(.muted, footer)])].joined(separator: "\n"))
         return sections.joined(separator: "\n\n")
     }
 
@@ -65,8 +64,40 @@ extension KilobatCLI {
         }
         let body = text.drop(while: { $0 == " " })
         if body.startIndex != text.endIndex, let gap = body.range(of: "  ") {
-            return style.line([(.text, String(text[..<gap.lowerBound])), (.secondary, String(text[gap.lowerBound...]))])
+            let summary = body[gap.upperBound...].drop(while: { $0 == " " })
+            return style.helpRow(prefix: String(text[..<body.startIndex]), label: String(body[..<gap.lowerBound]),
+                                 column: text.count - summary.count, summary: String(summary))
         }
         return style.line([(text.hasPrefix("      ") ? .secondary : .text, text)])
+    }
+}
+
+private extension TerminalStyle {
+    func helpRow(prefix: String, label: String, column: Int, summary: String) -> String {
+        let command: [(Role, String)] = [(.accent, prefix), (.text, label)]
+        // Keep a usable summary column even when the longest word won't fit beside the command.
+        if summary.split(separator: " ").contains(where: { column + $0.count > width }) {
+            let inset = prefix.count + 2
+            return line(command, indent: prefix.count) + "\n" +
+                line([(.text, String(repeating: " ", count: inset)), (.secondary, summary)], indent: inset)
+        }
+        let gap = String(repeating: " ", count: max(0, column - prefix.count - label.count))
+        return line(command + [(.text, gap), (.secondary, summary)], indent: column)
+    }
+
+    func optionList(_ options: [String]) -> String {
+        var result = "", column = 0
+        for (index, option) in options.enumerated() {
+            let separator = index + 1 < options.count
+            let cells = option.count + (separator ? 2 : 0)
+            if column > 0 && column + 1 + cells > width {
+                result += "\n"
+                column = 0
+            }
+            let gap = column == 0 ? "  " : " "
+            result += gap + option + (separator ? " " + paint(.muted, dot) : "")
+            column += gap.count + cells
+        }
+        return result
     }
 }

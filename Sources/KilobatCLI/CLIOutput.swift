@@ -114,6 +114,7 @@ final class CLIOutput: @unchecked Sendable {
     private var emitted = false
     private var progressShown = false
     private var startedOutput = false
+    private var stepsOpen = false
 
     init(format: CLIFormat, command: String, options: CLIOptions) {
         self.format = format
@@ -181,6 +182,20 @@ final class CLIOutput: @unchecked Sendable {
         }
     }
 
+    static func stepLine(_ line: String, replacing rows: Int = 0, open: Bool = false) {
+        guard let output = active else { return }
+        output.lock.withLock {
+            guard !output.finished else { return }
+            output.clearProgress()
+            output.startedOutput = true
+            output.stepsOpen = open
+            // Only our own cursor controls bypass terminal text sanitization.
+            let clear = String(repeating: "\u{1b}[1A\r\u{1b}[2K", count: rows)
+            let message = Terminal.render(line, diagnostic: true)
+            try? FileHandle.standardError.write(contentsOf: Data((clear + message + "\n").utf8))
+        }
+    }
+
     private static func writeDiagnostic(_ line: String) {
         let message = Terminal.render(line, diagnostic: true)
         try? FileHandle.standardError.write(contentsOf: Data((message + "\n").utf8))
@@ -234,6 +249,9 @@ final class CLIOutput: @unchecked Sendable {
             guard !finished else { return CLIExit.internalFailure.rawValue }
             finished = true
             clearProgress()
+            if stepsOpen {
+                Self.writeDiagnostic(Terminal.diagnostic.paint(.muted, Terminal.plain ? "|" : "└"))
+            }
             var failure = error
             var value = resultValue()
             if let writeError {
