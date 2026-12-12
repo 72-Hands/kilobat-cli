@@ -18,8 +18,8 @@ import KilobatCore
 
     static func wired(json: Bool) async throws {
         let report = await WiredProbe.read()
-        if json { print(String(decoding: try DiagnosticsCLI.encode(report), as: UTF8.self)); return }
-        print(wiredText(report))
+        if json { CLIOutput.json(try DiagnosticsCLI.encode(report)); return }
+        CLIOutput.text(wiredText(report))
     }
 
     static func wiredText(_ report: WiredReport) -> String {
@@ -44,9 +44,9 @@ import KilobatCore
             lines.append("  USB id      \(String(format: "%04x:%04x", driver.vendorID, driver.productID))")
             lines.append("")
         }
-        if report.findings.isEmpty { lines.append("✓ No problem found with the wired link.") }
+        if report.findings.isEmpty { lines.append("\(Terminal.done) No problem found with the wired link.") }
         for finding in report.findings {
-            lines.append("\(finding.level == .problem ? "✗" : "!") \(finding.title)")
+            lines.append("\(finding.level == .problem ? Terminal.failed : Terminal.warning("!")) \(finding.title)")
             lines.append("  \(finding.detail)")
         }
         return lines.joined(separator: "\n")
@@ -68,7 +68,7 @@ import KilobatCore
 
     static func shares(json: Bool) async throws {
         let shares = ShareProbe.mounted()
-        if !json, !shares.isEmpty { FileHandle.standardError.write(Data("Knocking on \(shares.count == 1 ? "the share's server" : "\(shares.count) shares' servers")…\n".utf8)) }
+        if !json, !shares.isEmpty { CLIOutput.diagnostic("Knocking on \(shares.count == 1 ? "the share's server" : "\(shares.count) shares' servers")…") }
         let checks = await ShareProbe.checkAll(shares)
         if json {
             struct Row: Encodable {
@@ -80,15 +80,15 @@ import KilobatCore
                     state: check.state.rawValue, ms: check.milliseconds.map { ($0 * 10).rounded() / 10 }, finding: check.finding?.title, advice: check.finding?.detail,
                     eject: check.finding == nil ? nil : check.ejectCommand)
             }
-            print(String(decoding: try DiagnosticsCLI.encode(rows), as: UTF8.self))
+            CLIOutput.json(try DiagnosticsCLI.encode(rows))
             return
         }
-        print(sharesText(checks))
+        CLIOutput.text(sharesText(checks))
     }
 
     static func sharesText(_ checks: [ShareCheck]) -> String {
         guard !checks.isEmpty else { return "No network share is mounted." }
-        var lines = checks.map { "\($0.finding == nil ? ($0.state == .unknown ? "?" : "✓") : $0.finding!.problem ? "✗" : "!") \($0.share.volume)  \($0.share.kind.title) · \($0.share.server) · \($0.status)" }
+        var lines = checks.map { "\($0.finding == nil ? ($0.state == .unknown ? "?" : Terminal.done) : $0.finding!.problem ? Terminal.failed : Terminal.warning("!")) \($0.share.volume)  \($0.share.kind.title) · \($0.share.server) · \($0.status)" }
         for check in checks {
             guard let finding = check.finding else { continue }
             lines += ["", finding.title, "  " + finding.detail, "  From Terminal, when Finder won't let go: \(check.ejectCommand)"]
@@ -113,16 +113,16 @@ import KilobatCore
                 let comparison: MacOSUpgradeComparison?
                 let summary: String?
             }
-            print(String(decoding: try DiagnosticsCLI.encode(Output(current: MacOSVersion.current, versions: Array(timeline.suffix(10)), comparison: comparison?.withoutNetwork, summary: comparison?.summary)), as: UTF8.self))
+            CLIOutput.json(try DiagnosticsCLI.encode(Output(current: MacOSVersion.current, versions: Array(timeline.suffix(10)), comparison: comparison?.withoutNetwork, summary: comparison?.summary)))
             return
         }
         var lines = ["macOS \(MacOSVersion.current) now."]
         if !timeline.isEmpty {
-            lines.append("Recent versions: " + timeline.suffix(5).map { "\($0.version) (\($0.date.formatted(date: .abbreviated, time: .omitted)))" }.joined(separator: " → "))
+            lines.append("Recent versions: " + timeline.suffix(5).map { "\($0.version) (\($0.date.formatted(date: .abbreviated, time: .omitted)))" }.joined(separator: " \(Terminal.next) "))
         }
         guard let comparison else {
             lines.append("No macOS upgrade in the last 30 days to compare.")
-            return print(lines.joined(separator: "\n"))
+            return CLIOutput.text(lines.joined(separator: "\n"))
         }
         lines += ["", comparison.title + " · " + comparison.upgraded.formatted(date: .abbreviated, time: .shortened), comparison.summary]
         if comparison.comparable {
@@ -138,6 +138,6 @@ import KilobatCore
             lines += ["", "Based on \(before.hours) hours of checks and \(before.speedTests) speed tests before, \(after.hours) and \(after.speedTests) after, on one network.",
                       "It shows what changed, not why. Health checks are recorded while the Kilobat app runs."]
         }
-        print(lines.joined(separator: "\n"))
+        CLIOutput.text(lines.joined(separator: "\n"))
     }
 }

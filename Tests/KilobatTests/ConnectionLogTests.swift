@@ -99,6 +99,37 @@ import Testing
         #expect(RuleHitStore.key(listed) == "app:Work|com.example.app")
     }
 
+    @Test @MainActor func failedRuleHitReplacementRetriesWithoutNewHits() throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? manager.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("rule-hits.json")
+        let backup = directory.appendingPathComponent("previous.json")
+        let store = RuleHitStore(file: file)
+        let key = RuleHitKey.blocked("ads.example")
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        store.add([key: 2], now: now)
+        try manager.moveItem(at: file, to: backup)
+        try manager.createDirectory(at: file, withIntermediateDirectories: false)
+        try Data("obstruct replacement".utf8).write(to: file.appendingPathComponent("occupied"))
+
+        let log = ConnectionLogRecorder()
+        for _ in 0..<3 { log.hit(key, uid: 501) }
+        let snapshot = try decode(log.snapshot(uid: 501, record: false, browsers: false))
+        store.add(snapshot.hits, now: now.addingTimeInterval(1))
+        store.save(now: now.addingTimeInterval(2))
+        #expect(store.counts[key]?.total == 5)
+        #expect(RuleHitStore.load(file: backup)[key]?.total == 2)
+        #expect(try decode(log.snapshot(uid: 501, record: false, browsers: false)).hits.isEmpty)
+
+        try manager.removeItem(at: file)
+        try manager.moveItem(at: backup, to: file)
+        store.save(now: now.addingTimeInterval(3))
+        store.save(now: now.addingTimeInterval(4))
+        #expect(RuleHitStore(file: file).counts[key]?.total == 5)
+        #expect(RuleHitStore.load(file: file)[key]?.total == 5)
+    }
+
     @Test @MainActor func theAppKeepsOnlyTheLastHour() {
         let store = ConnectionLogStore()
         let now = Date()

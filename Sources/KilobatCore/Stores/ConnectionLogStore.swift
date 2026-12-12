@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 
 /// The connection log as the app shows it: what the filter allowed and blocked in the last hour, folded by app,
 /// destination and verdict. It lives in the filter's memory and here, never on disk; browsers are left out unless
@@ -40,6 +41,7 @@ public struct ConnectionLogRelay: Codable, Equatable, Sendable {
 /// How often each rule decided a connection: today's count, the total and the last time, per rule. Counts only, by
 /// the rule's own key (a destination rule's id, an app rule's profile and app, a blocked host), kept 60 days.
 @MainActor @Observable public final class RuleHitStore {
+    private static let logger = Logger(subsystem: "co.seifi.kilobat", category: "RuleHitStore")
     public struct Count: Codable, Equatable, Sendable {
         /// The day `today` counts, as yyyy-MM-dd in the Mac's calendar.
         public var day: String
@@ -62,7 +64,7 @@ public struct ConnectionLogRelay: Codable, Equatable, Sendable {
         if let data = try? Data(contentsOf: self.file), let saved = try? decoder.decode([String: Count].self, from: data) { counts = saved }
     }
 
-    /// Adds what the filter counted since it was last asked. Saved at most once a minute.
+    /// Adds what the filter counted since it was last asked. Successful saves are spaced a minute apart.
     public func add(_ hits: [String: Int], now: Date = Date(), calendar: Calendar = .current) {
         guard !hits.isEmpty else { return }
         let day = DestinationHistory.day(now, calendar: calendar)
@@ -84,12 +86,17 @@ public struct ConnectionLogRelay: Codable, Equatable, Sendable {
 
     public func save(now: Date = Date()) {
         guard dirty else { return }
-        counts = counts.filter { now.timeIntervalSince($0.value.last) < 60 * 86_400 }
+        let retained = counts.filter { now.timeIntervalSince($0.value.last) < 60 * 86_400 }
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601; encoder.outputFormatting = .sortedKeys
-        guard let data = try? encoder.encode(counts) else { return }
-        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: file, options: [.atomic])
-        dirty = false; lastSave = now
+        do {
+            let data = try encoder.encode(retained)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: file, options: [.atomic])
+            if retained.count != counts.count { counts = retained }
+            dirty = false; lastSave = now
+        } catch {
+            Self.logger.error("Could not save rule hits: \(error.localizedDescription, privacy: .private)")
+        }
     }
 
     /// The same counts as the command line reads them, while the app may be running.

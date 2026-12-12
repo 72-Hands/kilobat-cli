@@ -11,19 +11,67 @@ enum Terminal {
 
     enum Key: Equatable { case up, down, left, right, enter, escape, tab, backspace, char(Character) }
 
-    static var interactive: Bool { isatty(STDIN_FILENO) == 1 && isatty(STDOUT_FILENO) == 1 }
-    /// Output is going to a pipe or file, so commands default to machine-readable JSON.
-    static var piped: Bool { isatty(STDOUT_FILENO) == 0 }
-    static var color: Bool { isatty(STDOUT_FILENO) == 1 && ProcessInfo.processInfo.environment["NO_COLOR"] == nil }
+    static var interactive: Bool {
+        isatty(STDIN_FILENO) == 1 && !piped && !plain && CLIOutput.active?.options.nonInteractive != true
+    }
 
-    static func paint(_ text: String, _ code: String) -> String { color ? "\u{1b}[\(code)m\(text)\u{1b}[0m" : text }
-    static func violet(_ text: String) -> String { paint(text, "38;2;176;150;250") }
-    static func blue(_ text: String) -> String { paint(text, "38;2;102;179;250") }
-    static func green(_ text: String) -> String { paint(text, "38;2;110;231;168") }
-    static func rose(_ text: String) -> String { paint(text, "38;2;255;122;150") }
-    static func dim(_ text: String) -> String { paint(text, "2") }
-    static func bold(_ text: String) -> String { paint(text, "1") }
-    static func selected(_ text: String) -> String { paint(text, "1;38;2;20;18;28;48;2;176;150;250") }
+    static var inputPiped: Bool { isatty(STDIN_FILENO) == 0 }
+    static var piped: Bool { isatty(STDOUT_FILENO) == 0 }
+    static let environment = ProcessInfo.processInfo.environment
+    static var plain: Bool { environment["TERM"]?.lowercased() == "dumb" || environment["LC_ALL"] == "C" }
+
+    private static let noColor = CommandLine.arguments.dropFirst().prefix { $0 != "--" }.contains("--no-color")
+    static let output = TerminalStyle(STDOUT_FILENO, noColor: noColor)
+    static let diagnostic = TerminalStyle(STDERR_FILENO, noColor: noColor)
+
+    // Styles are marked before the final render. Only the renderer emits escape sequences,
+    // so network names, filenames and remote text cannot inject their own terminal controls.
+    private static let styleMarker = "{" + UUID().uuidString + ":"
+    private static let sgr = try! NSRegularExpression(pattern: NSRegularExpression.escapedPattern(for: styleMarker) + "([0-9;]+)\\}")
+
+    static func marker(_ code: String) -> String { "\(styleMarker)\(code)}" }
+
+    static func qrRow(_ text: String) -> String { marker("30;107") + text + marker("0") }
+    static func secondary(_ text: String) -> String { output.paint(.secondary, text) }
+    static func selected(_ text: String) -> String { accent(text) }
+    static func accent(_ text: String) -> String { output.paint(.accent, text) }
+    static func success(_ text: String) -> String { output.paint(.success, text) }
+    static func warning(_ text: String) -> String { output.paint(.warning, text) }
+    static func failure(_ text: String) -> String { output.paint(.failure, text) }
+    static func dim(_ text: String) -> String { output.paint(.secondary, text) }
+    static func muted(_ text: String) -> String { output.paint(.muted, text) }
+    static func bold(_ text: String) -> String { output.paint(.bold, text) }
+
+    static let done = success(output.depth == .dumb ? "+" : "✓")
+    static let failed = failure(output.cross)
+    static let live = accent(output.depth == .dumb ? "*" : "●")
+    static let pending = muted(output.depth == .dumb ? "o" : "○")
+    static let next = accent(output.arrow)
+    static let dot = output.dot
+
+    static func clean(_ text: String) -> String {
+        let visible = text.unicodeScalars.filter { scalar in
+            scalar == "\n" || scalar == "\t" ||
+                (!CharacterSet.controlCharacters.contains(scalar) && ![0x2028, 0x2029].contains(scalar.value))
+        }
+        return String(String.UnicodeScalarView(visible))
+    }
+
+    static func oneLine(_ text: String) -> String {
+        clean(text).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    static func render(_ text: String, diagnostic: Bool = false, styles: Bool = true) -> String {
+        var visible = clean(text)
+        let colour = styles && (diagnostic ? self.diagnostic : output).coloured && CLIOutput.active?.options.noColor != true
+        visible = sgr.stringByReplacingMatches(in: visible, range: NSRange(visible.startIndex..., in: visible),
+                                               withTemplate: colour ? "\u{1b}[$1m" : "")
+        guard plain else { return visible }
+        for (glyph, fallback) in [("✓", "+"), ("✕", "x"), ("✗", "x"), ("●", "*"), ("○", "o"), ("·", "-"), ("→", "->")] {
+            visible = visible.replacingOccurrences(of: glyph, with: fallback)
+        }
+        return visible
+    }
 
     /// `screen: false` takes single keys on the normal screen, so what was just printed stays visible.
     static func enter(screen wanted: Bool = true) {
@@ -37,7 +85,7 @@ enum Terminal {
         // Autowrap off: lines wider than the window are cut instead of wrapping and scrolling.
         if wanted { emit("\u{1b}[?1049h\u{1b}[?25l\u{1b}[?7l\u{1b}[H\u{1b}[2J") }
         signal(SIGINT) { _ in Terminal.leave(); exit(130) }
-        signal(SIGTERM) { _ in Terminal.leave(); exit(143) }
+        signal(SIGTERM) { _ in Terminal.leave(); exit(130) }
         signal(SIGWINCH) { _ in Terminal.resized = true }
     }
 
@@ -49,9 +97,11 @@ enum Terminal {
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved)
     }
 
+    static func clear() { emit("\u{1b}[2J\u{1b}[H") }
+
     /// Repaints in place: home the cursor, overwrite each line, clear what is left. Rows past the window are dropped.
     static func draw(_ lines: [String]) {
-        emit("\u{1b}[H" + lines.prefix(height).map { $0 + "\u{1b}[K" }.joined(separator: "\n") + "\u{1b}[J")
+        emit("\u{1b}[H" + lines.prefix(height).map { render($0) + "\u{1b}[K" }.joined(separator: "\n") + "\u{1b}[J")
     }
 
     /// Returns a pending keypress without blocking. Reads one key at a time, so
@@ -95,10 +145,6 @@ enum Terminal {
         return nil
     }
 
-    static var width: Int {
-        var size = winsize()
-        return ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_col > 0 ? Int(size.ws_col) : 80
-    }
     static var height: Int {
         var size = winsize()
         return ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_row > 0 ? Int(size.ws_row) : 24

@@ -9,22 +9,22 @@ import KilobatCore
         switch command {
         case .fastest(let all, let json):
             let report = await report(all: all, store: store)
-            if json { print(String(decoding: try DiagnosticsCLI.encode(report), as: UTF8.self)); return }
-            print(text(report))
+            if json { CLIOutput.json(try DiagnosticsCLI.encode(report)); return }
+            CLIOutput.text(text(report))
         case .auto(let on, let network, let json):
             let result = try await setAuto(on, network: network, store: store)
-            if json { print(String(decoding: try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]), as: UTF8.self)); return }
-            print("✓ " + (result["effect"] as? String ?? ""))
+            if json { CLIOutput.json(try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])); return }
+            CLIOutput.text("\(Terminal.done) " + (result["effect"] as? String ?? ""))
         case .exclude(let choice):
             store.preferences.setDNSExcluded(choice, excluded: true)
-            print(choice.id.hasPrefix("custom:") ? "✓ Removed \(choice.name); Kilobat no longer times it." : "✓ Kilobat no longer times or picks \(choice.name).")
+            CLIOutput.text(choice.id.hasPrefix("custom:") ? "\(Terminal.done) Removed \(choice.name); Kilobat no longer times it." : "\(Terminal.done) Kilobat no longer times or picks \(choice.name).")
         case .include(let choice):
             store.preferences.setDNSExcluded(choice, excluded: false)
-            print("✓ Kilobat times \(choice.name) on each network from the next run.")
+            CLIOutput.text("\(Terminal.done) Kilobat times \(choice.name) on each network from the next run.")
         case .fallback(let choice, let json):
             let result = setFallback(choice, store: store)
-            if json { print(String(decoding: try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]), as: UTF8.self)); return }
-            print("✓ " + (result["effect"] as? String ?? ""))
+            if json { CLIOutput.json(try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])); return }
+            CLIOutput.text("\(Terminal.done) " + (result["effect"] as? String ?? ""))
         }
     }
 
@@ -106,7 +106,7 @@ import KilobatCore
         lines.append(report.fallback.flatMap { DNSResolverChoice.from(id: $0.id) }.map { "Fallback: \(who($0)), when the fastest fails; then the network's own." }
                      ?? "Fallback: none. When the fastest fails, the network's own DNS comes back (kilobat dns fallback <resolver> to set one).")
         if let latest = report.switches.first {
-            lines.append("Last switch: \(latest.network), \(latest.from) → \(latest.to) (\(latest.reason)), \(latest.date.formatted(date: .abbreviated, time: .shortened)).")
+            lines.append("Last switch: \(latest.network), \(latest.from) \(Terminal.next) \(latest.to) (\(latest.reason)), \(latest.date.formatted(date: .abbreviated, time: .shortened)).")
         }
         lines += ["", "Rule: " + report.rule]
         return lines.joined(separator: "\n")

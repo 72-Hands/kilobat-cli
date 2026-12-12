@@ -13,10 +13,10 @@ enum PortalCLI {
             let url = check.state == .portal ? check.url ?? CaptivePortal.Endpoint.apple.url
                 : network?.url.flatMap(URL.init(string:)) ?? CaptivePortal.Endpoint.apple.url
             NSWorkspace.shared.open(url)
-            print("Opened \(check.state == .portal && check.url == nil ? "Apple's check page, which the sign-in page takes over" : "the sign-in page") in your browser.")
+            CLIOutput.text("Opened \(check.state == .portal && check.url == nil ? "Apple's check page, which the sign-in page takes over" : "the sign-in page") in your browser.")
         case .status(let json):
-            if json { print(String(decoding: try JSONSerialization.data(withJSONObject: PortalReport.json(check: check, network: network, networks: networks), options: [.sortedKeys, .prettyPrinted]), as: UTF8.self)) }
-            else { print(PortalReport.text(check: check, network: network, networks: networks)) }
+            if json { CLIOutput.json(try JSONSerialization.data(withJSONObject: PortalReport.json(check: check, network: network, networks: networks), options: [.sortedKeys, .prettyPrinted])) }
+            else { CLIOutput.text(PortalReport.text(check: check, network: network, networks: networks)) }
         }
     }
 

@@ -19,9 +19,9 @@ import KilobatCore
         do { options = try HotspotThrottleReport.Options.parse(args) } catch { throw CLIError(HotspotThrottleReport.Options.usage) }
         if options.carriers {
             let rows = HotspotCarriers.all.map { CarrierRow(id: $0.id, name: $0.name, country: $0.country, asns: $0.asns, page: $0.page.absoluteString, sharedWith: $0.sharedWith) }
-            if options.json { print(String(decoding: try DiagnosticsCLI.encode(["carriers": rows]), as: UTF8.self)); return }
-            for row in rows { print("\(KilobatCLI.pad(row.id, 14))\(KilobatCLI.pad(row.name, 18))\(row.country)  \(row.page)") }
-            print("Every carrier: \(HotspotCarriers.hub.absoluteString)")
+            if options.json { CLIOutput.json(try DiagnosticsCLI.encode(["carriers": rows])); return }
+            for row in rows { CLIOutput.text("\(KilobatCLI.pad(row.id, 14))\(KilobatCLI.pad(row.name, 18))\(row.country)  \(row.page)") }
+            CLIOutput.text("Every carrier: \(HotspotCarriers.hub.absoluteString)")
             return
         }
         var pick: HotspotCarrier?
@@ -41,11 +41,11 @@ import KilobatCore
             } catch { throw CLIError("Couldn’t look up the public address’s network: \(error.localizedDescription)") }
         }
         let output = await reports(all: options.all, carrier: pick.map { .init($0, source: options.detect ? "lookup" : "you") }, lookup: lookup)
-        if options.json { print(String(decoding: try DiagnosticsCLI.encode(output), as: UTF8.self)); return }
+        if options.json { CLIOutput.json(try DiagnosticsCLI.encode(output)); return }
         if let lookup {
-            print("Public address’s network: \(lookup.organization ?? "unknown") (AS\(lookup.asn.map(String.init) ?? "?"))" + (lookup.carrier == nil ? ", no carrier page for it." : "."))
+            CLIOutput.text("Public address’s network: \(lookup.organization ?? "unknown") (AS\(lookup.asn.map(String.init) ?? "?"))" + (lookup.carrier == nil ? ", no carrier page for it." : "."))
         }
-        print(output.networks.map(\.text).joined(separator: "\n\n"))
+        CLIOutput.text(output.networks.map(\.text).joined(separator: "\n\n"))
     }
 
     /// `carrier` overrides the saved one for the current network, for this answer only.

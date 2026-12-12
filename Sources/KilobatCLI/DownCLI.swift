@@ -14,20 +14,20 @@ enum DownCLI {
         let json = flags.contains("--json")
         if flags.contains("--list") {
             guard args.count == (json ? 3 : 2) else { throw CLIError(usage) }
-            if json { print(String(decoding: try listJSON(), as: UTF8.self)) } else { printList() }
+            if json { CLIOutput.json(try listJSON()) } else { printList() }
             return
         }
         let all = flags.contains("--all")
         let services = try pick(Array(args.dropFirst().filter { !$0.hasPrefix("--") }), all: all)
         guard !services.isEmpty else {
-            if json { print("[]") } else { print("None of the apps running now has a status page Kilobat knows. Name one, such as kilobat down slack, or see kilobat down --list.") }
+            if json { CLIOutput.text("[]") } else { CLIOutput.text("None of the apps running now has a status page Kilobat knows. Name one, such as kilobat down slack, or see kilobat down --list.") }
             return
         }
         let statuses = await ServiceStatusChecker.shared.check(services)
         // Every service with --all would be dozens of connections; the status pages alone answer that.
         let reach = all ? [:] : await reachability(services, statuses: statuses)
-        if json { print(String(decoding: try statusJSON(statuses, reach: reach), as: UTF8.self)); return }
-        for status in statuses { print(line(status, reach: reach[status.id], expected: expectedNote(status))) }
+        if json { CLIOutput.json(try statusJSON(statuses, reach: reach)); return }
+        for status in statuses { CLIOutput.text(line(status, reach: reach[status.id], expected: expectedNote(status))) }
     }
 
     /// Named services, every one, or those of the apps running now.
@@ -63,11 +63,11 @@ enum DownCLI {
 
     static func line(_ status: ServiceStatus, reach: Reach? = nil, expected: ExpectedRestrictions.Note? = nil) -> String {
         if let block = reach?.block {
-            var text = "\(Terminal.rose("⊘")) \(Terminal.bold(status.service))  \(block.title): \(block.summary)"
+            var text = "\(Terminal.failed) \(Terminal.bold(status.service))  \(block.title): \(block.summary)"
             for line in block.evidence { text += "\n    " + Terminal.dim(line) }
-            return text + "\n    → " + block.next
+            return text + "\n    \(Terminal.next) " + block.next
         }
-        let mark = status.outage ? Terminal.rose("✗") : status.problem ? Terminal.violet("!") : status.state == .unknown ? Terminal.dim("?") : Terminal.green("✓")
+        let mark = status.outage ? Terminal.failed : status.problem ? Terminal.warning("!") : status.state == .unknown ? Terminal.dim("?") : Terminal.done
         var text = "\(mark) \(Terminal.bold(status.service))  \(status.sentence(notYou: false))"
         if let started = status.started, status.problem { text += Terminal.dim(" (since \(started.formatted(date: .abbreviated, time: .shortened)))") }
         if status.problem || status.state == .unknown { text += "\n    " + Terminal.dim(status.page.absoluteString) }
@@ -109,8 +109,8 @@ enum DownCLI {
     static func printList() {
         let width = ServiceCatalog.services.map(\.id.count).max() ?? 10
         for service in ServiceCatalog.services {
-            print(service.id.padding(toLength: width + 2, withPad: " ", startingAt: 0) + service.name + Terminal.dim("  " + service.page.absoluteString))
+            CLIOutput.text(service.id.padding(toLength: width + 2, withPad: " ", startingAt: 0) + service.name + Terminal.dim("  " + service.page.absoluteString))
         }
-        print(Terminal.dim("\nEndpoints checked \(ServiceCatalog.checked). Only these pages are contacted, plus one connection to each service you name to see whether it connects from here."))
+        CLIOutput.text(Terminal.dim("\nEndpoints checked \(ServiceCatalog.checked). Only these pages are contacted, plus one connection to each service you name to see whether it connects from here."))
     }
 }

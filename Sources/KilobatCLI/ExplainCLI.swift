@@ -14,8 +14,8 @@ enum ExplainCLI {
             throw CLIError("Kilobat's explainer database isn't installed. It comes with the Kilobat app, in /Applications/Kilobat.app.")
         }
         let explanations = queries.map { explainer.explain(subject($0)) }
-        if json { print(String(decoding: try encode(explanations), as: UTF8.self)); return }
-        print(explanations.map(text).joined(separator: "\n\n"))
+        if json { CLIOutput.json(try encode(explanations)); return }
+        CLIOutput.text(explanations.map(text).joined(separator: "\n\n"))
     }
 
     static func subject(_ query: ExplainQuery) -> ExplainSubject {
@@ -83,7 +83,7 @@ enum ExplainCLI {
     }
 
     static func verdictLine(_ verdict: ExplainerVerdict, _ summary: String) -> String {
-        let mark = switch verdict { case .safe: Terminal.green("✓"); case .caution: Terminal.violet("!"); case .avoid: Terminal.rose("✗") }
+        let mark = switch verdict { case .safe: Terminal.done; case .caution: Terminal.warning("!"); case .avoid: Terminal.failed }
         return "\(mark) \(summary) \(Terminal.dim("(" + verdict.label + ")"))"
     }
 }

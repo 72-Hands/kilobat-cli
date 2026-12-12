@@ -8,8 +8,8 @@ import KilobatCore
     static func run(_ args: [String]) async throws {
         guard case .report(let json) = try SmartHomeCommand.parse(args) else { return }
         let report = await self.report()
-        if json { print(String(decoding: try DiagnosticsCLI.encode(report), as: UTF8.self)); return }
-        print(text(report))
+        if json { CLIOutput.json(try DiagnosticsCLI.encode(report)); return }
+        CLIOutput.text(text(report))
     }
 
     /// The Wi-Fi name and scan come from the running app when macOS hides them from the CLI.
@@ -64,13 +64,13 @@ import KilobatCore
         }
         lines.append("Network readiness")
         for check in report.checks {
-            let mark = switch check.state { case .ok: "✓"; case .warning: "!"; case .problem: "✕"; case .unknown: "?" }
+            let mark = switch check.state { case .ok: Terminal.done; case .warning: Terminal.warning("!"); case .problem: Terminal.failed; case .unknown: "?" }
             lines.append("  \(mark) \(KilobatCLI.pad(check.title, 18))\(check.summary)")
             if check.state != .ok, let fix = check.fix { lines.append("      \(fix)") }
             if check.state != .ok, let guide = check.guide { lines.append("      Router guide: \(guide)") }
         }
         for finding in report.findings {
-            lines.append("\(finding.state == .unknown ? "?" : "!") \(finding.title)")
+            lines.append("\(finding.state == .unknown ? "?" : Terminal.warning("!")) \(finding.title)")
             lines.append("  \(finding.detail)")
             lines.append("  \(finding.fix)")
             if !finding.sources.isEmpty { lines.append("  Sources: " + finding.sources.joined(separator: " ")) }

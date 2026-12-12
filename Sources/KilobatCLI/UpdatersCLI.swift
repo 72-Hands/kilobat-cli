@@ -11,11 +11,11 @@ import KilobatCore
         case []:
             let value = await report(store)
             if json { try WiFiCLI.printObject(object(value)); return }
-            print(lines(value).joined(separator: "\n"))
+            CLIOutput.text(lines(value).joined(separator: "\n"))
         case ["on"], ["off"]:
             let result = try await set(rest[0] == "on", store: store)
             if json { try WiFiCLI.printObject(result); return }
-            print("✓ " + (result["effect"] as? String ?? ""))
+            CLIOutput.text("\(Terminal.done) " + (result["effect"] as? String ?? ""))
         default: throw CLIError("Use updaters [--json], or updaters on|off.")
         }
     }

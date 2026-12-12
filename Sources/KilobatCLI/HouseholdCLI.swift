@@ -7,8 +7,8 @@ enum HouseholdCLI {
     static func run(_ args: [String]) async throws {
         guard case .list(let json) = try HouseholdCommand.parse(args) else { return }
         let report = await self.report()
-        if json { print(String(decoding: try DiagnosticsCLI.encode(report), as: UTF8.self)); return }
-        print(text(report))
+        if json { CLIOutput.json(try DiagnosticsCLI.encode(report)); return }
+        CLIOutput.text(text(report))
     }
 
     /// The app's answer, which asks each paired Mac once; without the app, the paired Macs from household.json.
@@ -24,7 +24,7 @@ enum HouseholdCLI {
 
     static func text(_ report: HouseholdReport) -> String {
         var lines = ["Household Macs · this Mac is “\(report.name)” · sharing \(report.sharing ? (report.answering == false ? "on, but not on a home network now" : "on") : "off")"]
-        if report.localNetwork == LocalNetworkAccess.denied.rawValue { lines.append("✕ Local Network access is off for Kilobat: System Settings › Privacy & Security › Local Network.") }
+        if report.localNetwork == LocalNetworkAccess.denied.rawValue { lines.append("\(Terminal.failed) Local Network access is off for Kilobat: System Settings › Privacy & Security › Local Network.") }
         if report.peers.isEmpty { lines.append("No paired Macs yet.") }
         for peer in report.peers {
             let status: String

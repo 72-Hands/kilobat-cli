@@ -20,36 +20,37 @@ enum StreamCLI {
     }
 
     private static func print(json value: Any) throws {
-        Swift.print(String(decoding: try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
+        CLIOutput.json(try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes]))
     }
 
     static func status(_ query: StreamQuery) async throws {
         if !query.passwordStdin, query.port == nil, let app = await app() {
             if query.json { try print(json: app.merging(["source": "app"]) { $1 }); return }
             guard app["enabled"] as? Bool == true else {
-                Swift.print("Stream reports are off. Turn on Settings › Calls, games & streaming › Stream reports from OBS in the Kilobat app, or run kilobat stream check before going live.")
+                CLIOutput.text("Stream reports are off. Turn on Settings › Calls, games & streaming › Stream reports from OBS in the Kilobat app, or run kilobat stream check before going live.")
                 return
             }
             switch app["connection"] as? String {
-            case "connected": Swift.print("OBS connected (WebSocket \(app["obsWebSocketVersion"] as? String ?? "5"), port \(app["port"] ?? 4455))")
-            case "failed": Swift.print("OBS not connected: \(app["error"] as? String ?? "unknown error")")
-            default: Swift.print("Looking for OBS on port \(app["port"] ?? 4455)…")
+            case "connected": CLIOutput.text("OBS connected (WebSocket \(app["obsWebSocketVersion"] as? String ?? "5"), port \(app["port"] ?? 4455))")
+            case "failed": CLIOutput.text("OBS not connected: \(app["error"] as? String ?? "unknown error")")
+            default: CLIOutput.text("Looking for OBS on port \(app["port"] ?? 4455)…")
             }
             if let live = app["live"] as? [String: Any] {
                 let dropped = live["droppedFrames"] as? Int ?? 0, total = live["totalFrames"] as? Int ?? 0
-                Swift.print("Streaming since \(app["since"] as? String ?? "?"): \(dropped) of \(total) frames dropped (network, \(StreamReport.format(live["droppedPercent"] as? Double ?? 0)))"
+                CLIOutput.text("Streaming since \(app["since"] as? String ?? "?"): \(dropped) of \(total) frames dropped (network, \(StreamReport.format(live["droppedPercent"] as? Double ?? 0)))"
                             + ((app["bitrateKbps"] as? Int).map { ", bitrate \($0) kbps" } ?? ""))
                 if let encoder = live["encoderSkippedFrames"] as? Int, let render = live["renderSkippedFrames"] as? Int {
-                    Swift.print("OBS's own counters since it started: \(encoder) skipped to encoding lag, \(render) missed to rendering lag")
+                    CLIOutput.text("OBS's own counters since it started: \(encoder) skipped to encoding lag, \(render) missed to rendering lag")
                 }
             } else {
-                Swift.print("Not streaming." + ((app["bitrateKbps"] as? Int).map { " OBS's bitrate: \($0) kbps." } ?? ""))
+                CLIOutput.text("Not streaming." + ((app["bitrateKbps"] as? Int).map { " OBS's bitrate: \($0) kbps." } ?? ""))
             }
-            if let holding = app["holding"] as? [String], !holding.isEmpty { Swift.print("Call mode for streams holds \(holding.formatted(.list(type: .and))).") }
+            if let holding = app["holding"] as? [String], !holding.isEmpty { CLIOutput.text("Call mode for streams holds \(holding.formatted(.list(type: .and))).") }
             return
         }
         // Without the app: OBS directly, with a password from stdin when it has one.
-        let password = query.passwordStdin ? readLine(strippingNewline: true) : nil
+        if query.passwordStdin && !Terminal.inputPiped { throw CLIError("Pipe the password to --password-stdin.") }
+        let password = query.passwordStdin ? readLine() : nil
         let client = OBSClient(port: query.port ?? OBSProtocol.defaultPort, password: password)
         do { try await client.connect() } catch let error as OBSError {
             if query.json { try print(json: ["source": "obs", "connection": "failed", "errorKind": error.kind.rawValue, "error": error.message]); return }
@@ -66,9 +67,9 @@ enum StreamCLI {
             if let stats { value["encoderSkippedFrames"] = stats.encoderSkipped; value["renderSkippedFrames"] = stats.renderSkipped }
             try print(json: value); return
         }
-        Swift.print("OBS connected (WebSocket \(await client.version ?? "5")). The Kilobat app isn't running, so no report is being written.")
-        Swift.print(status.active ? "Streaming: \(status.skippedFrames) of \(status.totalFrames) frames dropped (network)." : "Not streaming.")
-        if let bitrate { Swift.print("Bitrate: \(bitrate) kbps") }
+        CLIOutput.text("OBS connected (WebSocket \(await client.version ?? "5")). The Kilobat app isn't running, so no report is being written.")
+        CLIOutput.text(status.active ? "Streaming: \(status.skippedFrames) of \(status.totalFrames) frames dropped (network)." : "Not streaming.")
+        if let bitrate { CLIOutput.text("Bitrate: \(bitrate) kbps") }
     }
 
     /// The check, as the CLI and the MCP server run it: the bitrate from the flag, the app, the last report or OBS; a
@@ -104,36 +105,36 @@ enum StreamCLI {
     }
 
     static func check(_ query: StreamQuery) async throws {
-        if !query.json { FileHandle.standardError.write(Data("Checking your upload for about eight seconds…\n".utf8)) }
+        if !query.json { CLIOutput.diagnostic("Checking your upload for about eight seconds…") }
         let check = await readiness(bitrate: query.bitrate, measure: query.measure)
-        if query.json { Swift.print(String(decoding: try DiagnosticsCLI.encode(StreamReadiness.Exported(check)), as: UTF8.self)); return }
-        Swift.print("\(check.ready ? "✓" : "!") \(check.headline)")
-        Swift.print("  \(check.summary)")
-        for note in check.notes { Swift.print("  \(note)") }
+        if query.json { CLIOutput.json(try DiagnosticsCLI.encode(StreamReadiness.Exported(check))); return }
+        CLIOutput.text("\(check.ready ? Terminal.done : Terminal.warning("!")) \(check.headline)")
+        CLIOutput.text("  \(check.summary)")
+        for note in check.notes { CLIOutput.text("  \(note)") }
         let line = [check.latency.map { String(format: "ping %.0f ms", $0) }, check.jitter.map { String(format: "jitter %.0f ms", $0) }, check.lossPercent.map { String(format: "loss %.1f%%", $0) }].compactMap { $0 }
-        if !line.isEmpty { Swift.print("  " + line.joined(separator: " · ")) }
-        if check.bitrate == nil { Swift.print("  OBS's bitrate is unknown: pass --bitrate <kbps>, or turn on stream reports in the app.") }
+        if !line.isEmpty { CLIOutput.text("  " + line.joined(separator: " · ")) }
+        if check.bitrate == nil { CLIOutput.text("  OBS's bitrate is unknown: pass --bitrate <kbps>, or turn on stream reports in the app.") }
     }
 
     static func reports(_ query: StreamQuery) {
         let reports = Array(StreamStore.load().suffix(query.limit).reversed())
-        if query.json { Swift.print(String(decoding: (try? DiagnosticsCLI.encode(reports.map(StreamReport.Exported.init))) ?? Data("[]".utf8), as: UTF8.self)); return }
+        if query.json { CLIOutput.json((try? DiagnosticsCLI.encode(reports.map(StreamReport.Exported.init))) ?? Data("[]".utf8)); return }
         guard !reports.isEmpty else {
-            Swift.print("No streams yet. Turn on Settings › Calls, games & streaming › Stream reports from OBS in the Kilobat app; each OBS stream over a minute gets a report when it ends.")
+            CLIOutput.text("No streams yet. Turn on Settings › Calls, games & streaming › Stream reports from OBS in the Kilobat app; each OBS stream over a minute gets a report when it ends.")
             return
         }
         for report in reports {
             let minutes = max(1, Int((report.seconds / 60).rounded()))
             let line = ["network \(StreamReport.format(report.networkPercent))", "encoder \(StreamReport.format(report.encoderPercent))", "render \(StreamReport.format(report.renderPercent))",
                         report.bitrate.map { "\($0) kbps" }].compactMap { $0 }.joined(separator: " · ")
-            Swift.print("\(report.start.formatted(date: .abbreviated, time: .shortened))  \(report.title), \(minutes) min  \(line)")
-            Swift.print("  \(report.clean ? "✓" : "✗") \(report.verdict)")
+            CLIOutput.text("\(report.start.formatted(date: .abbreviated, time: .shortened))  \(report.title), \(minutes) min  \(line)")
+            CLIOutput.text("  \(report.clean ? Terminal.done : Terminal.failed) \(report.verdict)")
             for drop in report.drops {
-                Swift.print("    \(report.span(drop))  \(drop.frames) frames (\(StreamReport.format(drop.percent))), \(drop.source.rawValue): \(drop.cause.phrase)")
+                CLIOutput.text("    \(report.span(drop))  \(drop.frames) frames (\(StreamReport.format(drop.percent))), \(drop.source.rawValue): \(drop.cause.phrase)")
             }
-            if let capacity = report.capacity { Swift.print("  \(capacity)") }
-            if let side = report.obsSide { Swift.print("  \(side)") }
-            if let advice = report.advice { Swift.print("  \(advice)") }
+            if let capacity = report.capacity { CLIOutput.text("  \(capacity)") }
+            if let side = report.obsSide { CLIOutput.text("  \(side)") }
+            if let advice = report.advice { CLIOutput.text("  \(advice)") }
         }
     }
 }

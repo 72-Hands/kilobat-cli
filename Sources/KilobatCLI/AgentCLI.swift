@@ -10,7 +10,7 @@ import KilobatCore
     static func run(_ args: [String]) async {
         let verbose = args.contains("--verbose")
         // stderr, never stdout: Claude Code and Codex add a hook's stdout to the model's context.
-        func say(_ text: String) { if verbose { FileHandle.standardError.write(Data("kilobat: \(text)\n".utf8)) } }
+        func say(_ text: String) { if verbose { CLIOutput.diagnostic("kilobat: \(text)") } }
         var options = Array(args.dropFirst()), payload: [String: Any]?
         // Codex `notify` appends its JSON as the last argument.
         if options.contains("--json-arg"), let last = options.last, last.hasPrefix("{") { options.removeLast(); payload = object(Data(last.utf8)) }

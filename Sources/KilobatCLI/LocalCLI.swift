@@ -9,10 +9,10 @@ import KilobatCore
         do { command = try LocalCommand.parse(args) } catch let error as DiagnosticError { throw CLIError(error.message) }
         switch command {
         case .check(let json, let quick):
-            if !json { FileHandle.standardError.write(Data("Looking for TVs, speakers and printers on this network…\n".utf8)) }
+            if !json { CLIOutput.diagnostic("Looking for TVs, speakers and printers on this network…") }
             let summary = await summary(quick: quick)
-            if json { print(String(decoding: try DiagnosticsCLI.encode(summary), as: UTF8.self)); return }
-            print(text(summary))
+            if json { CLIOutput.json(try DiagnosticsCLI.encode(summary)); return }
+            CLIOutput.text(text(summary))
         }
     }
 
@@ -96,10 +96,10 @@ import KilobatCore
 
     static func text(_ summary: Summary) -> String {
         var lines: [String] = []
-        if let setup = summary.setupNetwork { lines += [Terminal.violet(setup.headline), setup.detail, ""] }
+        if let setup = summary.setupNetwork { lines += [Terminal.accent(setup.headline), setup.detail, ""] }
         switch summary.verdict {
-        case "works": lines.append(Terminal.violet(summary.headline))
-        case "isolated": lines.append(Terminal.rose(summary.headline))
+        case "works": lines.append(Terminal.success(summary.headline))
+        case "isolated": lines.append(Terminal.failure(summary.headline))
         default: lines.append(summary.headline)
         }
         lines.append(summary.detail)
@@ -112,7 +112,7 @@ import KilobatCore
             lines.append(Terminal.dim("Neighbours \(peers.neighbours) · answered ping \(peers.answered)/\(peers.pinged) · Bonjour devices \(peers.bonjourDevices)\(peers.routerAliases > 0 ? " · \(peers.routerAliases) answered as the router" : "")\(peers.swept ? "" : " · no sweep")"))
         }
         if let cast = summary.casting {
-            lines += ["", cast.risks.isEmpty ? Terminal.dim(cast.headline) : Terminal.rose(cast.headline), cast.detail]
+            lines += ["", cast.risks.isEmpty ? Terminal.dim(cast.headline) : Terminal.failure(cast.headline), cast.detail]
             for (index, step) in cast.advice.enumerated() { lines.append("  \(index + 1). \(step.text)") }
             lines.append(Terminal.dim(cast.basis))
         }

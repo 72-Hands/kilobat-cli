@@ -11,43 +11,52 @@ import KilobatCore
         switch command {
         case .status(let json):
             let status = await status(store)
-            if json { print(String(decoding: try encode(status), as: UTF8.self)); return }
-            print(text(status))
+            if json { CLIOutput.json(try encode(status)); return }
+            CLIOutput.text(text(status))
         case .set(let on, let parts, _):
             command.apply(to: &store.preferences)
             let app = await appState()
             for part in parts {
                 let name = part == .threats ? "Threat blocking" : part == .trackers ? "Tracker blocking in apps" : "The agent guard"
-                print("\(name) \(on ? "on" : "off").")
+                CLIOutput.text("\(name) \(on ? "on" : "off").")
             }
-            if on, parts.contains(where: { $0 != .trackers }), app.pro == false { print("Threats and the agent guard are part of Kilobat Pro; the app enforces them once Pro is active.") }
-            if on, app.filterActive != true { print("Kilobat's network filter enforces it: open Kilobat and turn the filter on.") }
+            if on, parts.contains(where: { $0 != .trackers }), app.pro == false { CLIOutput.text("Threats and the agent guard are part of Kilobat Pro; the app enforces them once Pro is active.") }
+            if on, app.filterActive != true { CLIOutput.text("Kilobat's network filter enforces it: open Kilobat and turn the filter on.") }
         case .update(let json):
+            var steps = json ? nil : TerminalSteps("Update protection")
+            steps?.step(.running, "Checking protection settings")
             let app = await appState()
             let lists = ProtectionPreferences.lists(store.preferences, pro: app.pro ?? true)
             guard !lists.isEmpty else { throw CLIError("Protection is off, so there's nothing to download. Turn it on with kilobat protect on.") }
             let updater = ProtectionUpdater()
+            steps?.step(.done, "Protection lists selected")
+            steps?.group()
+            steps?.step(.running, "Refreshing protection lists")
             let state = await updater.update(lists, force: true)
+            steps?.downloads(lists, state: state)
             let index = updater.build(lists, known: knownHosts())
+            steps?.step(.done, "Filter index built")
+            steps?.group()
+            steps?.close("kilobat protection show", "Check protection status")
             let status = ProtectionStatus.make(store.preferences, pro: app.pro, filterActive: app.filterActive, state: state, index: index)
-            if json { print(String(decoding: try encode(status), as: UTF8.self)); return }
+            if json { CLIOutput.json(try encode(status)); return }
             for list in status.lists {
-                print("\(list.name): \(list.entries.formatted()) entries" + (list.error.map { " · kept the last good copy (\($0))" } ?? ""))
+                CLIOutput.text("\(list.name): \(list.entries.formatted()) entries" + (list.error.map { " · kept the last good copy (\($0))" } ?? ""))
             }
-            print("The app hands the new lists to its filter within a few minutes.")
+            CLIOutput.text("The app hands the new lists to its filter within a few minutes.")
         case .check(let host, let json):
             let result = try await check(host, store: store)
-            if json { print(String(decoding: try encode(result), as: UTF8.self)) }
+            if json { CLIOutput.json(try encode(result)) }
             else {
-                print(result.listed ? "\(result.host) is listed\(result.entry.map { $0 == result.host ? "" : " (as \($0))" } ?? "") by \(result.lists.map(\.list).joined(separator: ", ")): \(result.category ?? "threat")." : "\(result.host) is not on Kilobat's lists.")
-                print(result.note)
+                CLIOutput.text(result.listed ? "\(result.host) is listed\(result.entry.map { $0 == result.host ? "" : " (as \($0))" } ?? "") by \(result.lists.map(\.list).joined(separator: ", ")): \(result.category ?? "threat")." : "\(result.host) is not on Kilobat's lists.")
+                CLIOutput.text(result.note)
             }
-            if result.wouldBlock { exit(1) }
+            if result.wouldBlock { throw CLIError("Protection would block this host.", status: .permission, code: "blocked_by_protection") }
         case .allow(let site):
             command.apply(to: &store.preferences)
-            print("Allowed \(HostName.normalize(site.hasPrefix("*.") ? String(site.dropFirst(2)) : site) ?? site) and its subdomains: no Protection list or rule applies to it.")
+            CLIOutput.text("Allowed \(HostName.normalize(site.hasPrefix("*.") ? String(site.dropFirst(2)) : site) ?? site) and its subdomains: no Protection list or rule applies to it.")
         case .unallow(let site):
-            print(command.apply(to: &store.preferences) ? "\(site) is no longer allowed; Protection's lists apply to it again." : "\(site) wasn't an allowed site.")
+            CLIOutput.text(command.apply(to: &store.preferences) ? "\(site) is no longer allowed; Protection's lists apply to it again." : "\(site) wasn't an allowed site.")
         }
     }
 

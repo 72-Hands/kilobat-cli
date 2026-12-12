@@ -13,7 +13,7 @@ import KilobatCore
         let json = args.contains("--json")
         if args.contains("--match") {
             let check = await CurrentMatch.check()
-            if json { try WiFiCLI.printObject(matchJSON(check)) } else { print(text(check)) }
+            if json { try WiFiCLI.printObject(matchJSON(check)) } else { CLIOutput.text(text(check)) }
             return
         }
         let games: [GameServerTable.Game]
@@ -23,12 +23,12 @@ import KilobatCore
         } else if args.contains("--all") {
             games = GameServerTable.bundled.popular
         } else {
-            if json { try WiFiCLI.printObject(listJSON()) } else { print(list()) }
+            if json { try WiFiCLI.printObject(listJSON()) } else { CLIOutput.text(list()) }
             return
         }
         var reports: [GamePingReport] = []
         for game in games {
-            if !json { FileHandle.standardError.write(Data("Pinging \(game.regions.count) \(game.name) data centers…\n".utf8)) }
+            if !json { CLIOutput.diagnostic("Pinging \(game.regions.count) \(game.name) data centers…") }
             reports.append(await GamePing.run(game))
         }
         if json {
@@ -36,8 +36,8 @@ import KilobatCore
             return
         }
         for (index, report) in reports.enumerated() {
-            if index > 0 { print("") }
-            print(text(report))
+            if index > 0 { CLIOutput.text("") }
+            CLIOutput.text(text(report))
         }
     }
 
@@ -89,7 +89,7 @@ import KilobatCore
         for region in report.regions {
             let best = region.region == report.best?.region
             let name = region.name.padding(toLength: width, withPad: " ", startingAt: 0), group = subtitle(region).padding(toLength: groups, withPad: " ", startingAt: 0)
-            var line = (best ? Terminal.blue("★ ") : "  ") + (best ? Terminal.bold(name) : name) + "  " + Terminal.dim(group) + "  " + ms(region.median).leftPadded(7)
+            var line = (best ? Terminal.done + " " : "  ") + (best ? Terminal.bold(name) : name) + "  " + Terminal.dim(group) + "  " + ms(region.median).leftPadded(7)
             if region.median != nil {
                 line += Terminal.dim("  ±" + (region.jitter.map { String(format: "%.0f", $0) } ?? "0") + (region.lossPercent > 0 ? String(format: " · %.0f%% lost", region.lossPercent) : ""))
                 if region.method != .icmp { line += Terminal.dim(" · " + region.method.rawValue.uppercased()) }

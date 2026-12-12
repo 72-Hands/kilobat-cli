@@ -20,6 +20,17 @@ struct LeakTestTests {
     }
     private func status(_ result: LeakTest, _ id: String) -> LeakTest.Status? { result.checks.first { $0.id == id }?.status }
 
+    @Test func stunFallbackUsesEachReplyOnlyOnce() {
+        var attempted: [String] = []
+        let mapped = LeakTest.stunAny(interface: "en0") { host, _, interface in
+            #expect(interface == "en0")
+            attempted.append(host)
+            return attempted.count == 2 ? "192.0.2.7:8080" : nil
+        }
+        #expect(mapped == "192.0.2.7:8080")
+        #expect(attempted == LeakTest.stunServers.map(\.host))
+    }
+
     @Test func cleanTunnelPasses() {
         let result = LeakTest.evaluate(clean())
         #expect(result.passed && result.checks.map(\.status) == [.pass, .pass, .pass])

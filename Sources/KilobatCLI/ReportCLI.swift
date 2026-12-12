@@ -17,9 +17,9 @@ import KilobatCore
         guard let totalText = options["--total"] else { throw CLIError("Pass --total, the router's or provider's figure, such as --total 40GB. " + usage) }
         let comparison = try comparison(total: totalText, unit: options["--unit"], direction: options["--direction"], from: options["--from"], to: options["--to"],
                                         period: options["--period"], networks: networks)
-        if args.contains("--json") { print(String(decoding: try comparison.json(), as: UTF8.self)); return }
-        if args.contains("--csv") { print(comparison.csv(), terminator: ""); return }
-        print(text(comparison).joined(separator: "\n"))
+        if args.contains("--json") { CLIOutput.json(try comparison.json()); return }
+        if args.contains("--csv") { CLIOutput.text(comparison.csv(), terminator: ""); return }
+        CLIOutput.text(text(comparison).joined(separator: "\n"))
     }
 
     /// Shared with the MCP tool, which passes a bare number as `total` and its unit apart.

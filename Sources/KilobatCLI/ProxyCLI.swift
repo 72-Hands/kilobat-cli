@@ -3,23 +3,27 @@ import KilobatCore
 
 /// `kilobat proxy` and `kilobat vpn`: what proxy apps and VPNs do with this Mac's traffic. Read-only.
 enum ProxyCLI {
-    static let usage = "Use proxy [routes [--app <name>] | test] [--controller host:port] [--secret <secret>] [--json], or vpn [leaks] [--json]."
+    static let usage = "Use proxy [routes [--app <name>] | test] [--controller host:port] [--secret-stdin] [--json], or vpn [leaks] [--json]."
     /// An API Kilobat didn't find on its own, such as a core started by hand.
     nonisolated(unsafe) static var manual: ClashAPI?
 
     static func run(_ args: [String]) async throws {
         var args = args
         var controller: String?
-        var secret: String?
+        var secret = Terminal.environment["KILOBAT_PROXY_SECRET"]
         var filtered: [String] = []
         var i = 0
         while i < args.count {
             if args[i] == "--controller" {
                 guard i + 1 < args.count, !args[i + 1].hasPrefix("--") else { throw CLIError(usage) }
                 controller = args[i + 1]; i += 2
-            } else if args[i] == "--secret" {
-                guard i + 1 < args.count, !args[i + 1].hasPrefix("--") else { throw CLIError(usage) }
-                secret = args[i + 1]; i += 2
+            } else if args[i] == "--secret-stdin" {
+                guard Terminal.inputPiped, let value = readLine(), !value.isEmpty else {
+                    throw CLIError("Pipe the secret to --secret-stdin or set KILOBAT_PROXY_SECRET.")
+                }
+                secret = value; i += 1
+            } else if args[i] == "--secret" || args[i].hasPrefix("--secret=") {
+                throw CLIError("Use --secret-stdin or KILOBAT_PROXY_SECRET.", hint: "kilobat proxy show --help")
             } else {
                 filtered.append(args[i]); i += 1
             }
@@ -54,10 +58,10 @@ enum ProxyCLI {
     static func status(json: Bool) async throws {
         let check = await TunnelCheck.run()
         let env = check.proxy
-        if json { print(String(decoding: try DiagnosticsCLI.encode(statusObject(check)), as: UTF8.self)); return }
+        if json { CLIOutput.json(try DiagnosticsCLI.encode(statusObject(check))); return }
         let system = env.system
-        print(system.any ? "System proxy: " + [system.http.map { "HTTP \($0)" }, system.https.map { "HTTPS \($0)" }, system.socks.map { "SOCKS \($0)" }, system.pac.map { "PAC \($0)" }].compactMap { $0 }.joined(separator: " · ") + (system.dead ? "  (nothing answers there)" : "") : "System proxy: off")
-        if env.clients.isEmpty { print("No proxy apps found.") }
+        CLIOutput.text(system.any ? "System proxy: " + [system.http.map { "HTTP \($0)" }, system.https.map { "HTTPS \($0)" }, system.socks.map { "SOCKS \($0)" }, system.pac.map { "PAC \($0)" }].compactMap { $0 }.joined(separator: " · ") + (system.dead ? "  (nothing answers there)" : "") : "System proxy: off")
+        if env.clients.isEmpty { CLIOutput.text("No proxy apps found.") }
         for client in env.clients {
             var parts = [client.running ? "running" : "not running"]
             if let mode = client.mode { parts.append(mode + " mode") }
@@ -65,12 +69,12 @@ enum ProxyCLI {
             if !client.ports.isEmpty { parts.append("ports " + client.ports.joined(separator: ", ")) }
             if let api = client.controller { parts.append("API " + api) }
             if let version = client.version { parts.append(version) }
-            print("\(client.name): " + parts.joined(separator: " · "))
+            CLIOutput.text("\(client.name): " + parts.joined(separator: " · "))
         }
         let carriers = env.carriers.map { "\($0.name) (\($0.kind))" }
-        if !carriers.isEmpty { print("Carries other apps’ traffic: " + Array(Set(carriers)).sorted().joined(separator: ", ")) }
-        print("")
-        for finding in check.findings where finding.id != "ok" || check.findings.count == 1 { print("\(mark(finding.level)) \(finding.title). \(finding.detail)") }
+        if !carriers.isEmpty { CLIOutput.text("Carries other apps’ traffic: " + Array(Set(carriers)).sorted().joined(separator: ", ")) }
+        CLIOutput.text("")
+        for finding in check.findings where finding.id != "ok" || check.findings.count == 1 { CLIOutput.text("\(mark(finding.level)) \(finding.title). \(finding.detail)") }
     }
 
     struct StatusOutput: Encodable {
@@ -83,7 +87,7 @@ enum ProxyCLI {
         StatusOutput(system: check.proxy.system, clients: check.proxy.clients, carriers: check.proxy.carriers, findings: check.findings)
     }
 
-    static func mark(_ level: TunnelCheck.Finding.Level) -> String { level == .problem ? "✗" : level == .warning ? "!" : "✓" }
+    static func mark(_ level: TunnelCheck.Finding.Level) -> String { level == .problem ? Terminal.failed : level == .warning ? Terminal.warning("!") : Terminal.done }
 
     // MARK: Routes
 
@@ -115,13 +119,13 @@ enum ProxyCLI {
 
     static func routes(app: String?, json: Bool) async throws {
         let routes = try await makeRoutes(app: app)
-        if json { print(String(decoding: try DiagnosticsCLI.encode(routes), as: UTF8.self)); return }
-        guard !routes.isEmpty else { print(app == nil ? "No connections go through the proxy right now." : "No connections from \(app!) go through the proxy right now."); return }
+        if json { CLIOutput.json(try DiagnosticsCLI.encode(routes)); return }
+        guard !routes.isEmpty else { CLIOutput.text(app == nil ? "No connections go through the proxy right now." : "No connections from \(app!) go through the proxy right now."); return }
         for (name, list) in Dictionary(grouping: routes, by: \.app).sorted(by: { $0.key < $1.key }) {
-            print(name)
+            CLIOutput.text(name)
             for route in list.sorted(by: { $0.download + $0.upload > $1.download + $1.upload }).prefix(12) {
                 let via = route.node == "DIRECT" ? "Direct" : route.node.hasPrefix("REJECT") ? "Blocked" : route.node + (route.group.map { " (\($0))" } ?? "")
-                print("  \(KilobatCLI.pad(route.host, 34)) \(KilobatCLI.pad(via, 26)) \(route.rule)")
+                CLIOutput.text("  \(KilobatCLI.pad(route.host, 34)) \(KilobatCLI.pad(via, 26)) \(route.rule)")
             }
         }
     }
@@ -138,10 +142,10 @@ enum ProxyCLI {
                 results.append(NodeDelay(client: client.name, group: group.name, node: node, delayMs: await api.delay(node)))
             }
         }
-        if json { print(String(decoding: try DiagnosticsCLI.encode(results), as: UTF8.self)); return }
-        guard !results.isEmpty else { print("No proxy groups to test."); return }
+        if json { CLIOutput.json(try DiagnosticsCLI.encode(results)); return }
+        guard !results.isEmpty else { CLIOutput.text("No proxy groups to test."); return }
         for result in results {
-            print("\(KilobatCLI.pad(result.group, 22)) \(KilobatCLI.pad(result.node, 28)) \(result.delayMs.map { "\($0) ms" } ?? "no answer")")
+            CLIOutput.text("\(KilobatCLI.pad(result.group, 22)) \(KilobatCLI.pad(result.node, 28)) \(result.delayMs.map { "\($0) ms" } ?? "no answer")")
         }
     }
 
@@ -151,30 +155,30 @@ enum ProxyCLI {
         let killSwitch = killSwitch(await WiFiCLI.connection())
         let check = await TunnelCheck.run()
         if json { try WiFiCLI.printObject(try vpnObject(check, killSwitch: killSwitch)); return }
-        print("VPN: \(check.vpnState)" + (check.vpn.map { " · \($0)" } ?? ""))
-        print("DNS: \(check.dnsServer ?? "unknown")" + (check.dnsInterface.map { " on \($0)" } ?? ""))
-        print("IPv6: " + (check.ipv6Interface.map { "leaves through \($0)" } ?? "no IPv6 route"))
-        print("Kill switch: " + killSwitchLine(killSwitch))
-        print("")
-        for finding in check.findings { print("\(mark(finding.level)) \(finding.title). \(finding.detail)") }
+        CLIOutput.text("VPN: \(check.vpnState)" + (check.vpn.map { " · \($0)" } ?? ""))
+        CLIOutput.text("DNS: \(check.dnsServer ?? "unknown")" + (check.dnsInterface.map { " on \($0)" } ?? ""))
+        CLIOutput.text("IPv6: " + (check.ipv6Interface.map { "leaves through \($0)" } ?? "no IPv6 route"))
+        CLIOutput.text("Kill switch: " + killSwitchLine(killSwitch))
+        CLIOutput.text("")
+        for finding in check.findings { CLIOutput.text("\(mark(finding.level)) \(finding.title). \(finding.detail)") }
     }
 
     /// `kilobat vpn leaks`: DNS, IPv6 and UDP checked against the VPN, with what to change. Exits 1 when something leaks.
     @MainActor static func leaks(json: Bool) async throws {
-        if !json { print(Terminal.dim("Checking DNS, IPv6 and UDP against the VPN… (about ten seconds)")) }
+        if !json { CLIOutput.diagnostic(Terminal.dim("Checking DNS, IPv6 and UDP against the VPN… (about ten seconds)")) }
         let result = await LeakTest.run()
         if json { try WiFiCLI.printObject(try leakObject(result)) }
         else {
-            print("Kilobat · VPN leak test · " + (result.vpn.map { "\(result.vpnState) · \($0)" } ?? result.vpnState))
+            CLIOutput.text("Kilobat · VPN leak test · " + (result.vpn.map { "\(result.vpnState) · \($0)" } ?? result.vpnState))
             for check in result.checks {
-                let mark = switch check.status { case .pass: Terminal.green("✓"); case .fail: Terminal.rose("✗"); case .warning: Terminal.violet("!"); case .skipped: Terminal.dim("–") }
-                print("  \(mark) \(KilobatCLI.pad(check.title, 16))\(check.detail)")
-                if let fix = check.fix, check.status != .pass { print("    → " + fix) }
+                let mark = switch check.status { case .pass: Terminal.done; case .fail: Terminal.failed; case .warning: Terminal.warning("!"); case .skipped: Terminal.dim("–") }
+                CLIOutput.text("  \(mark) \(KilobatCLI.pad(check.title, 16))\(check.detail)")
+                if let fix = check.fix, check.status != .pass { CLIOutput.text("    \(Terminal.next) " + fix) }
             }
-            print("\n" + Terminal.bold(result.summary))
-            if !result.services.isEmpty { print(Terminal.dim("Asked: " + result.services.joined(separator: ", ") + ". " + LeakTest.servicesNote)) }
+            CLIOutput.text("\n" + Terminal.bold(result.summary))
+            if !result.services.isEmpty { CLIOutput.text(Terminal.dim("Asked: " + result.services.joined(separator: ", ") + ". " + LeakTest.servicesNote)) }
         }
-        if !result.passed { fflush(stdout); exit(1) }
+        if !result.passed { throw CLIError("The VPN leak check failed.", status: .unavailable, code: "vpn_leak_detected") }
     }
 
     /// The leak test's JSON, with `passed` and `summary`, for the CLI and MCP `check_vpn_leaks`.

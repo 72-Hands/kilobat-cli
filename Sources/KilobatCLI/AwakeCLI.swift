@@ -18,20 +18,20 @@ import KilobatCore
                 days = value
             }
             let sessions = history(days: days)
-            if args.contains("--json") { print(String(decoding: try DiagnosticsCLI.encode(sessions), as: UTF8.self)); return }
+            if args.contains("--json") { CLIOutput.json(try DiagnosticsCLI.encode(sessions)); return }
             guard !sessions.isEmpty else {
-                print("No sessions in the last \(days) days. The Kilobat app records awake sessions and AI agent runs while it runs.")
+                CLIOutput.text("No sessions in the last \(days) days. The Kilobat app records awake sessions and AI agent runs while it runs.")
                 return
             }
-            print("Kilobat sessions · last \(days) days")
+            CLIOutput.text("Kilobat sessions · last \(days) days")
             for session in sessions {
                 let ended = session.ended.map { " · " + $0.lowercased() } ?? ""
                 let title = session.title + (session.project.map { " · " + $0 } ?? "")
-                print("  \(KilobatCLI.pad(session.start.formatted(date: .abbreviated, time: .shortened), 22))\(KilobatCLI.pad(title, 24))\(session.summary)\(ended)")
+                CLIOutput.text("  \(KilobatCLI.pad(session.start.formatted(date: .abbreviated, time: .shortened), 22))\(KilobatCLI.pad(title, 24))\(session.summary)\(ended)")
                 let top = session.apps.sorted { $0.value > $1.value }.prefix(3).map { "\($0.key) \(TrafficFormat.bytes($0.value))" }
                 let hosts = session.destinations.isEmpty ? [] : [session.destinations.count == 1 ? "1 host" : "\(session.destinations.count) hosts"]
                 let extra = top + hosts + [session.note, session.install].compactMap { $0 }
-                if !extra.isEmpty { print(Terminal.dim("  \(String(repeating: " ", count: 46))" + extra.joined(separator: " · "))) }
+                if !extra.isEmpty { CLIOutput.text(Terminal.dim("  \(String(repeating: " ", count: 46))" + extra.joined(separator: " · "))) }
             }
         case "why":
             let command: ConnectionCheckCommand
@@ -39,41 +39,41 @@ import KilobatCore
             let report = await ConnectionDoctor.run(command.target, app: command.app, proxy: command.proxy, context: command.context, policy: await policy(),
                                                     failedAt: command.failedAt, appError: command.appError)
             if report.steps.isEmpty { throw CLIError(report.verdict + " " + report.next) }
-            if args.contains("--json") { print(String(decoding: try doctorJSON(report), as: UTF8.self)) }
+            if args.contains("--json") { CLIOutput.json(try doctorJSON(report)) }
             else {
                 let client = report.client.map { " · " + $0.name + ($0.version.map { " " + $0 } ?? "") } ?? ""
-                print("Kilobat · why \(report.target)\(client)")
-                print(Terminal.dim("  " + doctorRequest(report)))
+                CLIOutput.text("Kilobat · why \(report.target)\(client)")
+                CLIOutput.text(Terminal.dim("  " + doctorRequest(report)))
                 for step in report.steps {
-                    let mark = switch step.status { case .ok: Terminal.green("✓"); case .warning: Terminal.violet("!"); case .failed: Terminal.rose("✗"); case .skipped: Terminal.dim("–") }
-                    print("  \(mark) \(KilobatCLI.pad(step.layer, 18))\(step.detail)")
+                    let mark = switch step.status { case .ok: Terminal.done; case .warning: Terminal.warning("!"); case .failed: Terminal.failed; case .skipped: Terminal.dim("–") }
+                    CLIOutput.text("  \(mark) \(KilobatCLI.pad(step.layer, 18))\(step.detail)")
                 }
-                if let block = report.block { print("\n" + Terminal.rose("⊘ " + block.title)) }
-                print("\n" + Terminal.bold(report.verdict))
-                print("→ " + report.next)
+                if let block = report.block { CLIOutput.text("\n" + Terminal.failed + " " + Terminal.bold(block.title)) }
+                CLIOutput.text("\n" + Terminal.bold(report.verdict))
+                CLIOutput.text("\(Terminal.next) " + report.next)
             }
-            if !report.ok { fflush(stdout); exit(1) }
+            if !report.ok { throw CLIError(report.verdict, status: .unavailable, code: "connection_failed") }
         case "path":
             try KilobatCLI.allow(args, ["--json"])
             let software = await PathSoftware.current()
             let dns = await DNSPath.current(software: software)
-            if args.contains("--json") { print(String(decoding: try pathJSON(software, dns), as: UTF8.self)); return }
-            print("Kilobat · network path")
+            if args.contains("--json") { CLIOutput.json(try pathJSON(software, dns)); return }
+            CLIOutput.text("Kilobat · network path")
             let others = software.items.filter { !$0.kilobat }, own = software.items.filter(\.kilobat)
-            if software.items.isEmpty { print("  No other filters, proxies, VPNs or security software found.") }
+            if software.items.isEmpty { CLIOutput.text("  No other filters, proxies, VPNs or security software found.") }
             for item in others + own {
                 let state = item.on == true ? (item.kind == .vpn ? "connected" : "on") : item.on == false ? (item.kind == .vpn ? "not connected" : "off") : "unknown"
-                print("  \(KilobatCLI.pad(item.kindTitle, 20))\(KilobatCLI.pad(item.name + (item.kilobat ? " (this app)" : ""), 26))\(state)")
+                CLIOutput.text("  \(KilobatCLI.pad(item.kindTitle, 20))\(KilobatCLI.pad(item.name + (item.kilobat ? " (this app)" : ""), 26))\(state)")
             }
-            if let proxy = software.systemProxy { print("  \(KilobatCLI.pad("System proxy", 20))\(proxy)") }
-            print("\nDNS")
-            print("  \(KilobatCLI.pad("Default", 20))\((dns.defaultServers.isEmpty ? "none" : dns.defaultServers.joined(separator: ", ")))")
-            for scoped in dns.scoped { print("  \(KilobatCLI.pad(scoped.domain, 20))\(scoped.servers.joined(separator: ", "))\(scoped.interface.map { " (\($0))" } ?? "")") }
-            for item in dns.encrypted + dns.proxies { print("  \(KilobatCLI.pad(item.kindTitle, 20))\(DNSPath.itemValue(item))") }
-            print("  \(KilobatCLI.pad("Private Relay", 20))\(dns.relayValue)")
-            if let note = software.updateNote() { print("\n" + note) }
+            if let proxy = software.systemProxy { CLIOutput.text("  \(KilobatCLI.pad("System proxy", 20))\(proxy)") }
+            CLIOutput.text("\nDNS")
+            CLIOutput.text("  \(KilobatCLI.pad("Default", 20))\((dns.defaultServers.isEmpty ? "none" : dns.defaultServers.joined(separator: ", ")))")
+            for scoped in dns.scoped { CLIOutput.text("  \(KilobatCLI.pad(scoped.domain, 20))\(scoped.servers.joined(separator: ", "))\(scoped.interface.map { " (\($0))" } ?? "")") }
+            for item in dns.encrypted + dns.proxies { CLIOutput.text("  \(KilobatCLI.pad(item.kindTitle, 20))\(DNSPath.itemValue(item))") }
+            CLIOutput.text("  \(KilobatCLI.pad("Private Relay", 20))\(dns.relayValue)")
+            if let note = software.updateNote() { CLIOutput.text("\n" + note) }
             if let advice = software.failureAdvice(), !software.others.isEmpty {
-                print(Terminal.dim("\nIf the internet stops working, test them one at a time. " + advice.test))
+                CLIOutput.text(Terminal.dim("\nIf the internet stops working, test them one at a time. " + advice.test))
             }
         case "conditions":
             try KilobatCLI.allow(args, ["--json"])
@@ -84,23 +84,23 @@ import KilobatCore
             var flags = [(value["metered"] as? Bool) == true ? "metered" : "unmetered"]
             if (value["lowDataMode"] as? Bool) == true { flags.append("Low Data Mode") }
             if (value["vpn"] as? Bool) == true { flags.append("VPN \(value["vpnInterface"] as? String ?? "")") }
-            print("Kilobat · conditions")
-            print("  Network   \(link) · \(flags.joined(separator: " · "))")
+            CLIOutput.text("Kilobat · conditions")
+            CLIOutput.text("  Network   \(link) · \(flags.joined(separator: " · "))")
             let latency = (value["internetLatencyMs"] as? NSNumber).map { "\(Int($0.doubleValue.rounded())) ms" } ?? "no ping reply"
-            print("  Internet  \(latency)\((value["internetLossPercent"] as? Double).map { " · \(Int($0))% loss" } ?? "")")
+            CLIOutput.text("  Internet  \(latency)\((value["internetLossPercent"] as? Double).map { " · \(Int($0))% loss" } ?? "")")
             let battery = (power["batteryPercent"] as? Int).map { " · battery \($0)%" } ?? ""
-            print("  Power     \((power["onAC"] as? Bool) == true ? "On power" : "On battery")\(battery) · \(power["thermal"] as? String ?? "unknown") heat\((power["lowPowerMode"] as? Bool) == true ? " · Low Power Mode" : "")")
+            CLIOutput.text("  Power     \((power["onAC"] as? Bool) == true ? "On power" : "On battery")\(battery) · \(power["thermal"] as? String ?? "unknown") heat\((power["lowPowerMode"] as? Bool) == true ? " · Low Power Mode" : "")")
             let reasons = value["awakeReasons"] as? [String] ?? []
             let plugged = value["awakeOnPower"] as? [String: Any]
             let onPower = (plugged?["enabled"] as? Bool) == true && (plugged?["active"] as? Bool) != true ? " · stays awake whenever plugged in" : ""
-            print("  Awake     \(reasons.isEmpty ? "Kilobat isn’t keeping the Mac awake" : reasons.joined(separator: ", "))\(onPower)")
+            CLIOutput.text("  Awake     \(reasons.isEmpty ? "Kilobat isn’t keeping the Mac awake" : reasons.joined(separator: ", "))\(onPower)")
             let hold = value["lidHold"] as? [String: Any], until = (hold?["until"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) }
-            print("  Lid       " + (until.map { "Can close: Kilobat keeps the Mac running until " + $0.formatted(date: .omitted, time: .shortened) } ?? ((value["lidClosedAllowed"] as? Bool) == true ? "Allowed for agent runs; closing it now sleeps the Mac" : "Closing it sleeps the Mac")))
+            CLIOutput.text("  Lid       " + (until.map { "Can close: Kilobat keeps the Mac running until " + $0.formatted(date: .omitted, time: .shortened) } ?? ((value["lidClosedAllowed"] as? Bool) == true ? "Allowed for agent runs; closing it now sleeps the Mac" : "Closing it sleeps the Mac")))
             let updaters = value["updaters"] as? [String: Any]
-            print("  Updaters  " + ((updaters?["paused"] as? Bool) == true ? "Paused on this metered network · kilobat updaters"
+            CLIOutput.text("  Updaters  " + ((updaters?["paused"] as? Bool) == true ? "Paused on this metered network · kilobat updaters"
                 : (updaters?["pauseOnMetered"] as? Bool) == true ? "Running here; paused on metered networks while the filter is on" : "Never paused"))
-            print("  Kill sw.  " + ProxyCLI.killSwitchLine(value["killSwitch"] as? [String: Any] ?? [:]))
-            print("\n" + (value["advice"] as? String ?? ""))
+            CLIOutput.text("  Kill sw.  " + ProxyCLI.killSwitchLine(value["killSwitch"] as? [String: Any] ?? [:]))
+            CLIOutput.text("\n" + (value["advice"] as? String ?? ""))
         default: throw CLIError("Unknown command '\(args[0])'.")
         }
     }
@@ -112,7 +112,7 @@ import KilobatCore
         do { options = try AwakeOptions.parse(args) } catch let invalid as AwakeOptions.Invalid { throw CLIError(invalid.message) }
         let (duration, untilQuiet, app, quietMinutes, display, command) = (options.duration, options.untilQuiet, options.app, options.quietMinutes, options.display, options.command)
         // Piped output gets the JSON summary; a wrapped command's own output stays untouched.
-        let json = options.json || (Terminal.piped && command.isEmpty)
+        let json = options.json || (CLIOutput.active?.format == .legacy && Terminal.piped && command.isEmpty)
         if let target = options.frontmost { try await whileFrontmost(target, options: options, json: json); return }
         // The lid needs the app's power helper, so ask before anything starts.
         var lid: LidLease?
@@ -148,7 +148,7 @@ import KilobatCore
         signal(SIGTERM) { _ in AwakeCLI.interrupted = true }
         let live = Terminal.interactive && !json && command.isEmpty
         if live { fputs("\u{1b}[?25l", stdout) }
-        else if command.isEmpty && !json { print("Keeping this Mac awake: \(mode.title.lowercased()). Ctrl-C to stop. " + (lid.map { "The lid can close: Kilobat keeps it running \($0.summary)." } ?? "Closing the lid still sleeps it.")) }
+        else if command.isEmpty && !json { CLIOutput.text("Keeping this Mac awake: \(mode.title.lowercased()). Ctrl-C to stop. " + (lid.map { "The lid can close: Kilobat keeps it running \($0.summary)." } ?? "Closing the lid still sleeps it.")) }
 
         var lastTick = Date(), received: UInt64 = 0, sent: UInt64 = 0, failure: String?
         while ended == nil && failure == nil && !interrupted && process?.isRunning != false {
@@ -176,7 +176,7 @@ import KilobatCore
                     parts.append("quiet \(clock(sessions.quietSince.map { now.timeIntervalSince($0) } ?? 0)) of \(clock(Double(quietMinutes * 60)))")
                 case .indefinite: parts.append(clock(now.timeIntervalSince(session.start)))
                 }
-                fputs("\r" + Terminal.violet("◉ ") + parts.joined(separator: " · ") + Terminal.dim(" · Ctrl-C to stop") + "\u{1b}[K", stdout); fflush(stdout)
+                fputs("\r" + Terminal.render(Terminal.live + " " + parts.joined(separator: " · ") + Terminal.dim(" · Ctrl-C to stop")) + "\u{1b}[K", stdout); fflush(stdout)
             }
         }
         if live { fputs("\r\u{1b}[K\u{1b}[?25h", stdout) }
@@ -199,14 +199,15 @@ import KilobatCore
             }
             let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
             // Beside a wrapped command, the summary goes to stderr so the command's stdout stays clean.
-            if status == nil { print(String(decoding: data, as: UTF8.self)) } else { FileHandle.standardError.write(data + Data("\n".utf8)) }
+            if status == nil { CLIOutput.json(data) } else { FileHandle.standardError.write(data + Data("\n".utf8)) }
         } else if let status {
             FileHandle.standardError.write(Data("kilobat: stayed awake while \(command[0]) ran · \(clock(session.duration)) · its processes moved ↓ \(TrafficFormat.bytes(received))  ↑ \(TrafficFormat.bytes(sent)) · exit \(status)\n".utf8))
         } else {
             let reason = session.ended == "Turned off" ? "Stopped" : session.ended ?? "Stopped"
-            print("✓ \(reason) · awake \(session.summary)")
+            CLIOutput.text("\(Terminal.done) \(reason) · awake \(session.summary)")
         }
         if let status { fflush(stdout); exit(status) }
+        if interrupted && CLIOutput.machine { throw CLIError("Cancelled.", status: .cancelled) }
     }
 
     /// `awake --while-frontmost <app>`: holds only while that app is in front, from the workspace's activation events.
@@ -225,7 +226,7 @@ import KilobatCore
         let screen = options.display ? "screen stays on" : "screen may dim"
         let live = Terminal.interactive && !json
         if live { fputs("\u{1b}[?25l", stdout) }
-        else if !json { print("Keeping this Mac awake while \(name) is in front (\(screen)). Ctrl-C to stop. Closing the lid still sleeps it.") }
+        else if !json { CLIOutput.text("Keeping this Mac awake while \(name) is in front (\(screen)). Ctrl-C to stop. Closing the lid still sleeps it.") }
 
         var held = 0.0, last = start, lastTick = start
         while sessions.frontmost != nil && !interrupted {
@@ -236,9 +237,9 @@ import KilobatCore
             // The timer and the battery floor are checked here; focus changes arrive as events.
             if now.timeIntervalSince(lastTick) >= 2 { sessions.tick(apps: [], interval: now.timeIntervalSince(lastTick), now: now); lastTick = now }
             if live {
-                let line = sessions.holdingFrontmost ? Terminal.violet("◉ ") + "Awake · \(name) in front · \(screen)" : Terminal.dim("○ ") + "Waiting for \(name) to come to the front"
+                let line = sessions.holdingFrontmost ? Terminal.live + " " + "Awake · \(name) in front · \(screen)" : Terminal.pending + " " + "Waiting for \(name) to come to the front"
                 let left = condition.until.map { " · " + clock($0.timeIntervalSince(now)) + " left" } ?? ""
-                fputs("\r" + line + " · held \(clock(held))" + left + Terminal.dim(" · Ctrl-C to stop") + "\u{1b}[K", stdout); fflush(stdout)
+                fputs("\r" + Terminal.render(line + " · held \(clock(held))" + left + Terminal.dim(" · Ctrl-C to stop")) + "\u{1b}[K", stdout); fflush(stdout)
             }
         }
         if live { fputs("\r\u{1b}[K\u{1b}[?25h", stdout) }
@@ -248,9 +249,9 @@ import KilobatCore
             let formatter = ISO8601DateFormatter()
             let object: [String: Any] = ["kind": "frontmost", "app": id, "name": name, "display": options.display, "start": formatter.string(from: start), "end": formatter.string(from: end),
                                          "until": condition.until.map { formatter.string(from: $0) } ?? NSNull(), "ended": ended, "heldSeconds": Int(held.rounded())]
-            print(String(decoding: try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
+            CLIOutput.json(try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]))
         } else {
-            print("✓ \(ended == "Turned off" ? "Stopped" : ended) · held awake \(clock(held)) of \(clock(end.timeIntervalSince(start))) while \(name) was in front")
+            CLIOutput.text("\(Terminal.done) \(ended == "Turned off" ? "Stopped" : ended) · held awake \(clock(held)) of \(clock(end.timeIntervalSince(start))) while \(name) was in front")
         }
     }
 

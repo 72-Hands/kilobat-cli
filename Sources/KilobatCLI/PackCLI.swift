@@ -11,7 +11,7 @@ import KilobatCore
         let app = await WiFiCLI.connection()
         let result = try perform(parsed.command, store: store, app: app)
         if parsed.json { try WiFiCLI.printObject(result); return }
-        print(lines(parsed.command, result: result, store: store).joined(separator: "\n"))
+        CLIOutput.text(lines(parsed.command, result: result, store: store).joined(separator: "\n"))
     }
 
     /// Shared by the CLI and MCP: carries out the command and returns its JSON.
@@ -109,11 +109,11 @@ import KilobatCore
         switch command {
         case .add:
             let added = result["added"] as? [String: Any]
-            lines.append("✓ Added \(added?["name"] as? String ?? "the pack"): \(TrafficFormat.bytes(added?["sizeBytes"] as? UInt64 ?? 0)) for \(added?["days"] as? Int ?? 0) days.")
+            lines.append("\(Terminal.done) Added \(added?["name"] as? String ?? "the pack"): \(TrafficFormat.bytes(added?["sizeBytes"] as? UInt64 ?? 0)) for \(added?["days"] as? Int ?? 0) days.")
             for name in result["ended"] as? [String] ?? [] { lines.append("  Ended \(name), which counted the same networks.") }
             lines.append("  The networks it counts are metered now. Set alerts and holding uploads in Kilobat Settings › Networks › All networks › Prepaid packs (Pro).")
-        case .correct: lines.append("✓ Corrected \((result["corrected"] as? [String: Any])?["name"] as? String ?? "the pack") to the carrier’s figure.")
-        case .end: lines.append("✓ Ended \(result["endedPack"] as? String ?? "the pack"). It stays in the history.")
+        case .correct: lines.append("\(Terminal.done) Corrected \((result["corrected"] as? [String: Any])?["name"] as? String ?? "the pack") to the carrier’s figure.")
+        case .end: lines.append("\(Terminal.done) Ended \(result["endedPack"] as? String ?? "the pack"). It stays in the history.")
         case .status: break
         }
         let packs = store.packStatuses()
@@ -126,9 +126,9 @@ import KilobatCore
         let current = result["current"] as? String
         for status in packs {
             let live = status.state == .active || status.state == .usedUp || status.state == .upcoming
-            let marker = status.pack.id.uuidString == current ? Terminal.violet("●") : live ? "○" : Terminal.dim("·")
+            let marker = status.pack.id.uuidString == current ? Terminal.live : live ? Terminal.pending : Terminal.dim("·")
             let line = "\(marker) \(KilobatCLI.pad(status.pack.name, 20))\(status.line())"
-            lines.append(status.early ? Terminal.rose(line) : live ? line : Terminal.dim(line))
+            lines.append(status.early ? Terminal.failure(line) : live ? line : Terminal.dim(line))
             guard live else { continue }
             var detail = "\(TrafficFormat.bytes(status.used)) of \(TrafficFormat.bytes(status.pack.bytes)) used · \(status.pack.networks.summary)"
             if let perDay = status.perDay, perDay > 0 { detail += " · about \(TrafficFormat.bytes(UInt64(perDay))) a day" + (status.settling ? " so far" : "") }

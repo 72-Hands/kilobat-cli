@@ -11,18 +11,18 @@ import KilobatCore
         case .list:
             let report = await report()
             if parsed.json { try WiFiCLI.printObject(try object(report)); return }
-            print(lines(report).joined(separator: "\n"))
+            CLIOutput.text(lines(report).joined(separator: "\n"))
         case .hold(let app, let until):
             let result = try await change(hold: app, until: until)
             if parsed.json { try WiFiCLI.printObject(result); return }
             guard result["held"] as? Bool == true else { throw CLIError(result["error"] as? String ?? "Kilobat couldn’t hold \(app).") }
             let how = result["method"] as? String == "block" ? "its new connections wait" : "paused"
-            print("✓ \(result["name"] as? String ?? app) held \(result["until"] as? String ?? ""), \(how). Send it now with kilobat uploads resume \"\(result["app"] as? String ?? app)\".")
+            CLIOutput.text("\(Terminal.done) \(result["name"] as? String ?? app) held \(result["until"] as? String ?? ""), \(how). Send it now with kilobat uploads resume \"\(result["app"] as? String ?? app)\".")
         case .resume(let app):
             let result = try await change(resume: app)
             if parsed.json { try WiFiCLI.printObject(result); return }
             guard result["resumed"] as? Bool == true else { throw CLIError("Nothing called \(app) is held.") }
-            print("✓ \(app) can upload again.")
+            CLIOutput.text("\(Terminal.done) \(app) can upload again.")
         }
     }
 
