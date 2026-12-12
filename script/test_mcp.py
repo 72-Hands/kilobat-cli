@@ -22,6 +22,10 @@ initialized = {"jsonrpc": "2.0", "method": "notifications/initialized"}
 
 def check_catalogue(listing, *, update=False):
     tools = {}
+    # Exercise the hints independently of the registration. Probes that save history,
+    # transfer substantial data or hold sleep can have effects without changing settings.
+    changes = {"change_settings", "decide_approval", "block_destination", "hold_upload", "reconnect_wifi", "clear_history"}
+    other_effects = {"trace_route", "watch_route", "run_speedtest", "run_lan_test", "check_stream_readiness", "keep_awake", "release_awake"}
     if not isinstance(listing, list) or not listing:
         raise SystemExit("tools/list must contain a nonempty tool catalogue")
     for tool in listing:
@@ -39,8 +43,10 @@ def check_catalogue(listing, *, update=False):
         for hint in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
             if type(hints.get(hint)) is not bool:
                 raise SystemExit(f"Missing or invalid {hint} for {name}")
-        if hints["readOnlyHint"] and hints["destructiveHint"]:
-            raise SystemExit(f"Conflicting annotations for {name}")
+        destructive = name.startswith("set_") or name in changes
+        read_only = not (destructive or name in other_effects)
+        if hints["readOnlyHint"] != read_only or hints["destructiveHint"] != destructive:
+            raise SystemExit(f"Incorrect mutation hints for {name}: {hints}")
         if not hints["readOnlyHint"] and "confirmation" not in description:
             raise SystemExit(f"Missing confirmation guidance for {name}")
         tools[name] = tool

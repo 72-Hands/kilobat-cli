@@ -113,7 +113,9 @@ import Testing
         let newer = root.appendingPathComponent("newer")
         try FileManager.default.createDirectory(at: newer, withIntermediateDirectories: true)
         let newerFile = newer.appendingPathComponent("preferences.json")
-        let newerBytes = Data("{\"schema\":\(SavedPreferences.currentSchema + 1)}".utf8)
+        var newerPreferences = SavedPreferences()
+        newerPreferences.schema = SavedPreferences.currentSchema + 1
+        let newerBytes = try JSONEncoder().encode(newerPreferences)
         try newerBytes.write(to: newerFile)
 
         let (started, start) = AsyncStream<Void>.makeStream()

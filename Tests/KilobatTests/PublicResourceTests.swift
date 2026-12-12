@@ -11,6 +11,13 @@ struct PublicResourceTests {
         let tools = try #require(result["tools"] as? [[String: Any]])
         #expect(!tools.isEmpty)
 
+        for name in ["set_ask_destinations", "change_settings", "set_profile_goal", "set_destination_rule", "set_blocklist", "watch_route"] {
+            let tool = try #require(tools.first { $0["name"] as? String == name })
+            let hints = try #require(tool["annotations"] as? [String: Any])
+            #expect(hints["readOnlyHint"] as? Bool == false, "\(name) has side effects")
+            #expect(hints["destructiveHint"] as? Bool == (name != "watch_route"), "\(name) must report whether it changes settings")
+        }
+
         let readme = try String(contentsOf: RepoFiles.root.appendingPathComponent("README.md"), encoding: .utf8)
         let start = readme.components(separatedBy: "<!-- BEGIN MCP TOOL CATALOGUE -->")
         try #require(start.count == 2)

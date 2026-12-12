@@ -183,6 +183,45 @@ import Testing
         #expect(ProtectionPreferences.settings(preferences, pro: true).blocklists == false)
     }
 
+    @MainActor @Test(arguments: [false, true]) func removalCleansUpOnlyAfterSavingPreferences(futureSchema: Bool) throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = directory.appendingPathComponent("Protection")
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        let updater = ProtectionUpdater(directory: cache) { _ in throw URLError(.unsupportedURL) }
+        let subscription = BlocklistSubscription(name: "Fixture", url: "https://lists.example/fixture", id: "sub-test")
+        let downloaded = updater.fileURL(try #require(subscription.list))
+        let hosts = Data("only-copy.example\n".utf8)
+        try hosts.write(to: downloaded)
+        var state = ProtectionState()
+        state.lists[subscription.id] = ProtectionListState()
+        state.lists["sub-other"] = ProtectionListState()
+        updater.save(state)
+
+        var preferences = SavedPreferences()
+        preferences.blocklistSubscriptions = [subscription]
+        preferences.schema = SavedPreferences.currentSchema + (futureSchema ? 1 : 0)
+        let original = try JSONEncoder().encode(preferences)
+        let file = directory.appendingPathComponent("preferences.json")
+        try original.write(to: file)
+        let store = TrafficStore(directory: directory, startMonitoring: false, recordHistory: false, ownsFiles: false)
+
+        if futureSchema {
+            #expect(store.preferencesUnreadable)
+            #expect(throws: DiagnosticError.self) { try store.removeBlocklistSubscription(subscription.id, updater: updater) }
+            #expect(store.preferences.blocklistSubscriptions == [subscription])
+            #expect(try Data(contentsOf: file) == original)
+            #expect(try Data(contentsOf: downloaded) == hosts)
+            #expect(updater.loadState() == state)
+        } else {
+            #expect(try store.removeBlocklistSubscription(subscription.id, updater: updater))
+            let saved = try JSONDecoder().decode(SavedPreferences.self, from: Data(contentsOf: file))
+            #expect(saved.blocklistSubscriptions == nil)
+            #expect(!FileManager.default.fileExists(atPath: downloaded.path))
+            #expect(updater.loadState().lists == ["sub-other": ProtectionListState()])
+        }
+    }
+
     @Test func downloadsAreChecked() throws {
         let list = try #require(BlocklistSubscription(name: "Mine", url: "https://lists.example/a").list)
         #expect(throws: ProtectionUpdater.Failure.self) { try ProtectionUpdater.validate(Data(), list: list, previous: 0) }

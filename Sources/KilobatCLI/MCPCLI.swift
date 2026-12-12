@@ -1127,8 +1127,7 @@ import KilobatCore
                 catch let failure as BlocklistSubscription.Failure { throw MCPToolError(failure.errorDescription ?? "Couldn't add it.") }
             case "remove":
                 let id = try string(arguments, "id")
-                guard BlocklistSubscription.remove(id, from: &store.preferences) else { throw MCPToolError("No subscription has the id \(id).") }
-                ProtectionUpdater().forget(id)
+                guard try store.removeBlocklistSubscription(id) else { throw MCPToolError("No subscription has the id \(id).") }
             case let action where action == "on" || action == "off":
                 let id = try string(arguments, "id")
                 guard BlocklistSubscription.set(id, on: action == "on", in: &store.preferences) else { throw MCPToolError("No subscription has the id \(id).") }

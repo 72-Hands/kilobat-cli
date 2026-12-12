@@ -117,6 +117,17 @@ public struct BlocklistSubscription: Codable, Equatable, Sendable, Identifiable 
     }
 }
 
+extension TrafficStore {
+    /// The downloaded copy belongs to the saved subscription until the removal is committed.
+    public func removeBlocklistSubscription(_ id: String, updater: ProtectionUpdater = ProtectionUpdater()) throws -> Bool {
+        var next = preferences
+        guard BlocklistSubscription.remove(id, from: &next) else { return false }
+        try applyImportedPreferences(next)
+        updater.forget(id)
+        return true
+    }
+}
+
 /// Hosts, domains-only and AdBlock (`||domain^`) lists, with comments. Hosts files are matched like domain lists:
 /// an entry covers its subdomains.
 public enum BlocklistParser {
