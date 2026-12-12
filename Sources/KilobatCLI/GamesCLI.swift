@@ -65,15 +65,15 @@ import KilobatCore
     static func list() -> String {
         let games = GameServerTable.bundled.popular
         let width = (games.map(\.id.count) + [4]).max()!, names = (games.map(\.name.count)).max()!
-        var lines = [Terminal.bold("Games Kilobat pings") + Terminal.dim(" · kilobat games --game <id>")]
+        var lines = [Terminal.bold("Games Kilobat pings") + Terminal.dim(" \(Terminal.dot) kilobat games --game <id>")]
         for game in games {
             lines.append("  " + game.id.padding(toLength: width, withPad: " ", startingAt: 0) + "  " + game.name.padding(toLength: names, withPad: " ", startingAt: 0)
                          + "  " + Terminal.dim("\(kind(game.kind)), \(game.regions.count) \(game.regions.count == 1 ? "region" : "regions")"))
         }
         lines.append("")
-        lines.append(Terminal.bold("Not measured") + Terminal.dim(" · kilobat games --match pings your match's server while you play"))
+        lines.append(Terminal.bold("Not measured") + Terminal.dim(" \(Terminal.dot) kilobat games --match pings your match's server while you play"))
         for skipped in GameServerTable.bundled.notMeasured {
-            lines.append("  " + skipped.name + Terminal.dim(" · " + skipped.reason))
+            lines.append("  " + skipped.name + Terminal.dim(" \(Terminal.dot) " + skipped.reason))
         }
         lines.append("")
         lines.append(Terminal.dim("Ping to each region's data center, not to a match server. Table checked \(GameServerTable.bundled.updated)."))
@@ -83,16 +83,16 @@ import KilobatCore
     static func text(_ report: GamePingReport) -> String {
         let table = GameServerTable.bundled.game(report.game)
         let ms = { (value: Double?) in value.map { String(format: "%.0f ms", $0) } ?? "—" }
-        var lines = [Terminal.bold(report.name) + Terminal.dim(" · ping to each data center, \(GamePing.count) probes each")]
+        var lines = [Terminal.bold(report.name) + Terminal.dim(" \(Terminal.dot) ping to each data center, \(GamePing.count) probes each")]
         let subtitle = { (region: GameRegionPing) in region.cloud ?? region.group }
         let width = max(12, report.regions.map(\.name.count).max() ?? 12), groups = max(10, report.regions.map { subtitle($0).count }.max() ?? 10)
         for region in report.regions {
             let best = region.region == report.best?.region
             let name = region.name.padding(toLength: width, withPad: " ", startingAt: 0), group = subtitle(region).padding(toLength: groups, withPad: " ", startingAt: 0)
-            var line = (best ? Terminal.blue("★ ") : "  ") + (best ? Terminal.bold(name) : name) + "  " + Terminal.dim(group) + "  " + ms(region.median).leftPadded(7)
+            var line = (best ? Terminal.done + " " : "  ") + (best ? Terminal.bold(name) : name) + "  " + Terminal.dim(group) + "  " + ms(region.median).leftPadded(7)
             if region.median != nil {
-                line += Terminal.dim("  ±" + (region.jitter.map { String(format: "%.0f", $0) } ?? "0") + (region.lossPercent > 0 ? String(format: " · %.0f%% lost", region.lossPercent) : ""))
-                if region.method != .icmp { line += Terminal.dim(" · " + region.method.rawValue.uppercased()) }
+                line += Terminal.dim("  ±" + (region.jitter.map { String(format: "%.0f", $0) } ?? "0") + (region.lossPercent > 0 ? String(format: " \(Terminal.dot) %.0f%% lost", region.lossPercent) : ""))
+                if region.method != .icmp { line += Terminal.dim(" \(Terminal.dot) " + region.method.rawValue.uppercased()) }
             } else { line += Terminal.dim("  no reply") }
             lines.append(line)
         }
@@ -118,10 +118,10 @@ import KilobatCore
             return "\(check.game ?? "The game") sends to its server from a socket macOS doesn't label with an address, so Kilobat can't see which server it is."
         case .found:
             guard let server = check.server else { return "" }
-            var lines = [Terminal.bold("Your current match") + Terminal.dim(" · \(server.game)"),
-                         "Server  \(server.address):\(server.port) \(server.transport)" + (server.place.map { Terminal.dim(" · \($0)") } ?? "")]
+            var lines = [Terminal.bold("Your current match") + Terminal.dim(" \(Terminal.dot) \(server.game)"),
+                         "Server  \(server.address):\(server.port) \(server.transport)" + (server.place.map { Terminal.dim(" \(Terminal.dot) \($0)") } ?? "")]
             if check.answersPing {
-                lines.append("Ping    \(ms(check.median))" + Terminal.dim("  ±" + String(format: "%.0f", check.jitter ?? 0) + ((check.lossPercent ?? 0) > 0 ? String(format: " · %.0f%% lost", check.lossPercent!) : "")))
+                lines.append("Ping    \(ms(check.median))" + Terminal.dim("  ±" + String(format: "%.0f", check.jitter ?? 0) + ((check.lossPercent ?? 0) > 0 ? String(format: " \(Terminal.dot) %.0f%% lost", check.lossPercent!) : "")))
                 lines.append(Terminal.dim("On stream: kilobat overlay --target match"))
             } else {
                 lines.append("Ping    " + Terminal.dim("This server doesn't answer ping. Many game servers don't; it isn't loss."))

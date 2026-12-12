@@ -107,11 +107,11 @@ enum StreamCLI {
         if !query.json { FileHandle.standardError.write(Data("Checking your upload for about eight seconds…\n".utf8)) }
         let check = await readiness(bitrate: query.bitrate, measure: query.measure)
         if query.json { Swift.print(String(decoding: try DiagnosticsCLI.encode(StreamReadiness.Exported(check)), as: UTF8.self)); return }
-        Swift.print("\(check.ready ? "✓" : "!") \(check.headline)")
+        Swift.print("\(check.ready ? Terminal.done : Terminal.warning("!")) \(check.headline)")
         Swift.print("  \(check.summary)")
         for note in check.notes { Swift.print("  \(note)") }
         let line = [check.latency.map { String(format: "ping %.0f ms", $0) }, check.jitter.map { String(format: "jitter %.0f ms", $0) }, check.lossPercent.map { String(format: "loss %.1f%%", $0) }].compactMap { $0 }
-        if !line.isEmpty { Swift.print("  " + line.joined(separator: " · ")) }
+        if !line.isEmpty { Swift.print("  " + line.joined(separator: " \(Terminal.dot) ")) }
         if check.bitrate == nil { Swift.print("  OBS's bitrate is unknown: pass --bitrate <kbps>, or turn on stream reports in the app.") }
     }
 
@@ -125,9 +125,9 @@ enum StreamCLI {
         for report in reports {
             let minutes = max(1, Int((report.seconds / 60).rounded()))
             let line = ["network \(StreamReport.format(report.networkPercent))", "encoder \(StreamReport.format(report.encoderPercent))", "render \(StreamReport.format(report.renderPercent))",
-                        report.bitrate.map { "\($0) kbps" }].compactMap { $0 }.joined(separator: " · ")
+                        report.bitrate.map { "\($0) kbps" }].compactMap { $0 }.joined(separator: " \(Terminal.dot) ")
             Swift.print("\(report.start.formatted(date: .abbreviated, time: .shortened))  \(report.title), \(minutes) min  \(line)")
-            Swift.print("  \(report.clean ? "✓" : "✗") \(report.verdict)")
+            Swift.print("  \(report.clean ? Terminal.done : Terminal.failed) \(report.verdict)")
             for drop in report.drops {
                 Swift.print("    \(report.span(drop))  \(drop.frames) frames (\(StreamReport.format(drop.percent))), \(drop.source.rawValue): \(drop.cause.phrase)")
             }

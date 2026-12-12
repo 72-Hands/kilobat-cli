@@ -17,12 +17,12 @@ import KilobatCore
             if parsed.json { try WiFiCLI.printObject(result); return }
             guard result["held"] as? Bool == true else { throw CLIError(result["error"] as? String ?? "Kilobat couldn’t hold \(app).") }
             let how = result["method"] as? String == "block" ? "its new connections wait" : "paused"
-            print("✓ \(result["name"] as? String ?? app) held \(result["until"] as? String ?? ""), \(how). Send it now with kilobat uploads resume \"\(result["app"] as? String ?? app)\".")
+            print("\(Terminal.done) \(result["name"] as? String ?? app) held \(result["until"] as? String ?? ""), \(how). Send it now with kilobat uploads resume \"\(result["app"] as? String ?? app)\".")
         case .resume(let app):
             let result = try await change(resume: app)
             if parsed.json { try WiFiCLI.printObject(result); return }
             guard result["resumed"] as? Bool == true else { throw CLIError("Nothing called \(app) is held.") }
-            print("✓ \(app) can upload again.")
+            print("\(Terminal.done) \(app) can upload again.")
         }
     }
 
@@ -61,22 +61,22 @@ import KilobatCore
 
     static func lines(_ report: UploadsReport) -> [String] {
         guard report.appRunning else {
-            return ["Kilobat · uploads", "  Open the Kilobat app: it measures each app’s uploads and holds the ones you send later."]
+            return ["Kilobat \(Terminal.dot) uploads", "  Open the Kilobat app: it measures each app’s uploads and holds the ones you send later."]
         }
         let network = [report.network, report.metered.map { $0 ? "metered" : "unmetered" }, report.uplinkMbps.map { String(format: "%.0f Mbps up measured", $0) }]
-            .compactMap { $0 }.joined(separator: " · ")
-        var lines = ["Kilobat · uploads", "  " + network, "  Big upload: \(TrafficFormat.rate(report.thresholdBytesPerSecond)) or more for 20 seconds", ""]
+            .compactMap { $0 }.joined(separator: " \(Terminal.dot) ")
+        var lines = ["Kilobat \(Terminal.dot) uploads", "  " + network, "  Big upload: \(TrafficFormat.rate(report.thresholdBytesPerSecond)) or more for 20 seconds", ""]
         if report.uploads.isEmpty { lines.append("  No app is uploading a lot right now, and nothing is held.") }
         for entry in report.uploads {
             let detail: String
             if entry.state == "held" {
-                detail = "held \(entry.until?.phrase ?? "") · \(TrafficFormat.bytes(entry.sentBytes)) sent before" + (entry.heldOn.map { " · held on \($0)" } ?? "")
-                    + (entry.resumesBy.map { " · resumes by \($0.formatted(date: .omitted, time: .shortened)) at the latest" } ?? "")
+                detail = "held \(entry.until?.phrase ?? "") \(Terminal.dot) \(TrafficFormat.bytes(entry.sentBytes)) sent before" + (entry.heldOn.map { " \(Terminal.dot) held on \($0)" } ?? "")
+                    + (entry.resumesBy.map { " \(Terminal.dot) resumes by \($0.formatted(date: .omitted, time: .shortened)) at the latest" } ?? "")
             } else if let total = entry.totalBytes, let done = entry.doneBytes, let eta = entry.etaSeconds {
-                detail = "\(TrafficFormat.rate(entry.bytesPerSecond)) · \(TrafficFormat.bytes(done)) of \(TrafficFormat.bytes(total))" + (entry.file.map { " (\($0))" } ?? "")
-                    + " · about \(Duration.seconds(eta).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated, maximumUnitCount: 2))) left"
+                detail = "\(TrafficFormat.rate(entry.bytesPerSecond)) \(Terminal.dot) \(TrafficFormat.bytes(done)) of \(TrafficFormat.bytes(total))" + (entry.file.map { " (\($0))" } ?? "")
+                    + " \(Terminal.dot) about \(Duration.seconds(eta).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated, maximumUnitCount: 2))) left"
             } else {
-                detail = "\(TrafficFormat.rate(entry.bytesPerSecond)) · \(TrafficFormat.bytes(entry.sentBytes)) so far"
+                detail = "\(TrafficFormat.rate(entry.bytesPerSecond)) \(Terminal.dot) \(TrafficFormat.bytes(entry.sentBytes)) so far"
             }
             lines.append("  \(KilobatCLI.pad(entry.name, 16))\(detail)")
             guard entry.state != "held" else { continue }

@@ -19,9 +19,9 @@ enum CallsCLI {
         }
         for report in reports {
             let minutes = max(1, Int((report.seconds / 60).rounded()))
-            let ping = [report.median.map { String(format: "ping %.0f ms", $0) }, report.jitter.map { String(format: "jitter %.0f ms", $0) }, String(format: "loss %.1f%%", report.lossPercent)].compactMap { $0 }.joined(separator: " · ")
+            let ping = [report.median.map { String(format: "ping %.0f ms", $0) }, report.jitter.map { String(format: "jitter %.0f ms", $0) }, String(format: "loss %.1f%%", report.lossPercent)].compactMap { $0 }.joined(separator: " \(Terminal.dot) ")
             print("\(report.start.formatted(date: .abbreviated, time: .shortened))  \(report.title), \(minutes) min  \(ping)")
-            print("  \(report.clean ? "✓" : "✗") \(report.verdict)")
+            print("  \(report.clean ? Terminal.done : Terminal.failed) \(report.verdict)")
             if let service = report.service { print("  \(service.reported)" + (service.problem ? " \(service.page.absoluteString)" : "")) }
             for freeze in report.freezes {
                 print("    \(Int(freeze.at / 60)):\(String(format: "%02d", Int(freeze.at) % 60))  \(Int(freeze.seconds)) s, " + (freeze.peak.map { String(format: "worst %.0f ms", $0) } ?? "no replies") + ", \(freeze.cause.phrase)")

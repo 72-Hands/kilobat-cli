@@ -9,29 +9,53 @@ struct KilobatCLI {
         // English whatever the Mac's language: scripts and agents parse what the CLI and MCP server print from KilobatCore.
         let defaults = UserDefaults.standard
         defaults.setVolatileDomain(defaults.volatileDomain(forName: UserDefaults.argumentDomain).merging(["AppleLanguages": ["en"]]) { $1 }, forName: UserDefaults.argumentDomain)
+        let raw = CommandLine.arguments.dropFirst()
+        let options = raw.prefix { $0 != "--" }
+        let args = options.filter { $0 != "--no-color" } + Array(raw.dropFirst(options.count))
         do {
-            try await run(Array(CommandLine.arguments.dropFirst()))
+            try await run(args)
             if LocalFiles.refusedWrites > 0 {
-                FileHandle.standardError.write(Data("kilobat: nothing was changed. preferences.json was saved by a newer Kilobat than this command line; update the command line.\n".utf8))
-                exit(1)
+                throw CLIError("Nothing was changed. A newer Kilobat saved preferences.json.",
+                               title: "Update required", code: "newer_preferences", suggestion: "kilobat update")
             }
         } catch {
-            FileHandle.standardError.write(Data("kilobat: \(error.localizedDescription)\n".utf8))
-            exit(1)
+            let status: Int32 = 1
+            let text = errorText(error, command: args.first, style: Terminal.diagnostic, status: status)
+            FileHandle.standardError.write(Data((text + "\n").utf8))
+            exit(status)
         }
+    }
+
+    static func errorText(_ error: Error, command: String?, style: TerminalStyle, status: Int32) -> String {
+        let detail = error as? CLIError
+        let known = commands.first { $0.name == command }?.name
+        let hint = known.map { "kilobat \($0) --help" } ?? "kilobat --help"
+        return style.error(title: detail?.title ?? "Command failed", message: error.localizedDescription,
+                           suggestion: detail?.suggestion ?? hint, code: detail?.code ?? "command_failed", status: status)
     }
 
     @MainActor static func run(_ arguments: [String]) async throws {
         var args = arguments
-        let command = args.first ?? (Terminal.interactive ? "menu" : "status")
-        // Flags after `--` belong to the command `awake` runs.
-        if args.count >= 2, args.first == "help" || args.prefix(while: { $0 != "--" }).dropFirst().contains(where: { ["--help", "-h"].contains($0) }) {
-            let topic = args.first == "help" ? args[1] : command
-            print(["--help", "-h"].contains(topic) ? help : try commandHelp(topic)); return
+        guard let command = args.first else {
+            if Terminal.interactive { await menu(showMark: true) }
+            else { print(Terminal.output.wordmark + "\n\n" + quickHelp(includeHeading: false)) }
+            return
+        }
+        // Flags after the delimiter belong to the command that awake runs.
+        let flags = args.prefix { $0 != "--" }
+        if command == "help" || command == "--help" || command == "-h" {
+            if flags.contains("--all") { print(referenceHelp()) }
+            else if command == "help", let topic = flags.dropFirst().first, !["--help", "-h"].contains(topic) {
+                print(try commandHelp(topic))
+            } else { print(quickHelp()) }
+            return
+        }
+        if flags.dropFirst().contains(where: { ["--help", "-h"].contains($0) }) {
+            print(try commandHelp(command))
+            return
         }
         // Like `mo status | jq`: piped output switches to JSON so scripts never parse the human layout.
         if Terminal.piped, ["status", "watch", "bandwidth", "access-policy", "approvals", "diagnose", "scan", "radar", "speedtest", "rules", "destinations", "devices", "interfaces", "http-check", "wifi", "channels", "networks", "health-history", "wakes", "settings", "sessions", "agent-log", "why", "conditions", "stutter", "airdrop", "bluetooth", "updaters", "uploads", "ip", "speed-compare", "lan-test", "plan", "router", "service-speed", "week", "games", "starlink", "credit", "household", "down", "restrictions", "protect", "stream", "pack", "hotspot", "verdict", "local", "explain", "cloud-gaming", "smarthome", "wired", "shares", "macos", "path", "blocklists", "connections", "new-apps", "calls", "remote"].contains(command), !args.contains("--json"), !args.contains("--csv") {
-            if args.isEmpty { args = [command] }
             args.append("--json")
         }
         if Terminal.piped, !args.contains("--json"), (command == "portal" && args.count == 1) || (command == "dns" && args.dropFirst().first == "fastest") { args.append("--json") }
@@ -77,7 +101,6 @@ struct KilobatCLI {
         case "local": try await LocalCLI.run(args)
         case "wired", "shares", "macos": try await MacCLI.run(args)
         case "starlink": try await StarlinkCLI.run(args)
-        case "--help", "-h", "help": print(help)
         case "completion":
             guard args.count <= 2 else { throw CLIError("Use completion [zsh|bash|fish].") }
             let shell = args.count == 2 ? args[1] : URL(fileURLWithPath: ProcessInfo.processInfo.environment["SHELL"] ?? "zsh").lastPathComponent
@@ -120,11 +143,11 @@ struct KilobatCLI {
             guard args.count <= 2 else { throw CLIError("Use profile [essentials|work|unrestricted|<your profile>].") }
             if args.count == 1 {
                 for profile in NetworkProfile.allCases {
-                    print("\(store.preferences.profile == profile ? "●" : "○") \(profile.cliName)  \(store.preferences.behaviourSummary(for: profile))")
+                    print("\(store.preferences.profile == profile ? Terminal.live : Terminal.pending) \(profile.cliName)  \(store.preferences.behaviourSummary(for: profile))")
                 }
             } else {
                 let profile = try selectProfile(args[1], in: store)
-                print("✓ \(profile.title) profile selected. UI updates on the next sample.")
+                print("\(Terminal.done) \(profile.title) profile selected. UI updates on the next sample.")
                 print("  Rules are saved; enforcement requires the open app and its active signed filter.")
             }
         case "allow", "block", "reset":
@@ -138,12 +161,12 @@ struct KilobatCLI {
             if command == "reset" {
                 guard options.minutes == nil else { throw CLIError("reset takes no --minutes.") }
                 print(store.removeRule(id, in: profile)
-                    ? "✓ Removed the rule for \(id) in \(profile.title). It now follows the default: \(store.preferences.newAppsMode(for: profile).rawValue)."
+                    ? "\(Terminal.done) Removed the rule for \(id) in \(profile.title). It now follows the default: \(store.preferences.newAppsMode(for: profile).rawValue)."
                     : "No rule for \(id) in \(profile.title).")
                 return
             }
             try saveAppRule(id, allowed: command == "allow", minutes: options.minutes, profile: profile, in: store)
-            print("✓ Saved \(command) rule for \(id) in \(profile.title)\(options.minutes.map { " for \($0) minutes" } ?? "").")
+            print("\(Terminal.done) Saved \(command) rule for \(id) in \(profile.title)\(options.minutes.map { " for \($0) minutes" } ?? "").")
             print("  Enforcement requires the open app and its active signed filter.")
         case "rules" where args.count > 1 && ["add", "remove"].contains(args[1]):
             try FirewallCLI.rules(args)
@@ -153,15 +176,15 @@ struct KilobatCLI {
             guard options.id == nil, options.minutes == nil else { throw CLIError("Use rules [--profile name] [--json].") }
             let profile = options.profile ?? store.preferences.profile
             if args.contains("--json") { print(String(decoding: try rulesJSON(store, profile: profile, app: await WiFiCLI.connection()), as: UTF8.self)); return }
-            print("\(profile.rawValue)\(profile == store.preferences.profile ? " (active)" : "") · saved access rules")
+            print("\(profile.rawValue)\(profile == store.preferences.profile ? " (active)" : "") \(Terminal.dot) saved access rules")
             if profile == .unrestricted { print("Unrestricted allows every app; its rules apply only after switching to Essentials or Work."); return }
             let rules = store.preferences.rules[profile.rawValue] ?? [:]
             print("Apps without a rule: \(store.preferences.newAppsMode(for: profile).rawValue)")
             for (id, allowed) in rules.sorted(by: { $0.key < $1.key }) { print("\(allowed ? "allow" : "block")  \(id)") }
             for (key, rule) in (store.preferences.temporaryRules ?? [:]).filter({ $0.key.hasPrefix(profile.rawValue + "|") && $0.value.expires > Date() }).sorted(by: { $0.key < $1.key }) {
-                print("\(rule.allowed ? "allow" : "block")  \(key.dropFirst(profile.rawValue.count + 1)) · until \(rule.expires.formatted(date: .omitted, time: .shortened))")
+                print("\(rule.allowed ? "allow" : "block")  \(key.dropFirst(profile.rawValue.count + 1)) \(Terminal.dot) until \(rule.expires.formatted(date: .omitted, time: .shortened))")
             }
-            print("Saved rules · check the app for live filter status")
+            print("Saved rules \(Terminal.dot) check the app for live filter status")
         case "report":
             if args.dropFirst().first == "compare" { try ReportCLI.compare(args); return }
             var days = 30, index = 1
@@ -176,7 +199,7 @@ struct KilobatCLI {
             if args.contains("--summary") {
                 let summary = UsageSummary(store.usage, days: days)
                 if args.contains("--json") { print(String(decoding: try DiagnosticsCLI.encode(summary), as: UTF8.self)); return }
-                print("Kilobat · last \(days) days · Internet ↓ \(TrafficFormat.bytes(summary.downloadBytes))  ↑ \(TrafficFormat.bytes(summary.uploadBytes))")
+                print("Kilobat \(Terminal.dot) last \(days) days \(Terminal.dot) Internet ↓ \(TrafficFormat.bytes(summary.downloadBytes))  ↑ \(TrafficFormat.bytes(summary.uploadBytes))")
                 for app in summary.topApps { print("  \(pad(app.name, 30))\(TrafficFormat.bytes(app.bytes))") }
                 if summary.localBytes > 0 { print("  Local network: \(TrafficFormat.bytes(summary.localBytes)), not counted") }
                 if summary.localBytes > 0 { print("Local network and AirDrop: \(TrafficFormat.bytes(summary.localBytes)), not counted above") }
@@ -194,9 +217,9 @@ struct KilobatCLI {
                     for (app, bytes) in entry.apps.sorted(by: { $0.key < $1.key }) where bytes > 0 { print("\(time),\(csv(app)),,,\(bytes)") }
                 }
             } else {
-                print("Kilobat · last \(days) days (recorded while the app is running)")
+                print("Kilobat \(Terminal.dot) last \(days) days (recorded while the app is running)")
                 print("↓ \(TrafficFormat.bytes(usage.reduce(0) { $0 + $1.received }))  ↑ \(TrafficFormat.bytes(usage.reduce(0) { $0 + $1.sent }))")
-                print("\(usage.count) samples · data stays on this Mac · --summary for top apps")
+                print("\(usage.count) samples \(Terminal.dot) data stays on this Mac \(Terminal.dot) --summary for top apps")
             }
         case "open":
             try allow(args, [])
@@ -210,25 +233,26 @@ struct KilobatCLI {
             try await AwakeCLI.run(["why"] + args.dropFirst())
         case "doctor":
             try allow(args, [])
-            print("✓ macOS \(ProcessInfo.processInfo.operatingSystemVersionString)")
-            print("\(FileManager.default.isExecutableFile(atPath: "/usr/bin/nettop") ? "✓" : "✕") Apple nettop traffic monitoring")
-            print("✓ Shared local preferences and usage history")
+            print("\(Terminal.done) macOS \(ProcessInfo.processInfo.operatingSystemVersionString)")
+            print("\(FileManager.default.isExecutableFile(atPath: "/usr/bin/nettop") ? Terminal.done : Terminal.failed) Apple nettop traffic monitoring")
+            print("\(Terminal.done) Shared local preferences and usage history")
             guard let app = await WiFiCLI.connection() else {
-                print("○ The Kilobat app is not running. History, Wi-Fi names and blocking need it: kilobat open")
+                print("\(Terminal.pending) The Kilobat app is not running. History, Wi-Fi names and blocking need it: kilobat open")
                 return
             }
-            print("✓ Kilobat app running\((app["ssid"] as? String).map { " · on \($0)" } ?? "")")
+            print("\(Terminal.done) Kilobat app running\((app["ssid"] as? String).map { " \(Terminal.dot) on \($0)" } ?? "")")
             switch app["filteringActive"] as? Bool {
-            case true?: print("✓ Network filter active: rules and blocking budgets can stop new connections")
-            case false?: print("○ Network filter off: rules are saved but not enforced. Turn it on in Kilobat › Profiles.")
-            default: print("○ Filter status unavailable")
+            case true?: print("\(Terminal.done) Network filter active: rules and blocking budgets can stop new connections")
+            case false?: print("\(Terminal.pending) Network filter off: rules are saved but not enforced. Turn it on in Kilobat › Profiles.")
+            default: print("\(Terminal.pending) Filter status unavailable")
             }
-            print((app["pro"] as? Bool) == true ? "✓ Kilobat Pro" : "○ Kilobat Free: blocking, budgets and history need Pro in the app")
-        default: throw CLIError("Unknown command '\(command)'. Run kilobat --help.")
+            print((app["pro"] as? Bool) == true ? "\(Terminal.done) Kilobat Pro" : "\(Terminal.pending) Kilobat Free: blocking, budgets and history need Pro in the app")
+        default: throw CLIError("There is no command named '\(command)'.", title: "Unknown command",
+                                code: "unknown_command", suggestion: "kilobat --help")
         }
     }
 
-    static let version = "0.54.3"
+    static let version = "0.54.4"
 
     /// Rejects arguments a command doesn't know instead of silently ignoring them. `valued` flags take the next argument.
     static func allow(_ args: [String], _ flags: Set<String>, valued: Set<String> = []) throws {
@@ -285,10 +309,10 @@ struct KilobatCLI {
             var lines = dashboard(store, app: app, bySession: bySession, rows: max(1, Terminal.height - 18))
             lines.append("")
             if searching {
-                lines.append("  " + Terminal.violet("/") + " " + store.search + Terminal.violet("▏") + Terminal.dim("   Enter keep · Esc clear"))
+                lines.append("  " + Terminal.accent("/") + " " + store.search + Terminal.accent("▏") + Terminal.dim("   Enter keep \(Terminal.dot) Esc clear"))
             } else {
                 let search = store.search.isEmpty ? "" : " “\(store.search)”"
-                lines.append(Terminal.dim("  q quit · s sort: \(bySession ? "session" : "live") · f filter: \(store.filter.lowercased()) · / search\(search)"))
+                lines.append(Terminal.dim("  q quit \(Terminal.dot) s sort: \(bySession ? "session" : "live") \(Terminal.dot) f filter: \(store.filter.lowercased()) \(Terminal.dot) / search\(search)"))
             }
             Terminal.draw(lines)
             guard let key = await Terminal.waitForKey(1) else { continue }
@@ -314,12 +338,12 @@ struct KilobatCLI {
 
     /// `app` is the running app's relay answer; without it the session line shows only what this command sampled.
     @MainActor static func dashboard(_ store: TrafficStore, app: [String: Any]? = nil, bySession: Bool = false, rows: Int = 12) -> [String] {
-        let violet = Terminal.violet, blue = Terminal.blue
+        let accent = Terminal.accent
         let via = (app?["via"] as? String) ?? statusVia
-        var lines = ["", violet("  ◉  kilobat"), "  \(store.networkKind)\(via.map { " · via \($0)" } ?? "") · \(app?["metered"] as? Bool ?? store.metered ? "Metered" : "Unmetered") · \(store.preferences.profile.title) · Filtering status: see app", ""]
+        var lines = ["", "  " + Terminal.live + "  kilobat", "  \(store.networkKind)\(via.map { " \(Terminal.dot) via \($0)" } ?? "") \(Terminal.dot) \(app?["metered"] as? Bool ?? store.metered ? "Metered" : "Unmetered") \(Terminal.dot) \(store.preferences.profile.title) \(Terminal.dot) Filtering status: see app", ""]
         lines.append(Terminal.dim("  ↓ DOWNLOAD                         ↑ UPLOAD"))
-        lines.append("  \(blue(pad(TrafficFormat.rate(store.download), 35)))\(violet(TrafficFormat.rate(store.upload)))")
-        lines.append("  \(blue(pad(spark(store.downloadHistory), 35)))\(violet(spark(store.uploadHistory)))")
+        lines.append("  \(accent(pad(TrafficFormat.rate(store.download), 35)))\(accent(TrafficFormat.rate(store.upload)))")
+        lines.append("  \(accent(pad(spark(store.downloadHistory), 35)))\(accent(spark(store.uploadHistory)))")
         lines.append("")
         if let bytes = (app?["sessionBytes"] as? NSNumber)?.uint64Value, app?["budgetMode"] as? String == "off" {
             lines.append("  SESSION  \(TrafficFormat.bytes(bytes)) used")
@@ -327,7 +351,7 @@ struct KilobatCLI {
             let budget = (app?["budgetGB"] as? NSNumber)?.doubleValue ?? store.preferences.limitGB
             lines.append("  SESSION  \(TrafficFormat.bytes(bytes)) / \(budget.formatted()) GB")
             let progress = Int(min(1, max(0, used)) * 42)
-            lines.append("  " + violet(String(repeating: "━", count: progress)) + Terminal.dim(String(repeating: "─", count: 42 - progress)))
+            lines.append("  " + accent(String(repeating: "━", count: progress)) + Terminal.dim(String(repeating: "─", count: 42 - progress)))
         } else {
             lines.append("  SAMPLED  \(TrafficFormat.bytes(store.total)) since this command started")
             lines.append(Terminal.dim("  Open Kilobat to see this network’s session usage"))
@@ -337,7 +361,7 @@ struct KilobatCLI {
         lines.append(Terminal.dim("  " + String(repeating: "─", count: 65)))
         let apps = bySession ? store.filteredApps.sorted { $0.total > $1.total } : store.filteredApps
         for app in apps.prefix(rows) {
-            lines.append("  \(pad(app.name, 29))\(pad(TrafficFormat.rate(app.rate), 14))\(pad(TrafficFormat.bytes(app.total), 12))\(store.isAllowed(app.id) ? blue("allow") : violet("block"))")
+            lines.append("  \(pad(app.name, 29))\(pad(TrafficFormat.rate(app.rate), 14))\(pad(TrafficFormat.bytes(app.total), 12))\(store.isAllowed(app.id) ? Terminal.success("allow") : Terminal.warning("block"))")
         }
         if !store.ready { lines.append("  Listening for connections…") }
         else if apps.isEmpty { lines.append(Terminal.dim("  No apps match.")) }
@@ -475,21 +499,23 @@ struct KilobatCLI {
     ]
 
     /// Arrow-key menu: ↑↓ or j/k to move, Enter to open, a digit to jump, q to quit.
-    @MainActor static func menu() async {
-        guard Terminal.interactive else { print(help); return }
+    @MainActor static func menu(showMark: Bool = false) async {
+        guard Terminal.interactive else { print(quickHelp()); return }
         var index = 0
         while true {
             Terminal.enter()
             var choice: [String]?
             while choice == nil {
-                var lines = ["", "  " + Terminal.violet("◉  kilobat") + Terminal.dim("  your network, out of the dark"), ""]
+                let header = showMark ? Terminal.output.wordmark : Terminal.output.heading
+                var lines = header.components(separatedBy: "\n") + [""]
                 for (position, item) in menuItems.enumerated() {
-                    let row = "\(item.key)  \(pad(item.title, 18))"
-                    lines.append(position == index
-                        ? "  " + Terminal.violet("➤ ") + Terminal.bold(row) + item.detail
-                        : "    " + row + Terminal.dim(item.detail))
+                    let selected = position == index
+                    let row = "\(item.key)  \(item.title)"
+                    let detail = Terminal.output.width >= 25 + item.detail.count ? pad(row, 21) : row
+                    let suffix = detail == row ? "" : Terminal.dim(item.detail)
+                    lines.append((selected ? "  " + Terminal.next + " " + Terminal.bold(detail) : "    " + detail) + suffix)
                 }
-                lines += ["", Terminal.dim("  ↑↓ move · Enter open · 0–9 jump · q quit")]
+                lines += ["", Terminal.muted(Terminal.output.width < 42 ? "  j/k move \(Terminal.dot) Enter open \(Terminal.dot) q quit" : "  ↑↓ move \(Terminal.dot) Enter open \(Terminal.dot) 0–9 jump \(Terminal.dot) q quit")]
                 Terminal.draw(lines)
                 switch await Terminal.waitForKey(60) {
                 case .up?, .char("k")?: index = (index + menuItems.count - 1) % menuItems.count
@@ -503,7 +529,7 @@ struct KilobatCLI {
             }
             Terminal.leave()
             guard let command = choice else { continue }
-            do { try await run(command) } catch { print(Terminal.rose("✕ ") + error.localizedDescription) }
+            do { try await run(command) } catch { print(errorText(error, command: command.first, style: Terminal.output, status: 1)) }
             // Live screens return straight to the menu; one-shot output stays until a keypress.
             if !command.contains("--watch") {
                 print(Terminal.dim("\n  Press any key to return to the menu"))
@@ -611,7 +637,7 @@ struct KilobatCLI {
     /// Help for one command: its usage lines from the full help, plus continuation lines.
     static func commandHelp(_ topic: String) throws -> String {
         var matched: [String] = [], capturing = false
-        for line in help.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
+        for line in reference.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             // "spots / scan-history / route-history  …" documents three commands; "allow|block <app>" two.
             let usage = trimmed.components(separatedBy: "  ").first ?? ""
@@ -622,16 +648,10 @@ struct KilobatCLI {
             else { capturing = false }
         }
         guard !matched.isEmpty else { throw CLIError("No help for '\(topic)'. Run kilobat --help.") }
-        return "Usage:\n" + matched.joined(separator: "\n")
+        return Terminal.muted("Usage:") + "\n" + matched.map(referenceLine).joined(separator: "\n")
     }
 
-    static let help = """
-    kilobat · your network, out of the dark
-
-    Usage: kilobat [command] [options]
-           kb [command] [options]      kb is a short alias for kilobat
-           kilobat <command> --help
-
+    static let reference = """
       menu                  Interactive menu, also with no command: ↑↓ move, Enter open, q quit
 
     Monitor
@@ -907,7 +927,7 @@ struct KilobatCLI {
       mcp                   MCP server for AI agents over stdio
       update                Use Kilobat.app's copy, which updates with the app (or brew upgrade without the app)
       version|--version     Print version
-      help [command]        Show this help, or one command's usage
+      help [command|--all]  Show an overview, one command or the full reference
 
     Expert tools
       blocked-history                     Archived blocked-flow metadata (JSON)
@@ -951,7 +971,7 @@ struct KilobatCLI {
       outages / speed-history [--days N]  Persisted records (JSON)
 
     Live screens: q quit · s sort · f filter · / search.
-    Output switches to JSON automatically when piped. NO_COLOR disables colors.
+    Data commands switch to JSON when piped. NO_COLOR or --no-color disables colour.
     Wi-Fi names and filter status come from the running app, which has
     the Location permission macOS requires.
     Monitor mode: live traffic works without root. Access rules are saved
@@ -962,6 +982,14 @@ struct KilobatCLI {
 }
 struct CLIError: LocalizedError {
     let message: String
-    init(_ message: String) { self.message = message }
+    let title: String
+    let code: String
+    let suggestion: String?
+    init(_ message: String, title: String = "Command failed", code: String = "command_failed", suggestion: String? = nil) {
+        self.message = message
+        self.title = title
+        self.code = code
+        self.suggestion = suggestion
+    }
     var errorDescription: String? { message }
 }

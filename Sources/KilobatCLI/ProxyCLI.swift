@@ -56,7 +56,7 @@ enum ProxyCLI {
         let env = check.proxy
         if json { print(String(decoding: try DiagnosticsCLI.encode(statusObject(check)), as: UTF8.self)); return }
         let system = env.system
-        print(system.any ? "System proxy: " + [system.http.map { "HTTP \($0)" }, system.https.map { "HTTPS \($0)" }, system.socks.map { "SOCKS \($0)" }, system.pac.map { "PAC \($0)" }].compactMap { $0 }.joined(separator: " · ") + (system.dead ? "  (nothing answers there)" : "") : "System proxy: off")
+        print(system.any ? "System proxy: " + [system.http.map { "HTTP \($0)" }, system.https.map { "HTTPS \($0)" }, system.socks.map { "SOCKS \($0)" }, system.pac.map { "PAC \($0)" }].compactMap { $0 }.joined(separator: " \(Terminal.dot) ") + (system.dead ? "  (nothing answers there)" : "") : "System proxy: off")
         if env.clients.isEmpty { print("No proxy apps found.") }
         for client in env.clients {
             var parts = [client.running ? "running" : "not running"]
@@ -65,7 +65,7 @@ enum ProxyCLI {
             if !client.ports.isEmpty { parts.append("ports " + client.ports.joined(separator: ", ")) }
             if let api = client.controller { parts.append("API " + api) }
             if let version = client.version { parts.append(version) }
-            print("\(client.name): " + parts.joined(separator: " · "))
+            print("\(client.name): " + parts.joined(separator: " \(Terminal.dot) "))
         }
         let carriers = env.carriers.map { "\($0.name) (\($0.kind))" }
         if !carriers.isEmpty { print("Carries other apps’ traffic: " + Array(Set(carriers)).sorted().joined(separator: ", ")) }
@@ -83,7 +83,7 @@ enum ProxyCLI {
         StatusOutput(system: check.proxy.system, clients: check.proxy.clients, carriers: check.proxy.carriers, findings: check.findings)
     }
 
-    static func mark(_ level: TunnelCheck.Finding.Level) -> String { level == .problem ? "✗" : level == .warning ? "!" : "✓" }
+    static func mark(_ level: TunnelCheck.Finding.Level) -> String { level == .problem ? Terminal.failed : level == .warning ? Terminal.warning("!") : Terminal.done }
 
     // MARK: Routes
 
@@ -151,7 +151,7 @@ enum ProxyCLI {
         let killSwitch = killSwitch(await WiFiCLI.connection())
         let check = await TunnelCheck.run()
         if json { try WiFiCLI.printObject(try vpnObject(check, killSwitch: killSwitch)); return }
-        print("VPN: \(check.vpnState)" + (check.vpn.map { " · \($0)" } ?? ""))
+        print("VPN: \(check.vpnState)" + (check.vpn.map { " \(Terminal.dot) \($0)" } ?? ""))
         print("DNS: \(check.dnsServer ?? "unknown")" + (check.dnsInterface.map { " on \($0)" } ?? ""))
         print("IPv6: " + (check.ipv6Interface.map { "leaves through \($0)" } ?? "no IPv6 route"))
         print("Kill switch: " + killSwitchLine(killSwitch))
@@ -165,11 +165,11 @@ enum ProxyCLI {
         let result = await LeakTest.run()
         if json { try WiFiCLI.printObject(try leakObject(result)) }
         else {
-            print("Kilobat · VPN leak test · " + (result.vpn.map { "\(result.vpnState) · \($0)" } ?? result.vpnState))
+            print("Kilobat \(Terminal.dot) VPN leak test \(Terminal.dot) " + (result.vpn.map { "\(result.vpnState) \(Terminal.dot) \($0)" } ?? result.vpnState))
             for check in result.checks {
-                let mark = switch check.status { case .pass: Terminal.green("✓"); case .fail: Terminal.rose("✗"); case .warning: Terminal.violet("!"); case .skipped: Terminal.dim("–") }
+                let mark = switch check.status { case .pass: Terminal.done; case .fail: Terminal.failed; case .warning: Terminal.warning("!"); case .skipped: Terminal.dim("–") }
                 print("  \(mark) \(KilobatCLI.pad(check.title, 16))\(check.detail)")
-                if let fix = check.fix, check.status != .pass { print("    → " + fix) }
+                if let fix = check.fix, check.status != .pass { print("    \(Terminal.next) " + fix) }
             }
             print("\n" + Terminal.bold(result.summary))
             if !result.services.isEmpty { print(Terminal.dim("Asked: " + result.services.joined(separator: ", ") + ". " + LeakTest.servicesNote)) }

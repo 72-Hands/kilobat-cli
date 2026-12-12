@@ -96,23 +96,23 @@ import KilobatCore
 
     static func text(_ summary: Summary) -> String {
         var lines: [String] = []
-        if let setup = summary.setupNetwork { lines += [Terminal.violet(setup.headline), setup.detail, ""] }
+        if let setup = summary.setupNetwork { lines += [Terminal.accent(setup.headline), setup.detail, ""] }
         switch summary.verdict {
-        case "works": lines.append(Terminal.violet(summary.headline))
-        case "isolated": lines.append(Terminal.rose(summary.headline))
+        case "works": lines.append(Terminal.success(summary.headline))
+        case "isolated": lines.append(Terminal.failure(summary.headline))
         default: lines.append(summary.headline)
         }
         lines.append(summary.detail)
         if let advice = summary.advice { lines.append(advice) }
         if !summary.devices.isEmpty {
             lines.append("")
-            for device in summary.devices { lines.append("  \(device.kind == "printer" ? "Printer" : device.kind == "cast" ? "Chromecast" : "AirPlay ")  \(device.name)\(device.model.map { Terminal.dim(" · " + $0) } ?? "")") }
+            for device in summary.devices { lines.append("  \(device.kind == "printer" ? "Printer" : device.kind == "cast" ? "Chromecast" : "AirPlay ")  \(device.name)\(device.model.map { Terminal.dim(" \(Terminal.dot) " + $0) } ?? "")") }
         } else {
             let peers = summary.peers
-            lines.append(Terminal.dim("Neighbours \(peers.neighbours) · answered ping \(peers.answered)/\(peers.pinged) · Bonjour devices \(peers.bonjourDevices)\(peers.routerAliases > 0 ? " · \(peers.routerAliases) answered as the router" : "")\(peers.swept ? "" : " · no sweep")"))
+            lines.append(Terminal.dim("Neighbours \(peers.neighbours) \(Terminal.dot) answered ping \(peers.answered)/\(peers.pinged) \(Terminal.dot) Bonjour devices \(peers.bonjourDevices)\(peers.routerAliases > 0 ? " \(Terminal.dot) \(peers.routerAliases) answered as the router" : "")\(peers.swept ? "" : " \(Terminal.dot) no sweep")"))
         }
         if let cast = summary.casting {
-            lines += ["", cast.risks.isEmpty ? Terminal.dim(cast.headline) : Terminal.rose(cast.headline), cast.detail]
+            lines += ["", cast.risks.isEmpty ? Terminal.dim(cast.headline) : Terminal.failure(cast.headline), cast.detail]
             for (index, step) in cast.advice.enumerated() { lines.append("  \(index + 1). \(step.text)") }
             lines.append(Terminal.dim(cast.basis))
         }

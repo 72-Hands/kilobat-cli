@@ -26,17 +26,17 @@ import KilobatCore
                 names[mac] = name.isEmpty ? nil : name
                 KilobatCLI.appDefaults.set(names, forKey: "deviceNames")
                 registry.rename(mac: mac, to: name)
-                print(name.isEmpty ? "Name removed for \(mac)." : "✓ \(mac) is now “\(name)”.")
+                print(name.isEmpty ? "Name removed for \(mac)." : "\(Terminal.done) \(mac) is now “\(name)”.")
             case .mark(let mac, let verdict):
                 guard registry.setVerdict(verdict, mac: mac) else {
                     throw CLIError("Kilobat hasn't recorded \(mac) on any network yet. Open Kilobat › Tools › Devices and choose Discover, then try again.")
                 }
-                print("✓ \(mac) marked as \(verdict == .mine ? "yours" : verdict == .unknown ? "unknown to you" : "ignored").")
+                print("\(Terminal.done) \(mac) marked as \(verdict == .mine ? "yours" : verdict == .unknown ? "unknown to you" : "ignored").")
             case .type(let mac, let type):
                 guard registry.setType(type, mac: mac) else {
                     throw CLIError("Kilobat hasn't recorded \(mac) on any network yet. Open Kilobat › Tools › Devices and choose Discover, then try again.")
                 }
-                print(type.map { "✓ \(mac) is now a \($0.name.lowercased())." } ?? "✓ \(mac) goes back to Kilobat's own reading of its type.")
+                print(type.map { "\(Terminal.done) \(mac) is now a \($0.name.lowercased())." } ?? "\(Terminal.done) \(mac) goes back to Kilobat's own reading of its type.")
             case .list(let all, let bonjour, let asJSON):
                 let rows = try await deviceListing(all: all, registry: registry)
                 let services = bonjour ? await ExpertTools.bonjour() : nil
@@ -133,10 +133,10 @@ import KilobatCore
                 let name = args.dropFirst(2).joined(separator: " "), radio = await DiagnosticProbe().radio()
                 guard radio.rssi != nil else { throw CLIError("No Wi-Fi signal to save. Connect to Wi-Fi first.") }
                 journal.saveSpot(name: name, radio: radio)
-                print("✓ Saved “\(name)”: \(radio.rssi ?? 0) dBm, score \(radio.score ?? 0)/100.")
+                print("\(Terminal.done) Saved “\(name)”: \(radio.rssi ?? 0) dBm, score \(radio.score ?? 0)/100.")
             case "remove":
                 guard args.count == 3, let id = UUID(uuidString: args[2]), journal.spots.contains(where: { $0.id == id }) else { throw CLIError("Use spots remove <id>, with an id from kilobat spots.") }
-                journal.removeSpot(id); print("✓ Spot removed.")
+                journal.removeSpot(id); print("\(Terminal.done) Spot removed.")
             default: throw CLIError("Use spots, spots save <name> or spots remove <id>.")
             }
         case "scan-history":

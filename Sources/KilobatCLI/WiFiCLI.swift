@@ -35,19 +35,19 @@ import KilobatCore
             if json { try printObject(value); return }
             let powered = value["powered"] as? Bool ?? false, ssid = value["ssid"] as? String
             guard powered else { print("Wi-Fi is off. Turn it on with: kilobat wifi on"); return }
-            print("\(ssid ?? (radio.rssi == nil ? "Not connected" : "Connected · name hidden (open the Kilobat app to show it)"))")
+            print("\(ssid ?? (radio.rssi == nil ? "Not connected" : "Connected \(Terminal.dot) name hidden (open the Kilobat app to show it)"))")
             if let rssi = radio.rssi {
-                print("Signal \(rssi) dBm · SNR \(radio.snr.map { "\($0) dB" } ?? "—") · score \(radio.score ?? 0)/100")
-                print("Channel \(radio.channel.map(String.init) ?? "—") · \(radio.band ?? "—")\(radio.widthMHz.map { " · \($0) MHz" } ?? "") · link \(radio.transmitMbps.map { String(format: "%.0f Mbps", $0) } ?? "—")")
+                print("Signal \(rssi) dBm \(Terminal.dot) SNR \(radio.snr.map { "\($0) dB" } ?? "—") \(Terminal.dot) score \(radio.score ?? 0)/100")
+                print("Channel \(radio.channel.map(String.init) ?? "—") \(Terminal.dot) \(radio.band ?? "—")\(radio.widthMHz.map { " \(Terminal.dot) \($0) MHz" } ?? "") \(Terminal.dot) link \(radio.transmitMbps.map { String(format: "%.0f Mbps", $0) } ?? "—")")
                 let standard = radio.standard.map { name in radio.phyMode.map { $0 == name ? name : "\(name) (\($0))" } ?? name }
                 let parts = [standard, radio.security, radio.transmitPowerDBm.map { "transmit \($0) dBm" }].compactMap { $0 }
-                if !parts.isEmpty { print(parts.joined(separator: " · ")) }
+                if !parts.isEmpty { print(parts.joined(separator: " \(Terminal.dot) ")) }
                 if let note = radio.securityInfo?.note { print(note) }
                 if let current = value["macAddress"] as? String {
                     let hardware = value["hardwareAddress"] as? String
                     switch value["privateAddress"] as? Bool {
-                    case true?: print("Private Wi-Fi address: on · the router sees \(current)\(hardware.map { ", not the hardware address \($0)" } ?? "")")
-                    case false?: print("Private Wi-Fi address: off · the router sees the hardware address \(current)")
+                    case true?: print("Private Wi-Fi address: on \(Terminal.dot) the router sees \(current)\(hardware.map { ", not the hardware address \($0)" } ?? "")")
+                    case false?: print("Private Wi-Fi address: off \(Terminal.dot) the router sees the hardware address \(current)")
                     default: print("Wi-Fi address \(current)")
                     }
                 }
@@ -55,20 +55,20 @@ import KilobatCore
         case "on", "off":
             guard args.count == 1 else { throw CLIError("Use wifi on or wifi off.") }
             try await wifi.power(args[0] == "on")
-            print(args[0] == "on" ? "✓ Wi-Fi on." : "✓ Wi-Fi off.")
+            print(args[0] == "on" ? "\(Terminal.done) Wi-Fi on." : "\(Terminal.done) Wi-Fi off.")
         case "restart":
             guard args.count == 1 else { throw CLIError("Use wifi restart.") }
             try await wifi.restart()
-            print("✓ Wi-Fi restarted. macOS rejoins the preferred network.")
+            print("\(Terminal.done) Wi-Fi restarted. macOS rejoins the preferred network.")
         case "disconnect":
             guard args.count == 1 else { throw CLIError("Use wifi disconnect.") }
             try await wifi.disconnect()
-            print("✓ Disconnected. Wi-Fi stays on.")
+            print("\(Terminal.done) Disconnected. Wi-Fi stays on.")
         case "join":
             guard (2...3).contains(args.count), args.count == 2 || args[2] == "--password-stdin" else { throw CLIError("Use wifi join <name> [--password-stdin]. Saved networks join without a password.") }
             let password = args.count == 3 ? readLine(strippingNewline: true) ?? "" : nil
             try await join(args[1], password: password)
-            print("✓ Joined \(args[1]).")
+            print("\(Terminal.done) Joined \(args[1]).")
         case "known":
             guard args.count == 1 else { throw CLIError("Use wifi known [--json].") }
             let output = try await networksetup(["-listpreferredwirelessnetworks", interfaceName()])
@@ -81,7 +81,7 @@ import KilobatCore
             if json { try printObject(["name": name, "password": password, "qrPayload": payload]); return }
             if args[0] == "password" { print(password); return }
             print(qr(payload) ?? payload)
-            print("\(name)\(password.isEmpty ? " · open network" : " · password: \(password)")")
+            print("\(name)\(password.isEmpty ? " \(Terminal.dot) open network" : " \(Terminal.dot) password: \(password)")")
         case "roams": try roams(args, json: json)
         case "scan": try await scan(Array(args.dropFirst()) + (json ? ["--json"] : []))
         case "watch": try await watch(Array(args.dropFirst()), json: json)
@@ -107,11 +107,11 @@ import KilobatCore
         if args.contains("--json") { print(String(decoding: try DiagnosticsCLI.scanJSON(networks), as: UTF8.self)); return }
         if args.contains("--csv") { print(WiFiScanExport.csv(networks, date: Date()), terminator: ""); return }
         let details = args.contains("--details")
-        print("Nearby Wi-Fi networks · macOS Location permission may be required\n")
+        print("Nearby Wi-Fi networks \(Terminal.dot) macOS Location permission may be required\n")
         for network in networks {
-            let generation = network.details?.generation.map { " · \($0.name)" } ?? ""
+            let generation = network.details?.generation.map { " \(Terminal.dot) \($0.name)" } ?? ""
             let channel = network.channel > 0 ? String(network.channel) : "—", band = network.band == "Unknown" ? "—" : network.band
-            print("\(KilobatCLI.pad(network.ssid, 30)) \(network.rssi) dBm · Ch \(channel) · \(band) · \(network.widthMHz) MHz\(network.security.map { " · \($0)" } ?? "")\(generation)")
+            print("\(KilobatCLI.pad(network.ssid, 30)) \(network.rssi) dBm \(Terminal.dot) Ch \(channel) \(Terminal.dot) \(band) \(Terminal.dot) \(network.widthMHz) MHz\(network.security.map { " \(Terminal.dot) \($0)" } ?? "")\(generation)")
             if details, let line = detailLine(network) { print("    " + line) }
         }
         if networks.isEmpty { print("No networks returned. Enable Wi-Fi scanning in the Kilobat app.") }
@@ -133,7 +133,7 @@ import KilobatCore
         if let stations = d.stations { parts.append("\(stations) clients" + (d.channelUtilization.map { ", channel \(Int(($0 * 100).rounded()))% busy" } ?? "")) }
         if let country = d.country { parts.append(country) }
         if ChannelPlan.touchesDFS(network.span, band: network.band) { parts.append("DFS") }
-        return parts.joined(separator: " · ")
+        return parts.joined(separator: " \(Terminal.dot) ")
     }
 
     /// `wifi watch [--for 2m] [--every 15s] [--json|--csv]`: scans every so often for a few minutes and reports each access
@@ -162,8 +162,8 @@ import KilobatCore
         let recording = await session.record(duration: command.duration, interval: command.interval) { recording in
             guard !quiet, recording.scans.count != lastScans else { return }
             lastScans = recording.scans.count
-            let own = recording.link.last.map { " · you \($0.rssi) dBm" } ?? ""
-            print("  scan \(recording.scans.count) · \(recording.scans.last?.readings.count ?? 0) radios heard\(own)")
+            let own = recording.link.last.map { " \(Terminal.dot) you \($0.rssi) dBm" } ?? ""
+            print("  scan \(recording.scans.count) \(Terminal.dot) \(recording.scans.last?.readings.count ?? 0) radios heard\(own)")
         }
         if command.csv { print(recording.csv, terminator: ""); return }
         if json { try printObject(watchJSON(recording)); return }
@@ -171,8 +171,8 @@ import KilobatCore
         for series in recording.series(limit: 10) {
             var range = ""
             if let low = series.low, let high = series.high, low != high { range = " (\(low) to \(high))" }
-            let mark = series.own ? "●" : series.sameNetwork ? "○" : " "
-            print("  \(mark) \(KilobatCLI.pad(series.radio.ssid, 24))\(KilobatCLI.pad("\(series.radio.band) ch \(series.radio.channel)", 14))\(series.median.map { "\($0) dBm" } ?? "—")\(range)\(series.missed > 0 ? " · missed \(series.missed)" : "")")
+            let mark = series.own ? Terminal.live : series.sameNetwork ? Terminal.pending : " "
+            print("  \(mark) \(KilobatCLI.pad(series.radio.ssid, 24))\(KilobatCLI.pad("\(series.radio.band) ch \(series.radio.channel)", 14))\(series.median.map { "\($0) dBm" } ?? "—")\(range)\(series.missed > 0 ? " \(Terminal.dot) missed \(series.missed)" : "")")
         }
         print("")
         print(recording.summary)
@@ -197,7 +197,7 @@ import KilobatCore
         if json { try printObject(value); return }
         guard value["ssid"] is String else { print("Not on Wi-Fi, or the network’s name is hidden: open the Kilobat app (it has Location access) and run this again."); return }
         for finding in value["findings"] as? [[String: Any]] ?? [] {
-            print((finding["level"] as? String == "caution" ? "! " : "✓ ") + (finding["title"] as? String ?? ""))
+            print((finding["level"] as? String == "caution" ? Terminal.warning("! ") : "\(Terminal.done) ") + (finding["title"] as? String ?? ""))
             print("  " + (finding["detail"] as? String ?? ""))
             if let advice = finding["advice"] as? String { print("  " + advice) }
         }
@@ -238,11 +238,11 @@ import KilobatCore
             if state == "notWiFi" { print("Not on Wi-Fi."); return }
             let nodes = report["nodes"] as? [[String: Any]] ?? []
             if nodes.isEmpty { print(state == "checking" ? "Kilobat is still taking its first reading. Try again in a minute." : "No nodes heard yet."); return }
-            print("\(report["ssid"] as? String ?? "This network") · \(nodes.count == 1 ? "one node" : "\(nodes.count) nodes")")
+            print("\(report["ssid"] as? String ?? "This network") \(Terminal.dot) \(nodes.count == 1 ? "one node" : "\(nodes.count) nodes")")
             for node in nodes {
                 let name = node["name"] as? String ?? "Unnamed node", current = node["current"] as? Bool == true
                 let bands = (node["bands"] as? [String] ?? []).joined(separator: ", ")
-                print("  \(current ? "●" : " ") \(KilobatCLI.pad(name, 20))\(KilobatCLI.pad("\(node["rssi"] as? Int ?? 0) dBm", 9))\(KilobatCLI.pad(bands, 16))\(node["id"] as? String ?? "")\(current ? "  (this Mac)" : "")")
+                print("  \(current ? Terminal.live : " ") \(KilobatCLI.pad(name, 20))\(KilobatCLI.pad("\(node["rssi"] as? Int ?? 0) dBm", 9))\(KilobatCLI.pad(bands, 16))\(node["id"] as? String ?? "")\(current ? "  (this Mac)" : "")")
             }
             if let headline = report["headline"] as? String {
                 print("")
@@ -257,20 +257,20 @@ import KilobatCore
             guard let data = await AppRelay.ask(action, timeout: .seconds(4)), let value = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw CLIError("The Kilobat app didn’t answer.") }
             if json { try printObject(value); return }
             guard value["named"] as? Bool == true else { throw CLIError(value["error"] as? String ?? "Couldn’t name that node.") }
-            print(name.trimmingCharacters(in: .whitespaces).isEmpty ? "✓ Name cleared." : "✓ Named \(name).")
+            print(name.trimmingCharacters(in: .whitespaces).isEmpty ? "\(Terminal.done) Name cleared." : "\(Terminal.done) Named \(name).")
         case .reconnect:
             guard AppRelay.appRunning else {
                 // Without the app there are no BSSIDs to aim at; off and on still lets macOS pick the strongest radio.
                 try await WiFiConnection().restart()
                 if json { try printObject(["reconnected": true, "method": "power", "node": NSNull(), "sentence": "Wi-Fi restarted. Open Kilobat to see which node you’re on."]) }
-                else { print("✓ Wi-Fi turned off and on; macOS joins the strongest radio it hears. Open Kilobat to see which node you’re on.") }
+                else { print("\(Terminal.done) Wi-Fi turned off and on; macOS joins the strongest radio it hears. Open Kilobat to see which node you’re on.") }
                 return
             }
             if !json { print("Reconnecting… Wi-Fi drops for a few seconds.") }
             guard let data = await AppRelay.ask("nodes|reconnect", timeout: .seconds(60)), let value = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw CLIError("The Kilobat app didn’t answer.") }
             if json { try printObject(value); return }
             guard value["reconnected"] as? Bool == true else { throw CLIError(value["error"] as? String ?? "Couldn’t reconnect.") }
-            print((value["better"] as? Bool == true ? "✓ " : "") + (value["sentence"] as? String ?? "Reconnected."))
+            print((value["better"] as? Bool == true ? "\(Terminal.done) " : "") + (value["sentence"] as? String ?? "Reconnected."))
         }
     }
 
@@ -319,7 +319,7 @@ import KilobatCore
             return
         }
         guard !summary.isEmpty else { print("No Wi-Fi stays recorded in the last \(hours) hours. The Kilobat app records them while it runs, with Location access."); return }
-        print("\(summary.roams) roam\(summary.roams == 1 ? "" : "s") in the last \(hours) hours · \(summary.late) at -75 dBm or weaker · \(summary.brief) stays under a minute")
+        print("\(summary.roams) roam\(summary.roams == 1 ? "" : "s") in the last \(hours) hours \(Terminal.dot) \(summary.late) at -75 dBm or weaker \(Terminal.dot) \(summary.brief) stays under a minute")
         for point in summary.accessPoints.prefix(12) {
             print("  \(KilobatCLI.pad(point.name ?? point.bssid, 20))\(KilobatCLI.pad(point.band + " ch \(point.channel)", 14))\(KilobatCLI.pad("\(Int((point.dwell / 60).rounded())) min", 10))\(point.leftAt.map { "left at \($0) dBm" } ?? "")")
         }
@@ -395,7 +395,7 @@ import KilobatCore
         }
         var lines: [String] = []
         for y in stride(from: -quiet, to: size + quiet, by: 2) {
-            var line = "\u{1B}[30;107m"
+            var line = ""
             for x in -quiet..<(size + quiet) {
                 switch (dark(x, y), dark(x, y + 1)) {
                 case (true, true): line += "█"
@@ -404,7 +404,7 @@ import KilobatCore
                 default: line += " "
                 }
             }
-            lines.append(line + "\u{1B}[0m")
+            lines.append(Terminal.output.coloured ? "\u{1B}[30;107m" + line + "\u{1B}[0m" : line)
         }
         return lines.joined(separator: "\n")
     }
@@ -432,8 +432,8 @@ import KilobatCore
         let band = advice["band"] as? String ?? "", current = advice["current"] as? Int, best = advice["recommended"] as? Int
         let rows = (advice["channels"] as? [[String: Any]] ?? []).map { (channel: $0["channel"] as? Int ?? 0, congestion: ($0["congestion"] as? NSNumber)?.doubleValue ?? 0) }
         guard !rows.isEmpty else { print("No nearby networks to compare on \(band)."); return }
-        print("\(band) · you are on channel \(current.map(String.init) ?? "—") · \(advice["networksSeen"] as? Int ?? 0) networks seen")
-        print("For \(advice["widthMHz"] as? Int ?? 20) MHz channels" + (advice["ownNetworkLeftOut"] as? Bool == true ? " · your own network's radios left out" : " · open the Kilobat app so your own network can be left out"))
+        print("\(band) \(Terminal.dot) you are on channel \(current.map(String.init) ?? "—") \(Terminal.dot) \(advice["networksSeen"] as? Int ?? 0) networks seen")
+        print("For \(advice["widthMHz"] as? Int ?? 20) MHz channels" + (advice["ownNetworkLeftOut"] as? Bool == true ? " \(Terminal.dot) your own network's radios left out" : " \(Terminal.dot) open the Kilobat app so your own network can be left out"))
         for row in rows { print("  Ch \(KilobatCLI.pad(String(row.channel), 5))\(String(format: "%6.0f", row.congestion))\(row.channel == best ? "  ← least crowded" : "")\(row.channel == current ? "  (current)" : "")") }
         if let sentence = advice["advice"] as? String { print(sentence) }
         print("An estimate from visible networks and their widths. Change the channel in your router’s settings.")
@@ -467,9 +467,9 @@ import KilobatCore
             if json { try printObject(rows); return }
             if rows.isEmpty { print("No networks yet. Kilobat records them while the app runs."); return }
             for row in rows {
-                let profile = (row["profile"] as? String).map { "\($0) · " } ?? ""
-                let budget = (row["budgetGB"] as? Double).map { "\($0.formatted()) GB budget · " } ?? ""
-                let cost = row["meteredSource"] as? String == "you" ? ((row["metered"] as? Bool) == true ? "metered · " : "unmetered · ") : ""
+                let profile = (row["profile"] as? String).map { "\($0) \(Terminal.dot) " } ?? ""
+                let budget = (row["budgetGB"] as? Double).map { "\($0.formatted()) GB budget \(Terminal.dot) " } ?? ""
+                let cost = row["meteredSource"] as? String == "you" ? ((row["metered"] as? Bool) == true ? "metered \(Terminal.dot) " : "unmetered \(Terminal.dot) ") : ""
                 print("\(KilobatCLI.pad(row["name"] as? String ?? "", 28))\(profile)\(budget)\(cost)\(TrafficFormat.bytes(row["sessionBytes"] as? UInt64 ?? 0)) this session  \(row["key"] as? String ?? "")")
             }
         case "forget":
@@ -477,13 +477,13 @@ import KilobatCore
             let key = try network(args[1], store: store)
             store.preferences.networkProfiles?.removeValue(forKey: key); store.preferences.networkLimits?.removeValue(forKey: key); store.preferences.setCost(.automatic, for: key)
             store.preferences.networkFastestDNS?.removeValue(forKey: key)
-            print("✓ Forgot the profile, budget and data cost for \(name(key)).")
+            print("\(Terminal.done) Forgot the profile, budget and data cost for \(name(key)).")
         case "cost":
             guard (2...3).contains(args.count), let cost = NetworkCost(rawValue: args[1].lowercased()) else { throw CLIError("Use networks cost <metered|unmetered|automatic> [key or name].") }
             var result = try await setCost(cost, network: args.count == 3 ? args[2] : nil, store: store)
             let effect = result.removeValue(forKey: "effect") as? String ?? ""
             if json { try printObject(result); return }
-            print("✓ \(result["name"] as? String ?? "")\(result["lastRecorded"] as? Bool == true ? " (the network Kilobat last recorded)" : "") \(effect)")
+            print("\(Terminal.done) \(result["name"] as? String ?? "")\(result["lastRecorded"] as? Bool == true ? " (the network Kilobat last recorded)" : "") \(effect)")
         default: throw CLIError("Use networks [--json], networks cost <metered|unmetered|automatic> [name] or networks forget <key or name>.")
         }
     }
@@ -758,7 +758,7 @@ import KilobatCore
             // Without an answer, the app picks the change up when it next opens.
             var later = setting.appRestart && AppRelay.appRunning
             if let relay = setting.relay, AppRelay.appRunning { later = await AppRelay.ask(relay(), timeout: .seconds(3)) == nil }
-            print("✓ \(setting.key) = \(setting.read(store))\(later ? " · takes effect when Kilobat restarts" : "")")
+            print("\(Terminal.done) \(setting.key) = \(setting.read(store))\(later ? " \(Terminal.dot) takes effect when Kilobat restarts" : "")")
         default: throw CLIError("Use settings [name [value]].")
         }
     }
@@ -771,10 +771,10 @@ import KilobatCore
             let released = LowLatencyMode.releaseAll()
             await waitForAWDL()
             switch await LowLatencyMode.isUp() {
-            case true?: print(released > 0 ? "✓ AWDL restored." : "AWDL is already on.")
+            case true?: print(released > 0 ? "\(Terminal.done) AWDL restored." : "AWDL is already on.")
             case false?:
                 try await LowLatencyMode.forceRestore(reason: "Kilobat turns AirDrop (AWDL) back on.")
-                print("✓ AWDL restored.")
+                print("\(Terminal.done) AWDL restored.")
             case nil: print("This Mac has no AWDL interface.")
             }
             return
@@ -800,7 +800,7 @@ import KilobatCore
         let mode = LowLatencyMode()
         await mode.enable(seconds: seconds ?? (app == nil ? 900 : nil), app: app)
         if let error = mode.error { throw CLIError(error) }
-        print("✓ AWDL paused: AirDrop, Sidecar and Universal Control are off (\(mode.hold?.label() ?? "for now"), 4 hours at most).")
+        print("\(Terminal.done) AWDL paused: AirDrop, Sidecar and Universal Control are off (\(mode.hold?.label() ?? "for now"), 4 hours at most).")
         print("  Keep this running during your call or game. Ctrl-C, closing Terminal or kilobat low-latency off restores them.")
         signal(SIGINT, SIG_IGN)
         let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
@@ -815,7 +815,7 @@ import KilobatCore
         for await _ in stopped {}
         mode.release()
         await waitForAWDL()
-        print("\n✓ AWDL restored.")
+        print("\n\(Terminal.done) AWDL restored.")
     }
     /// The watchdog restores AWDL within a couple of seconds of its lease going away.
     static func waitForAWDL() async {
@@ -830,7 +830,7 @@ import KilobatCore
         guard targets.count == 1, let pid = Int32(targets[0]) else { throw CLIError("Use quit <PID> [--force]. Find PIDs in status --json (processIDs) or destinations.") }
         let process = try await ProcessControl.inspect(pid: pid)
         try await ProcessControl.terminate(process, force: force)
-        print("✓ \(force ? "Force quit" : "Asked to quit") \(process.name) (\(pid)).")
+        print("\(Terminal.done) \(force ? "Force quit" : "Asked to quit") \(process.name) (\(pid)).")
     }
 
     /// Rounded to 0.1 as a decimal, so JSON shows 6.9 rather than 6.9000000000000004.

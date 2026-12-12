@@ -25,19 +25,19 @@ import KilobatCore
     }
 
     static func text(_ report: SmartHomeReport) -> String {
-        var lines = ["Smart home · \(report.headline)"]
+        var lines = ["Smart home \(Terminal.dot) \(report.headline)"]
         if !report.threadNetworks.isEmpty || !report.idleBorderRouters.isEmpty {
             lines.append("Thread")
             for network in report.threadNetworks {
                 let count = network.borderRouters.count
-                lines.append("  \(network.name ?? "Unnamed network") · \(count) border router\(count == 1 ? "" : "s") · \(network.makers.joined(separator: ", "))"
-                             + (network.credentialSharing ? " · Thread 1.4 credential sharing" : ""))
+                lines.append("  \(network.name ?? "Unnamed network") \(Terminal.dot) \(count) border router\(count == 1 ? "" : "s") \(Terminal.dot) \(network.makers.joined(separator: ", "))"
+                             + (network.credentialSharing ? " \(Terminal.dot) Thread 1.4 credential sharing" : ""))
                 for router in network.borderRouters {
                     let details = [router.maker, router.threadVersion.map { "Thread \($0)" }, router.state.map { $0.role.rawValue }].compactMap { $0 }
-                    lines.append("    \(KilobatCLI.pad(router.label, 34))\(details.joined(separator: " · "))")
+                    lines.append("    \(KilobatCLI.pad(router.label, 34))\(details.joined(separator: " \(Terminal.dot) "))")
                 }
             }
-            for router in report.idleBorderRouters { lines.append("  \(router.label) · \(router.maker) · not on a Thread network now") }
+            for router in report.idleBorderRouters { lines.append("  \(router.label) \(Terminal.dot) \(router.maker) \(Terminal.dot) not on a Thread network now") }
         }
         let matter = report.matter
         if matter.devices > 0 || !matter.commissionable.isEmpty {
@@ -64,13 +64,13 @@ import KilobatCore
         }
         lines.append("Network readiness")
         for check in report.checks {
-            let mark = switch check.state { case .ok: "✓"; case .warning: "!"; case .problem: "✕"; case .unknown: "?" }
+            let mark = switch check.state { case .ok: Terminal.done; case .warning: Terminal.warning("!"); case .problem: Terminal.failed; case .unknown: "?" }
             lines.append("  \(mark) \(KilobatCLI.pad(check.title, 18))\(check.summary)")
             if check.state != .ok, let fix = check.fix { lines.append("      \(fix)") }
             if check.state != .ok, let guide = check.guide { lines.append("      Router guide: \(guide)") }
         }
         for finding in report.findings {
-            lines.append("\(finding.state == .unknown ? "?" : "!") \(finding.title)")
+            lines.append("\(finding.state == .unknown ? "?" : Terminal.warning("!")) \(finding.title)")
             lines.append("  \(finding.detail)")
             lines.append("  \(finding.fix)")
             if !finding.sources.isEmpty { lines.append("  Sources: " + finding.sources.joined(separator: " ")) }

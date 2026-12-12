@@ -63,11 +63,11 @@ enum DownCLI {
 
     static func line(_ status: ServiceStatus, reach: Reach? = nil, expected: ExpectedRestrictions.Note? = nil) -> String {
         if let block = reach?.block {
-            var text = "\(Terminal.rose("⊘")) \(Terminal.bold(status.service))  \(block.title): \(block.summary)"
+            var text = "\(Terminal.failed) \(Terminal.bold(status.service))  \(block.title): \(block.summary)"
             for line in block.evidence { text += "\n    " + Terminal.dim(line) }
-            return text + "\n    → " + block.next
+            return text + "\n    \(Terminal.next) " + block.next
         }
-        let mark = status.outage ? Terminal.rose("✗") : status.problem ? Terminal.violet("!") : status.state == .unknown ? Terminal.dim("?") : Terminal.green("✓")
+        let mark = status.outage ? Terminal.failed : status.problem ? Terminal.warning("!") : status.state == .unknown ? Terminal.dim("?") : Terminal.done
         var text = "\(mark) \(Terminal.bold(status.service))  \(status.sentence(notYou: false))"
         if let started = status.started, status.problem { text += Terminal.dim(" (since \(started.formatted(date: .abbreviated, time: .shortened)))") }
         if status.problem || status.state == .unknown { text += "\n    " + Terminal.dim(status.page.absoluteString) }

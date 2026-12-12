@@ -27,7 +27,7 @@ import KilobatCore
         if report.adapters.isEmpty && report.missingDrivers.isEmpty { return "No Ethernet port or adapter on this Mac." }
         for adapter in report.adapters {
             lines.append("\(adapter.name) (\(adapter.interface))")
-            lines.append("  Link        \(adapter.linkLine)" + (adapter.belowBest ? " · can do \(adapter.bestMbps.map(WiredLink.speed) ?? "")" : ""))
+            lines.append("  Link        \(adapter.linkLine)" + (adapter.belowBest ? " \(Terminal.dot) can do \(adapter.bestMbps.map(WiredLink.speed) ?? "")" : ""))
             if let best = adapter.bestMbps, !adapter.belowBest { lines.append("  Fastest     \(WiredLink.speed(best))") }
             if let label = adapter.identity.label { lines.append("  Adapter     \(label)") }
             if let chip = adapter.identity.chip { lines.append("  Chip        \(chip)") }
@@ -44,9 +44,9 @@ import KilobatCore
             lines.append("  USB id      \(String(format: "%04x:%04x", driver.vendorID, driver.productID))")
             lines.append("")
         }
-        if report.findings.isEmpty { lines.append("✓ No problem found with the wired link.") }
+        if report.findings.isEmpty { lines.append("\(Terminal.done) No problem found with the wired link.") }
         for finding in report.findings {
-            lines.append("\(finding.level == .problem ? "✗" : "!") \(finding.title)")
+            lines.append("\(finding.level == .problem ? Terminal.failed : Terminal.warning("!")) \(finding.title)")
             lines.append("  \(finding.detail)")
         }
         return lines.joined(separator: "\n")
@@ -88,7 +88,7 @@ import KilobatCore
 
     static func sharesText(_ checks: [ShareCheck]) -> String {
         guard !checks.isEmpty else { return "No network share is mounted." }
-        var lines = checks.map { "\($0.finding == nil ? ($0.state == .unknown ? "?" : "✓") : $0.finding!.problem ? "✗" : "!") \($0.share.volume)  \($0.share.kind.title) · \($0.share.server) · \($0.status)" }
+        var lines = checks.map { "\($0.finding == nil ? ($0.state == .unknown ? "?" : Terminal.done) : $0.finding!.problem ? Terminal.failed : Terminal.warning("!")) \($0.share.volume)  \($0.share.kind.title) \(Terminal.dot) \($0.share.server) \(Terminal.dot) \($0.status)" }
         for check in checks {
             guard let finding = check.finding else { continue }
             lines += ["", finding.title, "  " + finding.detail, "  From Terminal, when Finder won't let go: \(check.ejectCommand)"]
@@ -118,13 +118,13 @@ import KilobatCore
         }
         var lines = ["macOS \(MacOSVersion.current) now."]
         if !timeline.isEmpty {
-            lines.append("Recent versions: " + timeline.suffix(5).map { "\($0.version) (\($0.date.formatted(date: .abbreviated, time: .omitted)))" }.joined(separator: " → "))
+            lines.append("Recent versions: " + timeline.suffix(5).map { "\($0.version) (\($0.date.formatted(date: .abbreviated, time: .omitted)))" }.joined(separator: " \(Terminal.next) "))
         }
         guard let comparison else {
             lines.append("No macOS upgrade in the last 30 days to compare.")
             return print(lines.joined(separator: "\n"))
         }
-        lines += ["", comparison.title + " · " + comparison.upgraded.formatted(date: .abbreviated, time: .shortened), comparison.summary]
+        lines += ["", comparison.title + " \(Terminal.dot) " + comparison.upgraded.formatted(date: .abbreviated, time: .shortened), comparison.summary]
         if comparison.comparable {
             let width = max(18, comparison.changes.map { MacOSUpgradeComparison.label($0.metric).count }.max() ?? 0) + 2
             lines.append("")

@@ -21,10 +21,10 @@ enum WeekCLI {
             return
         }
         if digest.partial { print(Terminal.dim("Kilobat's history starts partway through this week.")) }
-        if let summary = digest.summary { print("  ✓ \(summary)") }
+        if let summary = digest.summary { print("  \(Terminal.done) \(summary)") }
         for fact in digest.facts {
             let line = fact.line.prefix(1).uppercased() + fact.line.dropFirst()
-            print("  \(fact.problem ? "✗" : "·") \(line)" + (fact.comparison.map { Terminal.dim(" (\($0))") } ?? ""))
+            print("  \(fact.problem ? Terminal.failed : Terminal.dot) \(line)" + (fact.comparison.map { Terminal.dim(" (\($0))") } ?? ""))
             if let detail = fact.detail, !detail.isEmpty { print(Terminal.dim("    \(detail)")) }
         }
         let schedule = DigestSchedule.load(KilobatCLI.appDefaults)

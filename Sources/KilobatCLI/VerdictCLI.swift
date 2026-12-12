@@ -105,18 +105,18 @@ import KilobatCore
     static func subject(_ inspection: RuleInspection) -> String {
         let destination = (inspection.host ?? inspection.address).map { $0 + (inspection.port.map { ":" + $0 } ?? "") }
         let who = inspection.appName ?? "Any app"
-        return [destination.map { "\(who) → \($0)" } ?? who, inspection.direction].joined(separator: " · ")
+        return [destination.map { "\(who) \(Terminal.next) \($0)" } ?? who, inspection.direction].joined(separator: " \(Terminal.dot) ")
     }
 
     static func text(_ inspection: RuleInspection, indent: String) -> String {
         var lines: [String] = []
         for rule in inspection.rules {
             let line: String = switch rule.role {
-            case .decided: rule.verdict == .block ? Terminal.violet(rule.line) : Terminal.blue(rule.line)
+            case .decided: rule.verdict == .block ? Terminal.warning(rule.line) : Terminal.success(rule.line)
             case .alsoMatched, .note: rule.line
             }
             lines.append(indent + line)
-            lines.append(indent + Terminal.dim("  change: " + rule.change.label + (rule.change.command.map { " · " + $0 } ?? "")))
+            lines.append(indent + Terminal.dim("  change: " + rule.change.label + (rule.change.command.map { " \(Terminal.dot) " + $0 } ?? "")))
         }
         lines.append(indent + Terminal.dim(inspection.recorded ? "As the filter recorded it, in the order it checks rules." : "Your rules as they are now, in the order the filter checks them."))
         if let note = inspection.note { lines.append(indent + note) }

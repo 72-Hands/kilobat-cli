@@ -11,19 +11,28 @@ enum Terminal {
 
     enum Key: Equatable { case up, down, left, right, enter, escape, tab, backspace, char(Character) }
 
-    static var interactive: Bool { isatty(STDIN_FILENO) == 1 && isatty(STDOUT_FILENO) == 1 }
-    /// Output is going to a pipe or file, so commands default to machine-readable JSON.
+    // Arguments after the delimiter belong to the program launched by awake.
+    private static let options = CommandLine.arguments.dropFirst().prefix { $0 != "--" }
+    private static let noColor = options.contains("--no-color")
+    static let output = TerminalStyle(STDOUT_FILENO, noColor: noColor)
+    static let diagnostic = TerminalStyle(STDERR_FILENO, noColor: noColor)
+    static var interactive: Bool { output.depth != .dumb && isatty(STDIN_FILENO) == 1 && !piped }
     static var piped: Bool { isatty(STDOUT_FILENO) == 0 }
-    static var color: Bool { isatty(STDOUT_FILENO) == 1 && ProcessInfo.processInfo.environment["NO_COLOR"] == nil }
 
-    static func paint(_ text: String, _ code: String) -> String { color ? "\u{1b}[\(code)m\(text)\u{1b}[0m" : text }
-    static func violet(_ text: String) -> String { paint(text, "38;2;176;150;250") }
-    static func blue(_ text: String) -> String { paint(text, "38;2;102;179;250") }
-    static func green(_ text: String) -> String { paint(text, "38;2;110;231;168") }
-    static func rose(_ text: String) -> String { paint(text, "38;2;255;122;150") }
-    static func dim(_ text: String) -> String { paint(text, "2") }
-    static func bold(_ text: String) -> String { paint(text, "1") }
-    static func selected(_ text: String) -> String { paint(text, "1;38;2;20;18;28;48;2;176;150;250") }
+    static func accent(_ text: String) -> String { output.paint(.accent, text) }
+    static func success(_ text: String) -> String { output.paint(.success, text) }
+    static func warning(_ text: String) -> String { output.paint(.warning, text) }
+    static func failure(_ text: String) -> String { output.paint(.failure, text) }
+    static func dim(_ text: String) -> String { output.paint(.secondary, text) }
+    static func muted(_ text: String) -> String { output.paint(.muted, text) }
+    static func bold(_ text: String) -> String { output.paint(.bold, text) }
+
+    static let done = success(output.depth == .dumb ? "+" : "✓")
+    static let failed = failure(output.cross)
+    static let live = accent(output.depth == .dumb ? "*" : "●")
+    static let pending = muted(output.depth == .dumb ? "o" : "○")
+    static let next = accent(output.arrow)
+    static let dot = output.dot
 
     /// `screen: false` takes single keys on the normal screen, so what was just printed stays visible.
     static func enter(screen wanted: Bool = true) {
@@ -95,10 +104,6 @@ enum Terminal {
         return nil
     }
 
-    static var width: Int {
-        var size = winsize()
-        return ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_col > 0 ? Int(size.ws_col) : 80
-    }
     static var height: Int {
         var size = winsize()
         return ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_row > 0 ? Int(size.ws_row) : 24

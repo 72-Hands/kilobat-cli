@@ -37,9 +37,9 @@ import KilobatCore
         let result = try await StutterTest.run(target: target, seconds: seconds)
         if json { try WiFiCLI.printObject(stutterJSON(result, samples: true)); return }
         let ms = { (value: Double?) in value.map { String(format: "%.0f ms", $0) } ?? "—" }
-        print("Stutter test · \(result.target == result.host ? result.host : "\(result.target) (\(result.host))") · \(result.samples.count) pings in \(Int(result.seconds)) s")
+        print("Stutter test \(Terminal.dot) \(result.target == result.host ? result.host : "\(result.target) (\(result.host))") \(Terminal.dot) \(result.samples.count) pings in \(Int(result.seconds)) s")
         print(strip(result))
-        print("Median \(ms(result.p50)) · p95 \(ms(result.p95)) · p99 \(ms(result.p99)) · worst \(ms(result.max)) · loss \(String(format: "%.0f%%", result.lossPercent))\(result.pingLimited ? " (rate-limited)" : "")")
+        print("Median \(ms(result.p50)) \(Terminal.dot) p95 \(ms(result.p95)) \(Terminal.dot) p99 \(ms(result.p99)) \(Terminal.dot) worst \(ms(result.max)) \(Terminal.dot) loss \(String(format: "%.0f%%", result.lossPercent))\(result.pingLimited ? " (rate-limited)" : "")")
         if !result.spikes.isEmpty {
             print("\(result.spikes.count) spike\(result.spikes.count == 1 ? "" : "s") over \(ms(result.threshold)) at " + result.spikes.prefix(12).map { String(format: "%.1fs", $0.at) }.joined(separator: ", ") + (result.spikes.count > 12 ? " …" : ""))
         }
@@ -52,9 +52,9 @@ import KilobatCore
         let size = max(1, Int((Double(result.samples.count) / Double(width)).rounded(.up)))
         return stride(from: 0, to: result.samples.count, by: size).map { start -> String in
             let slice = result.samples[start..<min(start + size, result.samples.count)]
-            guard let worst = slice.compactMap({ $0 }).max() else { return Terminal.dim("·") }
+            guard let worst = slice.compactMap({ $0 }).max() else { return Terminal.muted(Terminal.dot) }
             let block = String(blocks[min(blocks.count - 1, Int(worst / top * Double(blocks.count - 1)))])
-            return worst > limit ? Terminal.rose(block) : Terminal.violet(block)
+            return worst > limit ? Terminal.failure(block) : Terminal.accent(block)
         }.joined()
     }
     static func stutterJSON(_ result: StutterResult, samples: Bool) -> [String: Any] {
@@ -124,7 +124,7 @@ import KilobatCore
         if json == false, let output = BluetoothAudioProbe.output(), output.playing {
             print("\(output.name) is playing. For what may make it crackle: kilobat bluetooth audio\n")
         }
-        for device in devices { print("\(device.connected ? "●" : "○") \(KilobatCLI.pad(device.name, 30)) \(device.kind.rawValue)\(NearbyRadios.sharesBand(device, wifiBand: band) ? " · shares 2.4 GHz with Wi-Fi" : "")") }
+        for device in devices { print("\(device.connected ? Terminal.live : Terminal.pending) \(KilobatCLI.pad(device.name, 30)) \(device.kind.rawValue)\(NearbyRadios.sharesBand(device, wifiBand: band) ? " \(Terminal.dot) shares 2.4 GHz with Wi-Fi" : "")") }
         print("\n" + (advice ?? "Wi-Fi \(band.map { "is on \($0)" } ?? "band unknown"); no band sharing to worry about."))
     }
 
@@ -210,16 +210,16 @@ import KilobatCore
             return
         }
         guard summary.playing else { print("\(output.name) is the sound output, but nothing is playing. Run this while it plays."); return }
-        print("\(output.name) · \(output.microphone ? "on a call (hands-free mode)" : "playing") · \(output.transport == .le ? "Bluetooth LE" : "Bluetooth")")
+        print("\(output.name) \(Terminal.dot) \(output.microphone ? "on a call (hands-free mode)" : "playing") \(Terminal.dot) \(output.transport == .le ? "Bluetooth LE" : "Bluetooth")")
         if let conditions = summary.conditions {
             var facts = [conditions.wifiBand.map { "Wi-Fi \($0)" + (conditions.wifiChannel.map { " ch \($0)" } ?? "") } ?? "Wi-Fi off"]
             if let active = conditions.airDropActive { facts.append(active ? "AirDrop link busy" + (conditions.airDropUsers.isEmpty ? "" : " (\(conditions.airDropUsers.joined(separator: ", ")))") : "AirDrop link quiet") }
             if let rate = conditions.wifiBytesPerSecond { facts.append(String(format: "Wi-Fi traffic %.1f Mbit/s", rate * 8 / 1_000_000)) }
             if let rssi = conditions.bluetoothRSSI { facts.append("Bluetooth \(rssi) dBm") }
             if let others = conditions.otherBluetoothDevices { facts.append("\(others) other Bluetooth device\(others == 1 ? "" : "s")") }
-            print(facts.joined(separator: " · "))
+            print(facts.joined(separator: " \(Terminal.dot) "))
         }
-        print("\n" + (summary.risks.isEmpty ? Terminal.dim(summary.headline ?? "") : Terminal.rose(summary.headline ?? "")))
+        print("\n" + (summary.risks.isEmpty ? Terminal.dim(summary.headline ?? "") : Terminal.failure(summary.headline ?? "")))
         if let detail = summary.detail { print(detail) }
         for (index, step) in summary.advice.enumerated() { print("  \(index + 1). \(step.text)") }
         if summary.advice.contains(where: { $0.action == "pauseAirDrop" }) { print("\nPause AirDrop: kilobat low-latency on --for 1h") }

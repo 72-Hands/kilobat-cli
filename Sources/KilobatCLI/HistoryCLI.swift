@@ -29,7 +29,7 @@ import KilobatCore
                      ("agent run destinations", output.removed.sessionDestinations), ("notification records", output.removed.notices),
                      ("destination history rows", output.removed.destinations)]
             .filter { $0.1 > 0 }.map { "\($0.1) \($0.0)" }
-        print("✓ " + what + ": " + (parts.isEmpty ? "nothing matched." : parts.joined(separator: ", ") + "."))
+        print("\(Terminal.done) " + what + ": " + (parts.isEmpty ? "nothing matched." : parts.joined(separator: ", ") + "."))
     }
 
     static func perform(_ command: HistoryCommand) async throws -> Output {

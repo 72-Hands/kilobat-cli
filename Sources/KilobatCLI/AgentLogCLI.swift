@@ -26,7 +26,7 @@ import KilobatCore
             print(query.agent.map { "No sessions for \($0) in the log." } ?? (query.since == nil ? "No agent sessions in the log yet." : "No agent sessions in that period."))
             return
         }
-        print("Kilobat · agent network log")
+        print("Kilobat \(Terminal.dot) agent network log")
         for entry in entries { print(""); print(lines(entry, flagged: query.flagged).joined(separator: "\n")) }
     }
 
@@ -60,16 +60,16 @@ import KilobatCore
         let when = entry.start.formatted(date: .abbreviated, time: .shortened) + " – " + (entry.running ? "running" : entry.end.map { $0.formatted(date: .omitted, time: .shortened) } ?? "ended")
         let count = entry.hostCount == 1 ? "1 host" : "\(entry.hostCount) hosts"
         var out = [Terminal.bold(entry.title) + Terminal.dim("  " + when)]
-        out.append(Terminal.dim("  \(count) · ↑ \(TrafficFormat.bytes(entry.sent)) ↓ \(TrafficFormat.bytes(entry.received))" + (entry.flaggedCount > 0 ? " · \(entry.flaggedCount) flagged" : "")))
+        out.append(Terminal.dim("  \(count) \(Terminal.dot) ↑ \(TrafficFormat.bytes(entry.sent)) ↓ \(TrafficFormat.bytes(entry.received))" + (entry.flaggedCount > 0 ? " \(Terminal.dot) \(entry.flaggedCount) flagged" : "")))
         if let cwd = entry.cwd { out.append(Terminal.dim("  " + cwd)) }
         let groups = entry.processes.map { ($0.process, flagged ? $0.hosts.filter(\.flagged) : $0.hosts) }.filter { !$0.1.isEmpty }
         if groups.isEmpty { out.append("  " + (flagged ? "Nothing flagged." : "No connections recorded.")) }
         for (process, hosts) in groups {
-            out.append("  " + Terminal.violet(process))
+            out.append("  " + Terminal.accent(process))
             for host in hosts {
-                let mark = host.flagged ? Terminal.rose("!") : " "
+                let mark = host.flagged ? Terminal.warning("!") : " "
                 let name = host.host + (host.nameSource == "reverse" ? " (reverse DNS)" : "")
-                out.append("  \(mark) \(KilobatCLI.pad(name, 36))\(KilobatCLI.pad("\(host.port)/\(host.transport)", 10))↑ \(KilobatCLI.pad(TrafficFormat.bytes(host.sent), 10))↓ \(KilobatCLI.pad(TrafficFormat.bytes(host.received), 10))\(KilobatCLI.pad("\(host.connections)×", 6))" + (host.flagged ? Terminal.rose(host.notes) : ""))
+                out.append("  \(mark) \(KilobatCLI.pad(name, 36))\(KilobatCLI.pad("\(host.port)/\(host.transport)", 10))↑ \(KilobatCLI.pad(TrafficFormat.bytes(host.sent), 10))↓ \(KilobatCLI.pad(TrafficFormat.bytes(host.received), 10))\(KilobatCLI.pad("\(host.connections)×", 6))" + (host.flagged ? Terminal.failure(host.notes) : ""))
             }
         }
         if entry.unmatchedSent + entry.unmatchedReceived > 0 {
@@ -99,8 +99,8 @@ import KilobatCore
                         struct Line: Encodable { let agent: String; let hostApp: String?; let pid: Int32; let project: String?; let host: AgentHostSummary }
                         print(String(decoding: try DiagnosticsCLI.encode(Line(agent: entry.agent, hostApp: entry.hostApp, pid: entry.pid, project: entry.project, host: host)), as: UTF8.self))
                     } else {
-                        let mark = host.flagged ? Terminal.rose("! ") : "  "
-                        print("\(mark)\(KilobatCLI.pad(entry.label, 14))\(KilobatCLI.pad(host.process, 18))\(host.host):\(host.port)" + (host.flagged ? "  " + Terminal.rose(host.notes) : ""))
+                        let mark = host.flagged ? Terminal.warning("! ") : "  "
+                        print("\(mark)\(KilobatCLI.pad(entry.label, 14))\(KilobatCLI.pad(host.process, 18))\(host.host):\(host.port)" + (host.flagged ? "  " + Terminal.failure(host.notes) : ""))
                     }
                     fflush(stdout)
                 }

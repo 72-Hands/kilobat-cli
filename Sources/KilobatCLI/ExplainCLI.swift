@@ -53,7 +53,7 @@ enum ExplainCLI {
     static func text(_ explanation: Explanation) -> String {
         var lines: [String] = []
         if let p = explanation.process {
-            lines.append("\(Terminal.bold(p.name))  \(Terminal.dim("· " + p.maker))")
+            lines.append("\(Terminal.bold(p.name))  \(Terminal.dim("\(Terminal.dot) " + p.maker))")
             lines.append(p.summary)
             lines.append("Normal: " + p.normal)
             if !p.heavy.isEmpty { lines.append("Uses a lot when: " + p.heavy.joined(separator: "; ") + ".") }
@@ -64,7 +64,7 @@ enum ExplainCLI {
         }
         if let h = explanation.host {
             if !lines.isEmpty { lines.append("") }
-            lines.append("\(Terminal.bold(h.host))  \(Terminal.dim("· " + h.owner))")
+            lines.append("\(Terminal.bold(h.host))  \(Terminal.dim("\(Terminal.dot) " + h.owner))")
             lines.append(h.summary)
             lines.append(verdictLine(h.verdict, h.block))
             lines += h.breaks.map { "  • " + $0 }
@@ -83,7 +83,7 @@ enum ExplainCLI {
     }
 
     static func verdictLine(_ verdict: ExplainerVerdict, _ summary: String) -> String {
-        let mark = switch verdict { case .safe: Terminal.green("✓"); case .caution: Terminal.violet("!"); case .avoid: Terminal.rose("✗") }
+        let mark = switch verdict { case .safe: Terminal.done; case .caution: Terminal.warning("!"); case .avoid: Terminal.failed }
         return "\(mark) \(summary) \(Terminal.dim("(" + verdict.label + ")"))"
     }
 }

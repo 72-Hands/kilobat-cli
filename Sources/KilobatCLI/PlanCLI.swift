@@ -36,7 +36,7 @@ import KilobatCore
         for (index, entry) in output.networks.enumerated() {
             let summary = entry.summary
             if index > 0 { print("") }
-            print("\(entry.network) · plan \(PlanSummary.mbps(entry.planMbps))" + (entry.planSource == "default" ? " (the plan from settings plan-mbps)" : ""))
+            print("\(entry.network) \(Terminal.dot) plan \(PlanSummary.mbps(entry.planMbps))" + (entry.planSource == "default" ? " (the plan from settings plan-mbps)" : ""))
             print("  \(entry.headline)")
             print("  \(entry.sentence)")
             var detail = ["upload \(PlanSummary.mbps(summary.uploadMedianMbps))"]
@@ -44,7 +44,7 @@ import KilobatCore
             if let rest = summary.offPeakMedianMbps { detail.append("rest of the day \(PlanSummary.mbps(rest)) (\(summary.offPeakChecks))") }
             detail.append("under half the plan \(PlanSummary.percent(summary.underHalfPercent))")
             detail.append("range \(PlanSummary.mbps(summary.slowestMbps))–\(PlanSummary.mbps(summary.fastestMbps))")
-            print("  " + detail.joined(separator: " · "))
+            print("  " + detail.joined(separator: " \(Terminal.dot) "))
             if !summary.scheduledOnly { print("  Counts the tests you ran: fewer than \(PlanSummary.enoughScheduled) scheduled checks so far.") }
         }
         if !output.planCheck {

@@ -46,8 +46,8 @@ import KilobatCore
             if json { print(String(decoding: try JSONSerialization.data(withJSONObject: rows, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self)); return }
             if rows.isEmpty { print("No rules yet."); return }
             for row in rows.sorted(by: { ($0["today"] as? Int ?? 0) > ($1["today"] as? Int ?? 0) }) {
-                let target = [row["app"] as? String, row["destination"] as? String].compactMap { $0 }.joined(separator: " → ")
-                print("\(row["allowed"] as? Bool == true ? "allow" : "block")  \(target)  \(row["today"] as? Int ?? 0) today · \(row["total"] as? Int ?? 0) in all")
+                let target = [row["app"] as? String, row["destination"] as? String].compactMap { $0 }.joined(separator: " \(Terminal.next) ")
+                print("\(row["allowed"] as? Bool == true ? "allow" : "block")  \(target)  \(row["today"] as? Int ?? 0) today \(Terminal.dot) \(row["total"] as? Int ?? 0) in all")
             }
             return
         }
@@ -57,7 +57,7 @@ import KilobatCore
         if !log.recording { print("Recording is off (Connections › Log › Record in the app).") }
         if log.entries.isEmpty { print("No connections in the last hour yet."); return }
         for entry in log.entries {
-            print("\(entry.last.formatted(date: .omitted, time: .shortened))  \(entry.verdict.padding(toLength: 5, withPad: " ", startingAt: 0))  \(entry.app) → \(entry.destination)\(entry.port.map { ":" + $0 } ?? "")  ×\(entry.count)  \(entry.reason)")
+            print("\(entry.last.formatted(date: .omitted, time: .shortened))  \(entry.verdict.padding(toLength: 5, withPad: " ", startingAt: 0))  \(entry.app) \(Terminal.next) \(entry.destination)\(entry.port.map { ":" + $0 } ?? "")  ×\(entry.count)  \(entry.reason)")
         }
         print("The last hour, in memory only\(log.browsers ? "" : ", browsers left out").")
     }
@@ -79,7 +79,7 @@ import KilobatCore
         if let action = words.first {
             guard ["on", "off"].contains(action), words.count == 2, RuleBackup.validApp(words[1]) else { throw CLIError(askUsage) }
             AskDestinations.set(words[1], on: action == "on", in: &store.preferences)
-            if !json { print(action == "on" ? "✓ \(words[1]) asks before reaching a new destination while the Kilobat app and its filter run." : "✓ \(words[1]) no longer asks about destinations.") ; return }
+            if !json { print(action == "on" ? "\(Terminal.done) \(words[1]) asks before reaching a new destination while the Kilobat app and its filter run." : "\(Terminal.done) \(words[1]) no longer asks about destinations.") ; return }
         }
         let result = askDestinationsJSON(store)
         if json { print(String(decoding: try FirewallCLI.object(result), as: UTF8.self)); return }
@@ -112,10 +112,10 @@ import KilobatCore
         case "reviewed":
             guard words.count == 2 else { throw CLIError(newAppsUsage) }
             NewAppReview().dismiss(words[words.startIndex + 1])
-            if !json { print("✓ \(words[words.startIndex + 1]) is off the list.") ; return }
+            if !json { print("\(Terminal.done) \(words[words.startIndex + 1]) is off the list.") ; return }
         case "clear":
             NewAppReview().clear()
-            if !json { print("✓ List cleared."); return }
+            if !json { print("\(Terminal.done) List cleared."); return }
         default: throw CLIError(newAppsUsage)
         }
         let list = newAppsList(store)
@@ -125,7 +125,7 @@ import KilobatCore
         if apps.isEmpty { print("Nothing to review."); return }
         for app in apps {
             print("\(app["app"] as? String ?? "")  \(app["connections"] as? Int ?? 0) connections since \(app["first"] as? String ?? "")")
-            for destination in app["destinations"] as? [String] ?? [] { print("  → \(destination)") }
+            for destination in app["destinations"] as? [String] ?? [] { print("  \(Terminal.next) \(destination)") }
         }
     }
 
@@ -152,14 +152,14 @@ import KilobatCore
             guard words.count == 2 else { throw CLIError(blocklistsUsage) }
             do { try BlocklistSubscription.add(name: name, url: words[1], to: &store.preferences) }
             catch let failure as BlocklistSubscription.Failure { throw CLIError(failure.errorDescription ?? blocklistsUsage) }
-            if !json { print("✓ Subscribed. Kilobat downloads it now if the app is open, then once a day; run kilobat blocklists update to fetch it here.") }
+            if !json { print("\(Terminal.done) Subscribed. Kilobat downloads it now if the app is open, then once a day; run kilobat blocklists update to fetch it here.") }
         case "remove":
             guard words.count == 2, BlocklistSubscription.remove(words[1], from: &store.preferences) else { throw CLIError("No subscription has the id \(words.dropFirst().first ?? ""). See kilobat blocklists.") }
             ProtectionUpdater().forget(words[1])
-            if !json { print("✓ Subscription removed.") }
+            if !json { print("\(Terminal.done) Subscription removed.") }
         case "on", "off":
             guard words.count == 2, BlocklistSubscription.set(words[1], on: words[0] == "on", in: &store.preferences) else { throw CLIError("No subscription has the id \(words.dropFirst().first ?? ""). See kilobat blocklists.") }
-            if !json { print("✓ \(words[1]) \(words[0]).") }
+            if !json { print("\(Terminal.done) \(words[1]) \(words[0]).") }
         case "update":
             let app = await ProtectCLI.appState()
             let lists = ProtectionPreferences.lists(store.preferences, pro: app.pro ?? true)

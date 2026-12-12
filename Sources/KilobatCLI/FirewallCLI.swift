@@ -25,7 +25,7 @@ import KilobatCore
             let result = bandwidth(app: app, range: range, back: back)
             if json { print(String(decoding: try object(result), as: UTF8.self)); return }
             let period = result["period"] as? [String: Any] ?? [:]
-            print("\(app ?? "All apps") · \(period["label"] as? String ?? "")")
+            print("\(app ?? "All apps") \(Terminal.dot) \(period["label"] as? String ?? "")")
             print("↑ \(TrafficFormat.bytes(result["sentBytes"] as? UInt64 ?? 0)) sent  ↓ \(TrafficFormat.bytes(result["receivedBytes"] as? UInt64 ?? 0)) received")
             if let peak = result["peakBytesPerSecond"] as? Double { print("Peak \(TrafficFormat.rate(peak)) at \(result["peakAt"] as? String ?? "")") }
             if app != nil, (result["receivedBytes"] as? UInt64 ?? 0) + (result["sentBytes"] as? UInt64 ?? 0) == 0 {
@@ -39,7 +39,7 @@ import KilobatCore
             if let description = result["description"] as? String { print(description) }
             for connection in result["connections"] as? [[String: Any]] ?? [] {
                 print("")
-                print("\((connection["hosts"] as? [String] ?? []).joined(separator: ", "))\(connection["essential"] as? Bool == true ? "  · essential" : "")")
+                print("\((connection["hosts"] as? [String] ?? []).joined(separator: ", "))\(connection["essential"] as? Bool == true ? "  \(Terminal.dot) essential" : "")")
                 print("  \(connection["purpose"] as? String ?? "")")
                 if let consequence = connection["denyConsequences"] as? String { print("  If denied: \(consequence)") }
             }
@@ -47,7 +47,7 @@ import KilobatCore
             guard words.count == 2 || (words.count == 4 && words[2] == "--app") else { throw CLIError("Use \(words[0]) <domain|IP|CIDR> [--app <bundle-id|process:name>].") }
             let result = try blockDestination(words[1], app: words.count == 4 ? words[3] : nil, block: words[0] == "block-host", store: TrafficStore(startMonitoring: false))
             if json { print(String(decoding: try object(result), as: UTF8.self)); return }
-            print("✓ \(result["blocked"] as? Bool == true ? "Blocked" : "Unblocked") \(result["target"] as? String ?? "") for \(result["app"] as? String ?? "all apps").")
+            print("\(Terminal.done) \(result["blocked"] as? Bool == true ? "Blocked" : "Unblocked") \(result["target"] as? String ?? "") for \(result["app"] as? String ?? "all apps").")
             print("  Enforcement requires the open app and its active signed filter.")
         case "approvals":
             guard words.count == 1 else { throw CLIError("Use approvals [--json].") }
@@ -55,9 +55,9 @@ import KilobatCore
             if json { print(String(decoding: try encode(pending), as: UTF8.self)); return }
             if pending.isEmpty { print("Nothing is waiting for approval."); return }
             for item in pending {
-                print("\(item.app)\(item.site.map { "  new site \($0)" } ?? "")  \(item.requests) request\(item.requests == 1 ? "" : "s") · \(item.signatureValid ? "valid signature" : "signature not valid")\(item.signer.map { " · " + $0 } ?? "")")
+                print("\(item.app)\(item.site.map { "  new site \($0)" } ?? "")  \(item.requests) request\(item.requests == 1 ? "" : "s") \(Terminal.dot) \(item.signatureValid ? "valid signature" : "signature not valid")\(item.signer.map { " \(Terminal.dot) " + $0 } ?? "")")
                 if let id = item.approvalID { print("  approval id \(id.uuidString)") }
-                for destination in item.destinations.prefix(5) { print("  → \(destination.label)") }
+                for destination in item.destinations.prefix(5) { print("  \(Terminal.next) \(destination.label)") }
             }
         case "approve", "deny":
             let usage = "Use \(words[0]) <app-id|approval-id> [--minutes 1…1440 | --duration once|until-quit|hour|forever] [--scope host|domain|anywhere]."
@@ -79,7 +79,7 @@ import KilobatCore
             if result.confirming { print("Kilobat is asking you to confirm allowing \(words[1]) in its approval window.") }
             else {
                 let span = minutes.map { " for \($0) minutes" } ?? duration.map { [.once: " once", .untilQuit: " until it quits", .hour: " for an hour", .forever: ""][$0] ?? "" } ?? ""
-                print(result.decided ? "✓ Blocked \(words[1])\(span)." : "\(words[1]) isn’t waiting for approval.")
+                print(result.decided ? "\(Terminal.done) Blocked \(words[1])\(span)." : "\(words[1]) isn’t waiting for approval.")
             }
         default: throw CLIError("Unknown firewall command.")
         }
@@ -191,14 +191,14 @@ import KilobatCore
                                                  transport: options["--protocol"], direction: options["--direction"], exact: exact, profile: profile, minutes: minutes)
             if json { print(String(decoding: try object(result), as: UTF8.self)); return }
             let proto = (result["protocol"] as? String).map { " over " + $0.uppercased() } ?? ""
-            print("✓ Saved: \(words[1]) \(result["destination"] as? String ?? "") for \(words[2]) in \(result["profile"] as? String ?? "")\(proto)\(exact ? ", exact host only" : "").")
+            print("\(Terminal.done) Saved: \(words[1]) \(result["destination"] as? String ?? "") for \(words[2]) in \(result["profile"] as? String ?? "")\(proto)\(exact ? ", exact host only" : "").")
             print("  Rule id \(result["id"] as? String ?? ""). Enforcement requires the open app and its active signed filter.")
         case "remove":
             guard words.count == 2, let id = UUID(uuidString: words[1]) else { throw CLIError(ruleUsage) }
             guard store.preferences.connectionRules?.contains(where: { $0.id == id }) == true else { throw CLIError("No destination rule has the id \(words[1]). See kilobat rules --json.") }
             store.preferences.connectionRules?.removeAll { $0.id == id }
             if json { print(String(decoding: try object(["id": words[1], "removed": true]), as: UTF8.self)); return }
-            print("✓ Rule removed.")
+            print("\(Terminal.done) Rule removed.")
         default: throw CLIError(ruleUsage)
         }
     }

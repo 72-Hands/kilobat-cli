@@ -22,11 +22,11 @@ import KilobatCore
         if options.json { print(String(decoding: try DiagnosticsCLI.encode(report), as: UTF8.self)); return }
         if options.draft { print(report.claim.text); return }
         let tally = report.tally
-        print("Outage credit · \(tally.from.formatted(.dateTime.month(.wide).year()))" + (tally.network.map { " · \($0)" } ?? ""))
+        print("Outage credit \(Terminal.dot) \(tally.from.formatted(.dateTime.month(.wide).year()))" + (tally.network.map { " \(Terminal.dot) \($0)" } ?? ""))
         if report.provider == nil && report.country == nil {
             print("Provider: not set. Pick yours in Kilobat › History › Outage credit, or pass --provider (kilobat credit providers lists them).")
         } else {
-            print("Provider: \(report.providerName)" + (report.policy.map { " · \($0.name)" } ?? ""))
+            print("Provider: \(report.providerName)" + (report.policy.map { " \(Terminal.dot) \($0.name)" } ?? ""))
         }
         if let longest = tally.longest {
             print("Beyond the router: \(tally.outages.count) outage\(tally.outages.count == 1 ? "" : "s"), \(CreditText.duration(tally.totalSeconds)) in all; longest \(CreditText.duration(longest.seconds)) from \(CreditText.span(longest))")
@@ -39,7 +39,7 @@ import KilobatCore
         if let policy = report.policy { print("Source: \(policy.source) (checked \(policy.checked))") }
         if let note = report.provider?.note { print("Note: \(note)") }
         let ask = [report.claimURL?.absoluteString, report.phone].compactMap { $0 }
-        if !ask.isEmpty { print("Ask: " + ask.joined(separator: " · ")) }
+        if !ask.isEmpty { print("Ask: " + ask.joined(separator: " \(Terminal.dot) ")) }
         if let askBy = report.estimate.askBy { print("Ask by \(askBy.formatted(date: .long, time: .omitted)).") }
         if tally.outages.count > 1 {
             print("Outages:")

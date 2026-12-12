@@ -14,17 +14,17 @@ import KilobatCore
         case .auto(let on, let network, let json):
             let result = try await setAuto(on, network: network, store: store)
             if json { print(String(decoding: try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]), as: UTF8.self)); return }
-            print("✓ " + (result["effect"] as? String ?? ""))
+            print("\(Terminal.done) " + (result["effect"] as? String ?? ""))
         case .exclude(let choice):
             store.preferences.setDNSExcluded(choice, excluded: true)
-            print(choice.id.hasPrefix("custom:") ? "✓ Removed \(choice.name); Kilobat no longer times it." : "✓ Kilobat no longer times or picks \(choice.name).")
+            print(choice.id.hasPrefix("custom:") ? "\(Terminal.done) Removed \(choice.name); Kilobat no longer times it." : "\(Terminal.done) Kilobat no longer times or picks \(choice.name).")
         case .include(let choice):
             store.preferences.setDNSExcluded(choice, excluded: false)
-            print("✓ Kilobat times \(choice.name) on each network from the next run.")
+            print("\(Terminal.done) Kilobat times \(choice.name) on each network from the next run.")
         case .fallback(let choice, let json):
             let result = setFallback(choice, store: store)
             if json { print(String(decoding: try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]), as: UTF8.self)); return }
-            print("✓ " + (result["effect"] as? String ?? ""))
+            print("\(Terminal.done) " + (result["effect"] as? String ?? ""))
         }
     }
 
@@ -80,19 +80,19 @@ import KilobatCore
         var lines: [String] = []
         for network in report.networks {
             if !lines.isEmpty { lines.append("") }
-            lines.append("\(network.name)\(network.current ? " (this network)" : "") · switching \(network.auto ? "on" : "off")")
+            lines.append("\(network.name)\(network.current ? " (this network)" : "") \(Terminal.dot) switching \(network.auto ? "on" : "off")")
             lines.append("  " + network.headline)
             if network.networkRewritesMissing { lines.append("  ! The network's DNS answers names that don't exist (NXDOMAIN rewriting).") }
             for resolver in network.resolvers {
                 var row = "  \(KilobatCLI.pad(resolver.name, 14))\(KilobatCLI.pad(ms(resolver.medianMs), 9))p90 \(KilobatCLI.pad(ms(resolver.p90Ms), 9))repeat \(KilobatCLI.pad(ms(resolver.repeatMedianMs), 8))\(resolver.label)"
-                if resolver.failures > 0 { row += " · \(resolver.failures)/\(resolver.queries) failed" }
-                if resolver.cdnPenaltyMs > 0 { row += " · far CDN answers +\(ms(resolver.cdnPenaltyMs))" }
-                if resolver.rewritesMissing { row += " · rewrites missing names" }
+                if resolver.failures > 0 { row += " \(Terminal.dot) \(resolver.failures)/\(resolver.queries) failed" }
+                if resolver.cdnPenaltyMs > 0 { row += " \(Terminal.dot) far CDN answers +\(ms(resolver.cdnPenaltyMs))" }
+                if resolver.rewritesMissing { row += " \(Terminal.dot) rewrites missing names" }
                 lines.append(row)
             }
-            if let last = network.lastRun { lines.append("  \(network.runs) runs on \(network.days) days · last \(last.formatted(date: .abbreviated, time: .shortened))") }
+            if let last = network.lastRun { lines.append("  \(network.runs) runs on \(network.days) days \(Terminal.dot) last \(last.formatted(date: .abbreviated, time: .shortened))") }
             if !network.history.isEmpty {
-                lines.append("  Lookups answered, last \(network.historyDays) days (oldest first; █ all, ▆ 95%+, ▃ 80%+, ▁ less, · not timed):")
+                lines.append("  Lookups answered, last \(network.historyDays) days (oldest first; █ all, ▆ 95%+, ▃ 80%+, ▁ less, \(Terminal.dot) not timed):")
                 for item in network.history { lines.append("  " + KilobatCLI.pad(item.name, 14) + historyLine(item, days: network.historyDays, now: Date())) }
             }
             for (id, until) in network.pausedUntil.sorted(by: { $0.key < $1.key }) {
@@ -106,7 +106,7 @@ import KilobatCore
         lines.append(report.fallback.flatMap { DNSResolverChoice.from(id: $0.id) }.map { "Fallback: \(who($0)), when the fastest fails; then the network's own." }
                      ?? "Fallback: none. When the fastest fails, the network's own DNS comes back (kilobat dns fallback <resolver> to set one).")
         if let latest = report.switches.first {
-            lines.append("Last switch: \(latest.network), \(latest.from) → \(latest.to) (\(latest.reason)), \(latest.date.formatted(date: .abbreviated, time: .shortened)).")
+            lines.append("Last switch: \(latest.network), \(latest.from) \(Terminal.next) \(latest.to) (\(latest.reason)), \(latest.date.formatted(date: .abbreviated, time: .shortened)).")
         }
         lines += ["", "Rule: " + report.rule]
         return lines.joined(separator: "\n")
@@ -117,12 +117,12 @@ import KilobatCore
         let today = calendar.startOfDay(for: now)
         let byDay = Dictionary(item.days.map { (calendar.startOfDay(for: $0.date), $0) }, uniquingKeysWith: { first, _ in first })
         let marks = (0..<days).reversed().map { back -> String in
-            guard let date = calendar.date(byAdding: .day, value: -back, to: today), let day = byDay[date], day.answered + day.failed > 0 else { return "·" }
+            guard let date = calendar.date(byAdding: .day, value: -back, to: today), let day = byDay[date], day.answered + day.failed > 0 else { return Terminal.dot }
             let rate = Double(day.answered) / Double(day.answered + day.failed)
             return rate >= 1 ? "█" : rate >= 0.95 ? "▆" : rate >= 0.8 ? "▃" : "▁"
         }.joined()
         // Rounded down, so one failure in thousands never reads as 100%.
         let rate = item.successRate.map { String(format: "%.1f%%", ($0 * 1000).rounded(.down) / 10) } ?? "—"
-        return "\(marks) \(rate) answered · \(item.slow) slow of \((item.answered + item.failed).formatted())"
+        return "\(marks) \(rate) answered \(Terminal.dot) \(item.slow) slow of \((item.answered + item.failed).formatted())"
     }
 }

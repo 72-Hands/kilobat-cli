@@ -25,15 +25,15 @@ enum CloudGamingCLI {
     /// The live session's lines, as text.
     static func text(live: [String: Any]) -> [String] {
         func ms(_ key: String) -> String? { (live[key] as? Double).map { String(format: "%.0f ms", $0) } }
-        var lines = ["\(live["title"] as? String ?? "Cloud game") · live \(live["minutes"] as? Int ?? 0) min"]
+        var lines = ["\(live["title"] as? String ?? "Cloud game") \(Terminal.dot) live \(live["minutes"] as? Int ?? 0) min"]
         let measured = live["measured"] as? String == "server" ? "to its server" : "to the internet"
         let numbers = [ms("pingMs").map { "ping \($0) \(measured)" }, ms("jitterMs").map { "jitter \($0)" },
                        (live["lossPercent"] as? Double).map { String(format: "loss %.0f%%", $0) },
                        (live["mbps"] as? Double).map { String(format: "%.0f Mbps", $0) },
                        (live["gigabytes"] as? Double).map { String(format: "%.1f GB so far", $0) }].compactMap { $0 }
-        if !numbers.isEmpty { lines.append("  " + numbers.joined(separator: " · ")) }
+        if !numbers.isEmpty { lines.append("  " + numbers.joined(separator: " \(Terminal.dot) ")) }
         let issues = live["issues"] as? [[String: Any]] ?? []
-        if issues.isEmpty { lines.append("  ✓ Nothing on this Mac is in the way.") }
+        if issues.isEmpty { lines.append("  \(Terminal.done) Nothing on this Mac is in the way.") }
         for issue in issues { lines.append("  ! \(issue["phrase"] as? String ?? ""). \(issue["advice"] as? String ?? "")") }
         if let data = live["data"] as? String { lines.append("  " + data) }
         return lines
@@ -75,9 +75,9 @@ enum CloudGamingCLI {
         let minutes = max(1, Int((report.seconds / 60).rounded()))
         let numbers = [report.median.map { String(format: "ping %.0f ms", $0) }, report.jitter.map { String(format: "jitter %.0f ms", $0) },
                        String(format: "loss %.1f%%", report.lossPercent), report.averageMbps.map { String(format: "%.0f Mbps", $0) },
-                       CloudGamingData.format(Double(report.bytes))].compactMap { $0 }.joined(separator: " · ")
+                       CloudGamingData.format(Double(report.bytes))].compactMap { $0 }.joined(separator: " \(Terminal.dot) ")
         var lines = ["\(report.start.formatted(date: .abbreviated, time: .shortened))  \(report.title), \(minutes) min  \(numbers)",
-                     "  \(report.clean ? "✓" : "✗") \(report.verdict)"]
+                     "  \(report.clean ? Terminal.done : Terminal.failed) \(report.verdict)"]
         if report.stutters.count > 1 { lines += report.stutters.map { "    " + report.sentence($0) } }
         if report.metered, let data = report.data { lines.append("  \(data)") }
         if let mac = report.macDetail { lines.append("  \(mac)") }

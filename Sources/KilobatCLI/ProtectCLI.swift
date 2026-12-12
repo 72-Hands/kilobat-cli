@@ -32,7 +32,7 @@ import KilobatCore
             let status = ProtectionStatus.make(store.preferences, pro: app.pro, filterActive: app.filterActive, state: state, index: index)
             if json { print(String(decoding: try encode(status), as: UTF8.self)); return }
             for list in status.lists {
-                print("\(list.name): \(list.entries.formatted()) entries" + (list.error.map { " · kept the last good copy (\($0))" } ?? ""))
+                print("\(list.name): \(list.entries.formatted()) entries" + (list.error.map { " \(Terminal.dot) kept the last good copy (\($0))" } ?? ""))
             }
             print("The app hands the new lists to its filter within a few minutes.")
         case .check(let host, let json):
@@ -82,9 +82,9 @@ import KilobatCore
 
     static func text(_ status: ProtectionStatus) -> String {
         func onOff(_ value: Bool) -> String { value ? "on" : "off" }
-        var lines = ["Threats \(onOff(status.threats)) · trackers in apps \(onOff(status.trackers)) · agent guard \(onOff(status.agentGuard))"]
+        var lines = ["Threats \(onOff(status.threats)) \(Terminal.dot) trackers in apps \(onOff(status.trackers)) \(Terminal.dot) agent guard \(onOff(status.agentGuard))"]
         if status.threats || status.agentGuard {
-            lines.append("\(status.threatEntries.formatted()) known threats" + (status.updated.map { " · updated \($0.formatted(.relative(presentation: .named)))" } ?? " · not downloaded yet"))
+            lines.append("\(status.threatEntries.formatted()) known threats" + (status.updated.map { " \(Terminal.dot) updated \($0.formatted(.relative(presentation: .named)))" } ?? " \(Terminal.dot) not downloaded yet"))
         }
         if status.trackers { lines.append("\(status.trackerEntries.formatted()) tracker hosts from \(ProtectionLists.tracker(status.trackerList).name)") }
         if status.agentGuard { lines.append("Agent guard: no paste sites, file shares, tunnels, raw IP addresses, or more than \(status.uploadLimitMB) MB to a host no agent used before") }

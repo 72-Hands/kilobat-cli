@@ -27,10 +27,10 @@ enum DiagnosticsCLI {
                 best = max(best, radio.score ?? 0)
                 if args.contains("--json") { try printJSON(RadioOutput(radio: radio, ssid: radio.ssid ?? appSSID, score: radio.score, signalNoiseRatio: radio.snr)) }
                 else {
-                    if watch && isatty(STDOUT_FILENO) == 1 { print("\u{1b}[2J\u{1b}[H", terminator: "") }
-                    print("Kilobat Radar · \(radio.ssid ?? appSSID ?? "Wi-Fi name unavailable")")
-                    print("Signal \(radio.rssi.map { "\($0) dBm" } ?? "unavailable") · SNR \(radio.snr.map { "\($0) dB" } ?? "unavailable")")
-                    print("Score \(radio.score.map(String.init) ?? "—")/100 · Best \(best)")
+                    if watch && Terminal.output.depth != .dumb && isatty(STDOUT_FILENO) == 1 { print("\u{1b}[2J\u{1b}[H", terminator: "") }
+                    print("Kilobat Radar \(Terminal.dot) \(radio.ssid ?? appSSID ?? "Wi-Fi name unavailable")")
+                    print("Signal \(radio.rssi.map { "\($0) dBm" } ?? "unavailable") \(Terminal.dot) SNR \(radio.snr.map { "\($0) dB" } ?? "unavailable")")
+                    print("Score \(radio.score.map(String.init) ?? "—")/100 \(Terminal.dot) Best \(best)")
                     print(best - (radio.score ?? best) >= 10 ? "Go back — the previous spot was stronger." : "Walk around to compare signal. q + Return to exit.")
                 }
                 fflush(stdout)
@@ -74,8 +74,8 @@ enum DiagnosticsCLI {
             }
             if args.contains("--json") { print(String(decoding: try speedJSON(result), as: UTF8.self)) }
             else {
-                print(String(format: "↓ %.1f Mbps   ↑ %.1f Mbps", result.downloadMbps, result.uploadMbps) + "   \(result.server ?? "Cloudflare") · \(streams == 1 ? "1 connection" : "\(streams) connections")"
-                      + (result.context?.vpn.map { " · through \($0)" } ?? ""))
+                print(String(format: "↓ %.1f Mbps   ↑ %.1f Mbps", result.downloadMbps, result.uploadMbps) + "   \(result.server ?? "Cloudflare") \(Terminal.dot) \(streams == 1 ? "1 connection" : "\(streams) connections")"
+                      + (result.context?.vpn.map { " \(Terminal.dot) through \($0)" } ?? ""))
                 print("Bufferbloat: \(result.bufferbloat)")
                 if let latency = result.addedLatency { print(String(format: "Added latency: %.1f ms", latency)) }
                 else { print("Insufficient sustained load or ping replies for a reliable bufferbloat comparison.") }
@@ -90,11 +90,11 @@ enum DiagnosticsCLI {
             } catch let error as FastestDNSCommand.CommandError { throw CLIError(error.message) }
             guard args.count <= 2 else { throw CLIError("Use dns [automatic|cloudflare|google|quad9|<IP address>|flush]. Changes require administrator approval. " + FastestDNSCommand.usage) }
             if args.count == 2 && args[1] == "flush" {
-                try await NetworkTools.flushDNS(); print("✓ DNS cache flushed."); return
+                try await NetworkTools.flushDNS(); print("\(Terminal.done) DNS cache flushed."); return
             }
             if args.count == 1 { print("Resolvers: " + (await DiagnosticProbe().snapshot()).dnsServers.joined(separator: ", ")); return }
             let (choice, service) = try await setDNS(args[1])
-            print("✓ \(service) now uses \(choice.isNetwork ? "Network DNS" : choice.name + " for DNS").")
+            print("\(Terminal.done) \(service) now uses \(choice.isNetwork ? "Network DNS" : choice.name + " for DNS").")
         default: throw CLIError("Unknown diagnostics command.")
         }
     }
