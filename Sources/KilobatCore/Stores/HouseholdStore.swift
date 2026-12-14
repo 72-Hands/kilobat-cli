@@ -125,7 +125,7 @@ public struct HouseholdPairingStatus: Equatable, Sendable {
             book = loaded
         } else {
             book = HouseholdBook()
-            save()
+            write(book)
         }
     }
 
@@ -162,21 +162,27 @@ public struct HouseholdPairingStatus: Equatable, Sendable {
     private func change(_ edit: (inout HouseholdBook) -> Void) {
         var next = book; edit(&next)
         guard next != book else { return }
-        book = next; save()
+        book = next
+        write(next)
     }
-    private func save() {
+    @discardableResult
+    private func write(_ next: HouseholdBook) -> Bool {
         do {
             let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
-            try encoder.encode(book).write(to: file, options: .atomic)
+            try encoder.encode(next).write(to: file, options: .atomic)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
             persistenceError = nil
-        } catch { persistenceError = error.localizedDescription }
+            return true
+        } catch {
+            persistenceError = error.localizedDescription
+            return false
+        }
     }
 
     private func key(_ peer: String) -> SymmetricKey? {
-        guard book.peer(peer) != nil else { return nil }
+        guard let record = book.peer(peer) else { return nil }
         if let cached = keyCache[peer] { return cached }
-        let key = keys.key(for: peer)
+        let key = keys.key(for: record.keyAccount)
         keyCache[peer] = key
         return key
     }
@@ -462,7 +468,8 @@ public struct HouseholdPairingStatus: Equatable, Sendable {
         case .confirmed: status.phase = .waiting
         case .paired:
             pairing = status
-            complete(current)
+            guard let sessionNetwork else { finish(failure: String(localized: "Pairing failed.")); return }
+            complete(current, on: sessionNetwork)
             return
         case .failed(let failure):
             pairing = status
@@ -473,17 +480,46 @@ public struct HouseholdPairingStatus: Equatable, Sendable {
         pairing = status
     }
 
-    private func complete(_ current: HouseholdPairing) {
-        guard let key = current.pairKey, let peer = current.peer, let net = sessionNetwork else { finish(failure: String(localized: "Pairing failed.")); return }
-        do { try keys.set(key, for: peer) } catch {
-            finish(failure: String(localized: "Kilobat couldn’t save the pairing in the Keychain.", comment: "Household pairing failed")); return
+    func complete(_ current: HouseholdPairing, on net: HouseholdNetwork) {
+        func stillOnHomeNetwork() -> Bool {
+            guard let currentNetwork = network() else { return false }
+            return currentNetwork.home && currentNetwork.key == net.key
+        }
+        guard stillOnHomeNetwork(), let key = current.pairKey, let peer = current.peer else {
+            finish(failure: String(localized: "Pairing failed."))
+            return
+        }
+        var record = HouseholdPeer(id: peer, name: current.peerName.flatMap { $0.isEmpty ? nil : $0 } ?? String(localized: "Mac"),
+                                   network: net.key, networkName: net.name, paired: Date())
+        // Keep the old key usable until its replacement is in the book.
+        record.keyReference = "pair-" + UUID().uuidString
+        do {
+            try keys.set(key, for: record.keyAccount)
+        } catch {
+            finish(failure: String(localized: "Kilobat couldn’t save the pairing in the Keychain.", comment: "Household pairing failed"))
+            return
+        }
+        let previous = book
+        var next = previous
+        next.add(record)
+        guard stillOnHomeNetwork(), write(next) else {
+            keys.remove(record.keyAccount)
+            finish(failure: String(localized: "Pairing failed."))
+            return
+        }
+        book = next
+        for retired in previous.peers where next.peer(retired.id)?.keyAccount != retired.keyAccount {
+            keys.remove(retired.keyAccount)
+            keyCache[retired.id] = nil
+            live[retired.id] = nil; refused[retired.id] = nil; unreachable.remove(retired.id)
+            lastAnswer[retired.id] = nil
         }
         keyCache[peer] = key
-        change { $0.add(HouseholdPeer(id: peer, name: current.peerName.flatMap { $0.isEmpty ? nil : $0 } ?? String(localized: "Mac"), network: net.key, networkName: net.name, paired: Date())) }
         refused[peer] = nil; unreachable.remove(peer)
         let link = sessionLink
         session = nil; sessionLink = nil; sessionNetwork = nil
-        pairing?.phase = .paired
+        pairing = HouseholdPairingStatus(peerName: pairing?.peerName ?? record.name, code: current.code,
+                                         phase: .paired, incoming: current.role == .responder)
         pairableUntil = nil
         // The last confirmation may still be on its way.
         Task { try? await Task.sleep(for: .seconds(1)); link?.cancel() }
@@ -501,7 +537,8 @@ public struct HouseholdPairingStatus: Equatable, Sendable {
 
     /// Forgets a paired Mac and its key. The other Mac learns it the next time it asks.
     public func unpair(_ id: String) {
-        keys.remove(id); keyCache[id] = nil
+        if let record = book.peer(id) { keys.remove(record.keyAccount) }
+        keyCache[id] = nil
         live[id] = nil; refused[id] = nil; unreachable.remove(id)
         change { $0.remove(id) }
         reconcile()

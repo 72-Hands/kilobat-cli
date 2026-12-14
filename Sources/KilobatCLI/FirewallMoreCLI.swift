@@ -154,8 +154,10 @@ import KilobatCore
             catch let failure as BlocklistSubscription.Failure { throw CLIError(failure.errorDescription ?? blocklistsUsage) }
             if !json { CLIOutput.text("\(Terminal.done) Subscribed. Kilobat downloads it now if the app is open, then once a day; run kilobat blocklists update to fetch it here.") }
         case "remove":
-            guard words.count == 2, BlocklistSubscription.remove(words[1], from: &store.preferences) else { throw CLIError("No subscription has the id \(words.dropFirst().first ?? ""). See kilobat blocklists.") }
-            ProtectionUpdater().forget(words[1])
+            let removed: Bool
+            do { removed = try words.count == 2 && ProtectionUpdater().removeSubscription(words[1], from: store) }
+            catch where store.preferencesUnreadable { throw KilobatCLI.preferencesWriteRefused }
+            guard removed else { throw CLIError("No subscription has the id \(words.dropFirst().first ?? ""). See kilobat blocklists.") }
             if !json { CLIOutput.text("\(Terminal.done) Subscription removed.") }
         case "on", "off":
             guard words.count == 2, BlocklistSubscription.set(words[1], on: words[0] == "on", in: &store.preferences) else { throw CLIError("No subscription has the id \(words.dropFirst().first ?? ""). See kilobat blocklists.") }

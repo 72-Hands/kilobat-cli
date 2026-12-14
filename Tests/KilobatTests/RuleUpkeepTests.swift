@@ -125,6 +125,7 @@ struct ProfileEditingTests {
         p.focusPausesUpdaters = true
         p.killSwitch = true
         p.killSwitchLAN = true
+        p.killSwitchConnection = "proxy"
         p.killSwitchAllowedUntil = Date(timeIntervalSince1970: 2_000_000_000)
         p.protectThreats = true
         p.protectTrackers = true

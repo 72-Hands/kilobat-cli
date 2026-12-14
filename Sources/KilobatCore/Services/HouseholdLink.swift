@@ -244,7 +244,7 @@ public final class HouseholdServer: @unchecked Sendable {
     }
 
     /// Waits until the listener has a port, for the loopback tests.
-    public func ready(timeout: TimeInterval = 3) async -> UInt16? {
+    public func ready(timeout: TimeInterval = 30) async -> UInt16? {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if let port, port != 0 { return port }

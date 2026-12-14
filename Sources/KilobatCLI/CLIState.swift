@@ -67,11 +67,12 @@ enum CLIPaths {
 final class CLIRequest {
     private let descriptor: Int32
     private let receipt: URL
-    private let fingerprint: String
+    private let identity: [String: Any]
     private let command: String
     let replay: [String: Any]?
 
-    init(id: String, command: String, args: [String], state: URL = CLIPaths.state) throws {
+    @MainActor init(id: String, command: String, args: [String], report: WiFiCLI.SupportReportInvocation? = nil,
+                    state: URL = CLIPaths.state) throws {
         guard !id.isEmpty, id.utf8.count <= 128 else { throw CLIError("--request-id needs 1 to 128 bytes.") }
         let root = state.appendingPathComponent("requests", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -90,28 +91,45 @@ final class CLIRequest {
             throw code == EWOULDBLOCK ? CLIError("This request is running.", status: .busy, retryAfter: 1) :
                 CLIError("Could not lock the request receipt.", status: .localIO)
         }
-        let fingerprint = try digest([command] + args)
+        let legacyFingerprint = try digest([command] + args)
+        let export = report?.exportIdentity
+        let fingerprint = try export.map { try digest([command, "export-v1"] + $0) } ?? legacyFingerprint
+        var identity: [String: Any] = ["fingerprint": fingerprint]
+        if export != nil { identity["exportVersion"] = 1 }
+        let conflict = CLIError("This request ID was used for different arguments.", status: .conflict,
+                                code: "request_id_conflict", hint: "kilobat \(command) --help")
+        let unknown = CLIError("The previous attempt has an unknown outcome.", status: .deadline,
+                               code: "outcome_unknown", hint: "kilobat doctor")
         if FileManager.default.fileExists(atPath: file.path) {
             guard let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any],
                   let savedFingerprint = saved["fingerprint"] as? String else {
                 throw CLIError("The request receipt is unreadable.", status: .localIO)
             }
-            guard savedFingerprint == fingerprint else {
-                throw CLIError("This request ID was used for different arguments.", status: .conflict,
-                               code: "request_id_conflict", hint: "kilobat \(command) --help")
+            let status = saved["status"] as? NSNumber
+            if saved["exportVersion"] != nil {
+                guard saved["exportVersion"] as? Int == 1 else { throw unknown }
+                guard export != nil, savedFingerprint == fingerprint else { throw conflict }
+            } else {
+                if export != nil, status == nil { throw unknown }
+                guard savedFingerprint == legacyFingerprint else { throw conflict }
+                if let report, let destination = report.destination {
+                    // Old receipts prove a destination only through a successful structured result.
+                    guard status?.int32Value == CLIExit.success.rawValue,
+                          let result = saved["result"] as? [String: Any],
+                          result["format"] as? String == report.format,
+                          let path = result["path"] as? String, path.hasPrefix("/") else { throw unknown }
+                    guard path == destination.path, !report.exportJSON else { throw conflict }
+                }
             }
-            guard saved["status"] as? NSNumber != nil else {
-                throw CLIError("The previous attempt has an unknown outcome.", status: .deadline, code: "outcome_unknown",
-                               hint: "kilobat doctor")
-            }
+            guard status != nil else { throw unknown }
             replay = saved
         } else {
-            try Self.save(["fingerprint": fingerprint], at: file)
+            try Self.save(identity, at: file)
             replay = nil
         }
         descriptor = fd
         receipt = file
-        self.fingerprint = fingerprint
+        self.identity = identity
         self.command = command
         ready = true
     }
@@ -119,7 +137,9 @@ final class CLIRequest {
     deinit { close(descriptor) }
 
     func complete(result: Any?, failure: CLIError?) throws {
-        var value: [String: Any] = ["fingerprint": fingerprint, "status": failure?.status.rawValue ?? 0, "result": result ?? NSNull()]
+        var value = identity
+        value["status"] = failure?.status.rawValue ?? 0
+        value["result"] = result ?? NSNull()
         if let failure {
             value["error"] = failure.fields(command: command)
         }

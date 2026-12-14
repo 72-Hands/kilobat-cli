@@ -11,6 +11,9 @@ public struct SharedProfile: Codable, Sendable {
     public let newApps: NewAppPolicy.Mode
     public let allowApple: Bool
     public let vpn: ProfileVPNRequirement
+    /// What `vpn == .required` waits for, when not a VPN; absent in files from before proxy tunnels counted, and
+    /// ignored by versions that don't know it, which then wait for a VPN.
+    public let connection: KillSwitchConnection?
     public let apps: [RuleBackup.AppRule]
     public let destinations: [RuleBackup.DestinationRule]
 
@@ -25,6 +28,7 @@ public struct SharedProfile: Codable, Sendable {
         newApps = preferences.newAppsMode(for: profile)
         allowApple = preferences.allowsApple(in: profile)
         vpn = preferences.vpnRequirement(for: profile)
+        connection = preferences.killSwitchRequirement(for: profile).connection.flatMap { $0 == .vpn ? nil : $0 }
         apps = saved.apps ?? []
         destinations = saved.destinations ?? []
     }
@@ -80,7 +84,7 @@ public struct SharedProfile: Codable, Sendable {
         let profile = try next.addProfile(named: name, symbol: symbol)
         next.setNewAppsMode(newApps, for: profile)
         next.setAllowsApple(allowApple, for: profile)
-        next.setVPNRequirement(vpn, for: profile)
+        next.setKillSwitchRequirement(KillSwitchRequirement(vpn, connection: connection), for: profile)
         next.rules[profile.rawValue] = Dictionary(uniqueKeysWithValues: apps.map { ($0.app, $0.allow) })
         let added = destinations.map {
             ConnectionRule(app: $0.app, host: $0.host, port: $0.port ?? "", direction: $0.direction ?? "any", allowed: $0.allow,

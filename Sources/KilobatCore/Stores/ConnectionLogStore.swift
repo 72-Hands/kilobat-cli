@@ -84,11 +84,14 @@ public struct ConnectionLogRelay: Codable, Equatable, Sendable {
 
     public func save(now: Date = Date()) {
         guard dirty else { return }
-        counts = counts.filter { now.timeIntervalSince($0.value.last) < 60 * 86_400 }
+        let retained = counts.filter { now.timeIntervalSince($0.value.last) < 60 * 86_400 }
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601; encoder.outputFormatting = .sortedKeys
-        guard let data = try? encoder.encode(counts) else { return }
-        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: file, options: [.atomic])
+        do {
+            let data = try encoder.encode(retained)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: file, options: [.atomic])
+        } catch { return }
+        counts = retained
         dirty = false; lastSave = now
     }
 

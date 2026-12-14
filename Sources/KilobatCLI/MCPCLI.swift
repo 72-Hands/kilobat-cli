@@ -552,7 +552,7 @@ import KilobatCore
                                      "host": ["type": "string", "description": "A host or URL to check now and include, such as the site or service that fails."],
                                      "include_site_names": ["type": "boolean", "default": false, "description": "Keep the checked host's name and a slow service's name in the report. Off, they read \"the site checked\" and \"one service\". Pass true only when the user wants the names in it."],
                                      "route_watch": ["type": "string", "description": "A watch id from get_route_history `watches` to add as a section: the hop table, where lasting delay starts and how the destination fared. Its host reads \"the host watched\" unless include_site_names."]]),
-                annotations: readOnly) { arguments, _ in
+                annotations: MCPToolAnnotations(readOnly: true, openWorld: true)) { arguments, _ in
             let report = try await WiFiCLI.makeSupportReport(hours: try integer(arguments, "hours", in: 1...168) ?? 24, host: arguments["host"] as? String,
                                                              includeSites: try boolean(arguments, "include_site_names") ?? false,
                                                              route: (arguments["route_watch"] as? String).flatMap { $0.isEmpty ? nil : $0 })
@@ -1127,8 +1127,7 @@ import KilobatCore
                 catch let failure as BlocklistSubscription.Failure { throw MCPToolError(failure.errorDescription ?? "Couldn't add it.") }
             case "remove":
                 let id = try string(arguments, "id")
-                guard BlocklistSubscription.remove(id, from: &store.preferences) else { throw MCPToolError("No subscription has the id \(id).") }
-                ProtectionUpdater().forget(id)
+                guard try ProtectionUpdater().removeSubscription(id, from: store) else { throw MCPToolError("No subscription has the id \(id).") }
             case let action where action == "on" || action == "off":
                 let id = try string(arguments, "id")
                 guard BlocklistSubscription.set(id, on: action == "on", in: &store.preferences) else { throw MCPToolError("No subscription has the id \(id).") }

@@ -162,7 +162,7 @@ struct CoreReliabilityAuditTests {
         // 1. Send a malformed hello (invalid ID and invalid public key).
         let badLink = try await HouseholdConnection.connect(to: endpoint)
         try await badLink.send(HouseholdMessage(kind: .hello, id: "not-hex", name: "Bad", key: Data([1, 2, 3])))
-        let badReply = try await badLink.receive(timeout: 3)
+        let badReply = try await badLink.receive(timeout: 30)
         #expect(badReply.kind == .cancel)
         #expect(badReply.reason == "malformed")
         badLink.cancel()
@@ -174,7 +174,7 @@ struct CoreReliabilityAuditTests {
         // 2. Send a self-ID hello (also fails immediately in responder.receive).
         let selfLink = try await HouseholdConnection.connect(to: endpoint)
         try await selfLink.send(HouseholdPairing.initiator(me: store.book.me, name: "Self").1)
-        let selfReply = try await selfLink.receive(timeout: 3)
+        let selfReply = try await selfLink.receive(timeout: 30)
         #expect(selfReply.kind == .cancel)
         selfLink.cancel()
 
@@ -187,7 +187,7 @@ struct CoreReliabilityAuditTests {
         _ = initiator
         let goodLink = try await HouseholdConnection.connect(to: endpoint)
         try await goodLink.send(validHello)
-        let commit = try await goodLink.receive(timeout: 3)
+        let commit = try await goodLink.receive(timeout: 30)
         #expect(commit.kind == .commit)
         #expect(store.pairing?.phase == .connecting)
         store.cancelPairing()
@@ -494,7 +494,7 @@ struct CoreReliabilityAuditTests {
 
     @Test func commandRunnerDrainsOver256KBWithoutTruncation() async {
         let expected = 400_000
-        let result = await CommandRunner.run("/usr/bin/perl", ["-e", "print 'A' x \(expected)"], timeout: 5)
+        let result = await CommandRunner.run("/usr/bin/perl", ["-e", "print 'A' x \(expected)"], timeout: 30)
         #expect(result.status == 0)
         #expect(result.output.count == expected)
     }

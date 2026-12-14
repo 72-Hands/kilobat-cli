@@ -277,6 +277,9 @@ public struct SavedPreferences: Codable, Equatable {
     public var focusPausesUpdaters: Bool? = nil
     /// The VPN kill switch (Pro): new connections wait while the VPN is down. Nil is off. See `KillSwitchState`.
     public var killSwitch: Bool? = nil
+    /// What the kill switch waits for in profiles set to Use default: "vpn", "proxy" or "either"; nil is a VPN.
+    /// See `killSwitchDefaultConnection`.
+    public var killSwitchConnection: String? = nil
     /// While the kill switch blocks, the local network stays reachable; nil means it does.
     public var killSwitchLAN: Bool? = nil
     /// "Allow for 5 minutes": the kill switch lets traffic through until then, or until the VPN is back.

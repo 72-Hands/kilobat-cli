@@ -1357,7 +1357,12 @@ public enum LocalFiles {
     }
     /// Saves a visiting process declined because it couldn't read the file it would have replaced.
     public static var refusedWrites: Int { state.withLock { $0.refused } }
-    public static func noteRefusedWrite() { state.withLock { $0.refused += 1 } }
+    @TaskLocal static var callRefusal: OSAllocatedUnfairLock<Bool>?
+
+    public static func noteRefusedWrite() {
+        state.withLock { $0.refused += 1 }
+        callRefusal?.withLock { $0 = true }
+    }
 }
 
 enum StoredJSON {

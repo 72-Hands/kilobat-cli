@@ -16,7 +16,7 @@ import KilobatCore
         case "networks": try await networks(Array(rest.dropFirst()), json: json)
         case "health-history": try healthHistory(Array(rest.dropFirst()), json: json)
         case "wakes": try wakes(rest, json: json)
-        case "support-report": try await supportReport(Array(rest.dropFirst()), json: json)
+        case "support-report": try await supportReport(parseSupportReport(args))
         case "settings": try await settings(Array(rest.dropFirst()), json: json)
         case "low-latency": try await lowLatency(Array(rest.dropFirst()))
         case "quit": try await quit(Array(rest.dropFirst()))
@@ -587,9 +587,25 @@ import KilobatCore
         if rows.count > 60 { CLIOutput.text("… \(rows.count - 60) earlier samples; use --json for all.") }
     }
 
-    /// A redacted report for an ISP or IT desk: findings, latency, outages, speed tests and an optional host check.
-    static func supportReport(_ args: [String], json: Bool) async throws {
+    struct SupportReportInvocation {
+        let hours: Int
+        let host: String?
+        let format: String
+        let includeSites: Bool
+        let route: String?
+        let destination: URL?
+        let json: Bool
+        let exportJSON: Bool
+
+        var exportIdentity: [String]? {
+            destination.map { [$0.path, String(hours), host ?? "", route ?? "", String(includeSites), exportJSON ? "json" : format] }
+        }
+    }
+
+    static func parseSupportReport(_ arguments: [String]) throws -> SupportReportInvocation {
         let usage = "Use support-report [--hours 1…168] [--host <host>] [--route <watch-id>] [--include-sites] [--markdown|--html] [--output <file>] [--json]."
+        let json = arguments.contains("--json")
+        let args = arguments.dropFirst().filter { $0 != "--json" }
         var hours = 24, host: String?, format = "text", output: String?, includeSites = false, route: String?
         var index = 0
         while index < args.count {
@@ -612,16 +628,23 @@ import KilobatCore
             default: throw CLIError(usage)
             }
         }
-        let report = try await makeSupportReport(hours: hours, host: host, includeSites: includeSites, route: route)
-        if let output {
-            let url = URL(fileURLWithPath: (output as NSString).expandingTildeInPath)
-            let exportJSON = json && !CLIOutput.machine
-            let body = exportJSON ? String(decoding: try DiagnosticsCLI.encode(report), as: UTF8.self)
+        let destination = output.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).absoluteURL }
+        return SupportReportInvocation(hours: hours, host: host, format: format, includeSites: includeSites,
+                                       route: route, destination: destination, json: json, exportJSON: json && !CLIOutput.machine)
+    }
+
+    /// A redacted report for an ISP or IT desk: findings, latency, outages, speed tests and an optional host check.
+    static func supportReport(_ invocation: SupportReportInvocation) async throws {
+        let report = try await makeSupportReport(hours: invocation.hours, host: invocation.host,
+                                                 includeSites: invocation.includeSites, route: invocation.route)
+        let format = invocation.format
+        if let url = invocation.destination {
+            let body = invocation.exportJSON ? String(decoding: try DiagnosticsCLI.encode(report), as: UTF8.self)
                 : format == "html" ? report.html : format == "markdown" ? report.markdown : report.text
             try body.write(to: url, atomically: true, encoding: .utf8)
             if CLIOutput.machine { try CLIOutput.object(["path": url.path, "format": format]) }
             else { CLIOutput.text("Saved \(url.path). It leaves out your network's name and every local address.") }
-        } else if json {
+        } else if invocation.json {
             CLIOutput.json(try DiagnosticsCLI.encode(report))
         } else {
             CLIOutput.text(format == "html" ? report.html : format == "markdown" ? report.markdown : report.text)

@@ -240,6 +240,9 @@ public enum SettingsFile {
         list.append(optionalFlag("updaters.pauseUpdaters", .filter, String(localized: "Pause updaters on metered networks"), "pauseUpdaters", \.pauseUpdaters, true, pro: true, cli: "pause-updaters"))
         list.append(optionalFlag("updaters.pauseCloudSync", .filter, String(localized: "Pause cloud sync on metered networks"), "pauseCloudSync", \.pauseCloudSync, true, pro: true, cli: "pause-cloud-sync"))
         list.append(optionalFlag("killSwitch.enabled", .filter, String(localized: "VPN kill switch"), "killSwitch", \.killSwitch, false, pro: true, cli: "kill-switch"))
+        list.append(optionalChoice("killSwitch.connection", .filter, String(localized: "Kill switch’s required connection", comment: "Settings file preview: what the kill switch waits for by default"),
+                                   "killSwitchConnection", \.killSwitchConnection, KillSwitchConnection.vpn.rawValue, choices: KillSwitchConnection.allCases.map(\.rawValue),
+                                   title: { KillSwitchConnection(rawValue: $0)?.title ?? $0 }, pro: true))
         list.append(optionalFlag("killSwitch.allowLocalNetwork", .filter, String(localized: "Kill switch lets the local network through", comment: "Settings file preview: the kill switch's LAN option"),
                                  "killSwitchLAN", \.killSwitchLAN, true, cli: "kill-switch-lan"))
         // Protection.

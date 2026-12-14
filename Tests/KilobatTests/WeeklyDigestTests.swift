@@ -61,9 +61,9 @@ struct WeeklyDigestTests {
         #expect(outages.line.contains("2 outages on your provider’s side") && outages.line.contains("41"))
         #expect(outages.days?.count == 7 && outages.tab == .history)
         #expect(digest.facts[1].line.hasPrefix("3 of 5 calls froze"))
-        #expect(digest.facts[2].line.contains("Rita’s iPhone") && digest.facts[2].line.contains("4.2 GB"))
+        #expect(digest.facts[2].line.contains("Rita’s iPhone") && digest.facts[2].line.contains(localizedNumber("4.2 GB")))
         // The notification carries the top three.
-        #expect(digest.headline.hasPrefix("2 outages on your provider’s side") && digest.headline.contains("calls froze") && digest.headline.contains("4.2 GB"))
+        #expect(digest.headline.hasPrefix("2 outages on your provider’s side") && digest.headline.contains("calls froze") && digest.headline.contains(localizedNumber("4.2 GB")))
         #expect(!digest.headline.contains("trackers"))
     }
 
@@ -118,7 +118,7 @@ struct WeeklyDigestTests {
         let digest = digest(input)
         #expect(digest.calm && digest.facts.map(\.topic) == [.metered])
         #expect(digest.summary?.contains("on Home Wi-Fi") == true)
-        #expect(digest.headline.contains("Also:") && digest.headline.contains("1.2 GB"))
+        #expect(digest.headline.contains("Also:") && digest.headline.contains(localizedNumber("1.2 GB")))
     }
 
     @Test func neverListsZeros() {

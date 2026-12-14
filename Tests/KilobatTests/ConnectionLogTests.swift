@@ -13,6 +13,19 @@ import Testing
                    verdict: verdict, reason: reason, uptime: uptime)
     }
 
+    @MainActor @Test func aFailedRuleCountSaveCanRetryWithoutNewHits() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = directory.appendingPathComponent("rule-hits.json")
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data().write(to: file.appendingPathComponent("obstruction"))
+        let store = RuleHitStore(file: file)
+        store.add(["rule": 3])
+        try FileManager.default.removeItem(at: file)
+        store.save()
+        #expect(RuleHitStore.load(file: file)["rule"]?.total == 3)
+    }
+
     @Test func nothingIsKeptUntilTheAppAsks() throws {
         let log = ConnectionLogRecorder()
         var worded = 0

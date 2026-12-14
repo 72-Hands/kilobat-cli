@@ -90,7 +90,7 @@ struct HotspotThrottleTests {
         let tests = wandering.map { test($0.key, $0.value) }
         let busy = self.report(tests: tests, latency: pings(Array(wandering.keys), ms: 140))
         #expect(busy.state == .noCap && busy.headline == "No sign of a hotspot cap")
-        #expect(busy.detail.contains("ranged from 2.1 Mbps to 11 Mbps"))
+        #expect(busy.detail.contains(localizedNumber("ranged from 2.1 Mbps to 11 Mbps")))
     }
 
     @Test func weakSignalIsNotACap() {
@@ -168,7 +168,7 @@ struct HotspotThrottleTests {
         let fast = [at(0, 10): 12.4, at(1, 11): 14.1, at(2, 10): 11.8]
         let report = report(tests: fast.map { test($0.key, $0.value) }, transfers: ["apple": [download(at(1, 15), 3.1)]], latency: pings(Array(fast.keys)), video: sessions)
         #expect(report.state == .videoCap && report.showsFinding)
-        #expect(report.headline.hasPrefix("Looks like your carrier’s video limit: video on this hotspot topped out near 1.5 Mbps while other downloads ran at 12 Mbps."))
+        #expect(report.headline.hasPrefix(localizedNumber("Looks like your carrier’s video limit: video on this hotspot topped out near 1.5 Mbps while other downloads ran at 12 Mbps.")))
         #expect(report.detail.contains("Netflix and YouTube"))
         #expect(report.advice[0].contains("480p"))
     }

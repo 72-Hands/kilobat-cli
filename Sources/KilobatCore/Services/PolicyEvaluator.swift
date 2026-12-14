@@ -163,20 +163,26 @@ public struct FilterPolicy: Sendable {
         compileAppRules()
     }
 
-    /// Resolves a per-profile `requiresVPN` policy against the live VPN tunnel state, matching `FilterDataProvider`.
+    /// Resolves a per-profile `requiresVPN` policy against the live tunnel state, matching `FilterDataProvider`. The
+    /// profile's kind decides what counts: a VPN carries all of IPv4 by the default route or both halves and covers
+    /// IPv6, and is never the proxy tunnel the app verified; that proxy tunnel counts by its split routes.
     public mutating func resolveRequiredVPN(live: KillSwitchPolicy? = nil,
                                             carrier: () -> String? = KillSwitchPolicy.ipv4CarrierName,
-                                            ipv6Covered: () -> Bool = KillSwitchPolicy.ipv6Covered) {
+                                            ipv6Covered: () -> Bool = KillSwitchPolicy.ipv6Covered,
+                                            proxyCarried: (String) -> Bool = { KillSwitchPolicy.interfaceUp($0) && KillSwitchPolicy.ipv4Carried(tunnel: $0) }) {
         guard requiresVPN else { return }
         if let live, live.armed {
             killSwitch.vpnDown = live.vpnDown
             killSwitch.tunnel = live.tunnel
+            if killSwitch.proxyTunnel == nil { killSwitch.proxyTunnel = live.proxyTunnel }
             return
         }
-        let tunnel = carrier()
-        let covered = tunnel.map { KillSwitchPolicy.isTunnelInterface($0) && ipv6Covered() } ?? false
-        killSwitch.vpnDown = !covered
-        killSwitch.tunnel = covered ? tunnel : nil
+        let proxy = killSwitch.proxyTunnel
+        var tunnel: String?
+        if killSwitch.connection.acceptsVPN, let vpn = carrier(), KillSwitchPolicy.isTunnelInterface(vpn), vpn != proxy, vpn != killSwitch.excludedProxyTunnel, ipv6Covered() { tunnel = vpn }
+        if tunnel == nil, killSwitch.connection.acceptsProxy, let proxy, proxyCarried(proxy) { tunnel = proxy }
+        killSwitch.vpnDown = tunnel == nil
+        killSwitch.tunnel = tunnel
     }
 
     /// This policy as it applies at `uptime` in `boot`. What the app worked out lapses with its lease; a configuration
@@ -257,9 +263,9 @@ public struct FilterPolicy: Sendable {
             switch self {
             case .filterOff: "Filter off"
             case .unrestricted: "Unrestricted profile"
-            case .killSwitch: "VPN kill switch: the VPN is down"
+            case .killSwitch: "Kill switch: outside the required VPN or proxy tunnel"
             case .killSwitchExempt: "Needed while the VPN reconnects"
-            case .killSwitchPaused: "VPN kill switch paused"
+            case .killSwitchPaused: "Kill switch paused"
             case .connectionRule(let rule): "Destination rule: \(rule.host)\(rule.port.isEmpty ? "" : ":" + rule.port) · \(rule.direction)\(rule.transport.map { " · " + $0.uppercased() } ?? "")\(rule.exact == true ? " · exact host" : "")"
             case .protection(let detail): detail.summary
             case .siteAllowed(let site): "Allowed site: " + site
@@ -423,6 +429,8 @@ public struct FilterPolicy: Sendable {
             case .localNetwork?: trace?.note(.allow, .killSwitchExempt(.localNetwork))
             case let exemption?: if apply(.allow, .killSwitchExempt(exemption)) { return decided! }
             }
+        } else if killSwitch.blocksOutsideProxy(flow, now: now, tunnelUp: tunnelUp, appleSigned: appleSigned) {
+            if apply(.block, .killSwitch) { return decided! }
         } else if let trace, let until = killSwitch.pausedUntil(now: now, tunnelUp: tunnelUp) {
             trace.note(.allow, .killSwitchPaused(until))
         }

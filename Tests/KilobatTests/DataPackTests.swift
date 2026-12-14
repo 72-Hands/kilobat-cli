@@ -85,13 +85,13 @@ struct DataPackTests {
         #expect(status.daysEarly == 20 && status.early && !status.lastsWholePack && !status.settling)
         let runsOut = now.addingTimeInterval(2.6 * 86_400).formatted(.dateTime.day().month()), ends = pack.end.formatted(.dateTime.day().month())
         #expect(status.forecast(calendar: Self.calendar) == "runs out around \(runsOut), 20 days before the pack ends")
-        #expect(status.line(calendar: Self.calendar) == "2.6 GB left · runs out around \(runsOut), 20 days before the pack ends")
+        #expect(status.line(calendar: Self.calendar) == localizedNumber("2.6 GB left · runs out around \(runsOut), 20 days before the pack ends"))
         #expect(abs(status.fraction - 0.74) < 0.0001)
 
         // At 100 MB a day it lasts.
         let light = Self.status(pack, [Self.entry(Self.date(11, 6), 300_000_000)], now: now)
         #expect(light.runsOut == nil && light.lastsWholePack && light.daysEarly == nil)
-        #expect(light.line(calendar: Self.calendar) == "9.7 GB left · at this pace it lasts the whole pack · ends \(ends)")
+        #expect(light.line(calendar: Self.calendar) == localizedNumber("9.7 GB left · at this pace it lasts the whole pack · ends \(ends)"))
         // No use lately: nothing to forecast from.
         let quiet = Self.status(pack, [], now: now)
         #expect(quiet.perDay == 0 && !quiet.lastsWholePack && quiet.forecast(calendar: Self.calendar) == "no use on it in the last few days · ends \(ends)")
@@ -209,7 +209,7 @@ struct DataPackTests {
         #expect(check(4, at: Self.date(11, 20)).isEmpty)
         let half = check(5.5, at: Self.date(11, 20, 13))
         #expect(half.map(\.kind) == [.threshold(50)] && half[0].title == "50% of Japan eSIM used" && !half[0].offerHold)
-        #expect(half[0].body.hasPrefix("4.5 GB left by this Mac’s count. No use on it in the last few days"))
+        #expect(half[0].body.hasPrefix(localizedNumber("4.5 GB left by this Mac’s count. No use on it in the last few days")))
         #expect(check(6, at: Self.date(11, 20, 14)).isEmpty)
         // 80 and 95 both crossed since: one notification, at 95.
         #expect(check(9.6, at: Self.date(11, 20, 15)).map(\.kind) == [.threshold(95)])
@@ -226,7 +226,7 @@ struct DataPackTests {
         let now = Self.date(11, 3, 20), status = Self.status(pack, usage, now: now)
         let alerts = DataPackAlert.due([status], ledger: &ledger, now: now, calendar: Self.calendar)
         #expect(alerts.map(\.kind) == [.early] && alerts[0].title == "Japan eSIM may run out early" && alerts[0].offerHold)
-        #expect(alerts[0].body == "Runs out around \(status.runsOut!.formatted(.dateTime.day().month())), \(status.daysEarly!) days before the pack ends. 6.4 GB left by this Mac’s count.")
+        #expect(alerts[0].body == localizedNumber("Runs out around \(status.runsOut!.formatted(.dateTime.day().month())), \(status.daysEarly!) days before the pack ends. 6.4 GB left by this Mac’s count."))
     }
 
     @Test func runningOutEarlyNotifiesAtMostDailyAndOnlyWhenItGetsEarlier() throws {

@@ -115,13 +115,14 @@ struct KilobatCLI {
                 if options.nonInteractive && ["packets record", "dns update"].contains(route.name) {
                     throw CLIError("macOS administrator confirmation requires an interactive terminal.", status: .permission)
                 }
+                let report = args.first == "support-report" ? try WiFiCLI.parseSupportReport(args) : nil
                 if let key = options.requestID {
                     guard route.writes, !route.streams, !args.contains("--"), !args.contains("--password-stdin"),
                           !args.contains("--stdin-json"), !args.contains("--json-arg"), route.name != "awake run" else {
                         throw CLIError("--request-id requires a bounded write with no separate stdin or child process.")
                     }
                     let intent = args.filter { $0 != "--json" }
-                    let pending = try CLIRequest(id: key, command: route.name, args: intent)
+                    let pending = try CLIRequest(id: key, command: route.name, args: intent, report: report)
                     if let saved = pending.replay {
                         try output.replay(saved["result"])
                         let status = (saved["status"] as? NSNumber).flatMap { CLIExit(rawValue: $0.int32Value) } ?? .internalFailure
@@ -136,10 +137,10 @@ struct KilobatCLI {
                 }
                 let progress = route.streams || ["awake run", "mcp"].contains(route.name) ? nil : output.progress()
                 defer { progress?.cancel() }
-                try await run(args)
-                if LocalFiles.refusedWrites > 0 {
-                    throw CLIError("Preferences were saved by a newer Kilobat. Update the CLI before writing.",
-                                   status: .incompatible, hint: "kilobat update")
+                if let report { try await WiFiCLI.supportReport(report) }
+                else { try await run(args) }
+                if route.name != "mcp", LocalFiles.refusedWrites > 0 {
+                    throw preferencesWriteRefused
                 }
                 try request?.complete(result: output.result(), failure: nil)
                 return output.finish()
@@ -151,6 +152,11 @@ struct KilobatCLI {
                 return output.finish(failure, legacyStatus: invocation.isAlias && predicate ? 1 : nil)
             }
         }
+    }
+
+    static var preferencesWriteRefused: CLIError {
+        CLIError("Preferences were saved by a newer Kilobat. Update the CLI before writing.",
+                 status: .incompatible, hint: "kilobat update")
     }
 
     private static func signalSource(_ signalNumber: Int32, output: CLIOutput) -> DispatchSourceSignal {
@@ -448,7 +454,7 @@ struct KilobatCLI {
         }
     }
 
-    static let version = "0.55.2"
+    static let version = "0.55.3"
 
     /// Rejects arguments a command doesn't know instead of silently ignoring them. `valued` flags take the next argument.
     static func allow(_ args: [String], _ flags: Set<String>, valued: Set<String> = []) throws {

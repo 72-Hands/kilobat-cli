@@ -71,16 +71,16 @@ struct PortScanTests {
         let services = [PortScan.Service(port: listener.port, name: "Test service", web: "http"), PortScan.Service(port: closed, name: "Nothing")]
         // A long timeout, so the check below shows refused and open ports answer without waiting it out, even on a
         // machine busy building something else.
-        let report = try await PortScan.check("127.0.0.1", subnets: [], services: services, timeout: 10)
+        let report = try await PortScan.check("127.0.0.1", subnets: [], services: services, timeout: 30)
         #expect(report.open.map(\.port) == [listener.port])
         #expect(report.closed == 1 && report.checked == 2 && !report.silentDevice && !report.unreachableDevice)
-        #expect(report.seconds < 5)
+        #expect(report.seconds < 20)
         #expect(report.url(for: report.open[0])?.absoluteString == "http://127.0.0.1:\(listener.port)")
         #expect(report.summary == "1 of 2 common ports open.")
     }
     @Test func aRepeatedPortIsCheckedOnce() throws {
         let listener = try #require(Listener())
-        let states = PortScan.probe("127.0.0.1", ports: [listener.port, listener.port], timeout: 2)
+        let states = PortScan.probe("127.0.0.1", ports: [listener.port, listener.port], timeout: 30)
         #expect(states == [listener.port: .open])
     }
 

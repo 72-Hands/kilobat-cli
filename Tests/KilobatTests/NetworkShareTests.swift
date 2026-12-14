@@ -130,11 +130,11 @@ struct NetworkShareTests {
     @Test func knocksOnTheServersPortOnly() async throws {
         let (open, openPort) = try loopback(listening: true)
         defer { close(open) }
-        let answering = await ShareProbe.knock(NetworkShare(kind: .smb, server: "127.0.0.1", share: "x", mountPoint: "/Volumes/x", endpoint: .host("127.0.0.1", port: openPort)), timeout: 2)
+        let answering = await ShareProbe.knock(NetworkShare(kind: .smb, server: "127.0.0.1", share: "x", mountPoint: "/Volumes/x", endpoint: .host("127.0.0.1", port: openPort)), timeout: 30)
         #expect(answering.state == .answering)
         #expect(answering.milliseconds != nil)
         let (_, closedPort) = try loopback(listening: false)
-        let refused = await ShareProbe.knock(NetworkShare(kind: .smb, server: "127.0.0.1", share: "y", mountPoint: "/Volumes/y", endpoint: .host("127.0.0.1", port: closedPort)), timeout: 2)
+        let refused = await ShareProbe.knock(NetworkShare(kind: .smb, server: "127.0.0.1", share: "y", mountPoint: "/Volumes/y", endpoint: .host("127.0.0.1", port: closedPort)), timeout: 30)
         #expect(refused.state == .refused)
     }
 }

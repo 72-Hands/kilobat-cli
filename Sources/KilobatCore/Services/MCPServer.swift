@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// MCP tool annotations. Clients use them to decide when to ask the user before a call.
 public struct MCPToolAnnotations {
@@ -145,20 +146,26 @@ public struct MCPToolError: LocalizedError {
                 step += 1
                 self.send(["jsonrpc": "2.0", "method": "notifications/progress", "params": ["progressToken": token, "progress": step, "message": message]])
             }
-            let refusedBefore = LocalFiles.refusedWrites
+            let refusal = OSAllocatedUnfairLock(initialState: false)
+            let output: MCPToolOutput
             do {
-                let output = try await tool.handler(params["arguments"] as? [String: Any] ?? [:], context)
-                if LocalFiles.refusedWrites > refusedBefore {
-                    return Self.success(id, ["content": [["type": "text", "text": "Nothing was changed. preferences.json was saved by a newer Kilobat than this one; update the command line."]], "isError": true])
+                output = try await LocalFiles.$callRefusal.withValue(refusal) {
+                    try await tool.handler(params["arguments"] as? [String: Any] ?? [:], context)
                 }
-                return Self.success(id, Self.result(output))
+            } catch {
+                let message = refusal.withLock { $0 } ? Self.refusedWriteMessage : error.localizedDescription
+                return Self.success(id, ["content": [["type": "text", "text": message]], "isError": true])
             }
-            // Tool failures go back to the model as results so it can correct itself.
-            catch { return Self.success(id, ["content": [["type": "text", "text": error.localizedDescription]], "isError": true]) }
+            if refusal.withLock({ $0 }) {
+                return Self.success(id, ["content": [["type": "text", "text": Self.refusedWriteMessage]], "isError": true])
+            }
+            return Self.success(id, Self.result(output))
         default:
             return Self.failure(id, -32601, "Method not found: \(method)")
         }
     }
+
+    private static let refusedWriteMessage = "Nothing was changed. preferences.json was saved by a newer Kilobat than this one; update the command line."
 
     static func result(_ output: MCPToolOutput) -> [String: Any] {
         switch output {

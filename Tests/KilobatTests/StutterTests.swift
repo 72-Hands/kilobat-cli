@@ -48,7 +48,7 @@ struct StutterTests {
         var times = stride(from: 0.5, to: 20, by: 2.5).map { $0 }
         times.remove(at: 3)
         #expect(abs(StutterTest.period(times)! - 2.5) < 0.01)
-        #expect(StutterTest.every(2.5) == "about every 2.5 s")
+        #expect(StutterTest.every(2.5) == localizedNumber("about every 2.5 s"))
         #expect(StutterTest.every(1.04) == "about every second")
     }
     @Test func strayExtraSpikesDontHideTheBeat() {

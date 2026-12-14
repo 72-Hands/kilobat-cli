@@ -1,17 +1,25 @@
 import Foundation
 import Darwin
 
-/// The VPN kill switch as the filter enforces it: while it is armed and the VPN is down, new connections are refused
-/// except what the VPN needs to come back (its own app, helpers and network extension, Apple's networking services,
-/// the captive-portal login), Kilobat, and, when allowed, the local network. Compiled into the filter as well, so it
-/// uses nothing beyond Foundation and the policy evaluator.
+/// What the kill switch holds the Mac to: a VPN, a proxy's TUN (mihomo started by Kumo, sing-box, Surge), or either.
+/// A VPN is the default, so a setting saved before proxy tunnels counted keeps meaning what it did.
+public enum KillSwitchConnection: String, Codable, CaseIterable, Sendable {
+    case vpn, proxy, either
+
+    public var acceptsVPN: Bool { self != .proxy }
+    public var acceptsProxy: Bool { self != .vpn }
+}
+
+/// The Internet kill switch as the filter enforces it: while it is armed and the required connection (a VPN, a proxy
+/// tunnel, or either) is down, new connections are refused except what the VPN needs to come back (its own app,
+/// helpers and network extension, Apple's networking services, the captive-portal login), Kilobat, and, when allowed,
+/// the local network. Compiled into the filter as well, so it uses nothing beyond Foundation and the policy evaluator.
 public struct KillSwitchPolicy: Sendable, Equatable {
-    /// The VPN has carried all traffic since this boot with the setting on, so it is safe to hold the Mac to it.
     public var armed = false
-    /// The app saw the VPN down: the default route doesn't go through a tunnel.
+    /// The app saw the required connection down. Named for the VPN, which was the only kind before proxy tunnels.
     public var vpnDown = false
-    /// The tunnel interface the app last saw carrying the default route, such as utun4. The filter blocks on its own
-    /// when that interface goes away, before the app reacts and while it is closed.
+    /// The tunnel interface the app last saw carrying traffic as required, such as utun4. The filter blocks on its own
+    /// when that interface goes away or stops carrying traffic, before the app reacts and while it is closed.
     public var tunnel: String?
     /// "Allow for 5 minutes": until then nothing is blocked for the VPN. The filter checks the time itself.
     public var allowedUntil: Date?
@@ -19,9 +27,23 @@ public struct KillSwitchPolicy: Sendable, Equatable {
     public var allowLAN = true
     /// Signing identifiers of the VPN apps macOS has configurations for (`scutil --nc list`), beyond the known ones.
     public var vpnApps: [String] = []
+    public var connection: KillSwitchConnection = .vpn
+    /// The tunnel the app last verified as a proxy's TUN in a mode that proxies (not Direct). It never counts as a VPN,
+    /// its routes may be narrower than the default (a fan of /1 to /8 routes), and IPv6 it doesn't carry is refused.
+    public var proxyTunnel: String?
+    /// A known proxy interface in Direct mode or without a current controller reading.
+    /// It cannot satisfy a profile by being mistaken for a VPN.
+    public var excludedProxyTunnel: String?
+    /// A mode change need not remove the interface. Never keep using the last
+    /// positive reading indefinitely after the monitor stops.
+    public var proxyVerifiedAt: Date?
+    public static let proxyLifetime: TimeInterval = 20
 
-    public init(armed: Bool = false, vpnDown: Bool = false, tunnel: String? = nil, allowedUntil: Date? = nil, allowLAN: Bool = true, vpnApps: [String] = []) {
+    public init(armed: Bool = false, vpnDown: Bool = false, tunnel: String? = nil, allowedUntil: Date? = nil, allowLAN: Bool = true, vpnApps: [String] = [],
+                connection: KillSwitchConnection = .vpn, proxyTunnel: String? = nil, excludedProxyTunnel: String? = nil, proxyVerifiedAt: Date? = nil) {
         self.armed = armed; self.vpnDown = vpnDown; self.tunnel = tunnel; self.allowedUntil = allowedUntil; self.allowLAN = allowLAN; self.vpnApps = vpnApps
+        self.connection = connection; self.proxyTunnel = proxyTunnel; self.excludedProxyTunnel = excludedProxyTunnel
+        self.proxyVerifiedAt = proxyVerifiedAt
     }
 
     /// From the filter's vendor configuration; a missing entry is a kill switch that is off.
@@ -33,6 +55,10 @@ public struct KillSwitchPolicy: Sendable, Equatable {
         allowedUntil = (configuration["allowedUntil"] as? Double).map { Date(timeIntervalSince1970: $0) }
         allowLAN = configuration["allowLAN"] as? Bool ?? true
         vpnApps = configuration["vpnApps"] as? [String] ?? []
+        connection = (configuration["connection"] as? String).flatMap(KillSwitchConnection.init(rawValue:)) ?? .vpn
+        proxyVerifiedAt = (configuration["proxyVerifiedAt"] as? Double).map(Date.init(timeIntervalSince1970:))
+        excludedProxyTunnel = configuration["excludedProxyTunnel"] as? String
+        proxyTunnel = (configuration["proxyTunnel"] as? String).flatMap { $0.isEmpty ? nil : $0 }
     }
 
     /// What `FilterController` saves for the filter. Only an armed kill switch carries anything.
@@ -41,8 +67,16 @@ public struct KillSwitchPolicy: Sendable, Equatable {
         var value: [String: Any] = ["armed": true, "vpnDown": vpnDown, "allowLAN": allowLAN, "vpnApps": vpnApps.sorted()]
         if let tunnel { value["tunnel"] = tunnel }
         if let allowedUntil { value["allowedUntil"] = allowedUntil.timeIntervalSince1970 }
+        if connection != .vpn { value["connection"] = connection.rawValue }
+        if let proxyVerifiedAt { value["proxyVerifiedAt"] = proxyVerifiedAt.timeIntervalSince1970 }
+        if let excludedProxyTunnel { value["excludedProxyTunnel"] = excludedProxyTunnel }
+        if let proxyTunnel { value["proxyTunnel"] = proxyTunnel }
         return value
     }
+
+    public var proxyCoversIPv6 = false
+    /// The tunnel that satisfies the kill switch now is the proxy's.
+    public var throughProxy: Bool { tunnel != nil && tunnel == proxyTunnel }
 
     /// Whether new connections are refused now. `tunnelUp` asks whether an interface still exists and is up; the
     /// filter passes a real check, everything else trusts the app's reading.
@@ -50,6 +84,9 @@ public struct KillSwitchPolicy: Sendable, Equatable {
         guard armed else { return false }
         if let allowedUntil, allowedUntil > now { return false }
         if vpnDown { return true }
+        if throughProxy {
+            guard let proxyVerifiedAt, (0..<Self.proxyLifetime).contains(now.timeIntervalSince(proxyVerifiedAt)) else { return true }
+        }
         if let tunnel, !tunnelUp(tunnel) { return true }
         return false
     }
@@ -59,6 +96,26 @@ public struct KillSwitchPolicy: Sendable, Equatable {
         guard armed, let allowedUntil, allowedUntil > now else { return nil }
         return vpnDown || tunnel.map({ !tunnelUp($0) }) == true ? allowedUntil : nil
     }
+
+    /// A proxy tunnel holds the kill switch open, but it doesn't carry IPv6, and this flow goes to a global IPv6
+    /// address: it would leave outside the proxy, so it is refused. Apps fall back to IPv4, which the tunnel carries.
+    /// The proxy core's own connections are its transport and go through; so do the exemptions while blocking.
+    public func blocksOutsideProxy(_ flow: FilterPolicy.Flow, now: Date = Date(), tunnelUp: (String) -> Bool = { _ in true }, appleSigned: () -> Bool = { false }) -> Bool {
+        guard ipv6OutsideProxy(now: now, tunnelUp: tunnelUp), let bytes = (flow.address ?? flow.host).flatMap(AddressRange.parse), bytes.count == 16,
+              !Self.isLocal(bytes), !(bytes[0] == 0 && bytes[1] == 0) else { return false }
+        return !Self.proxyCore(flow) && exemption(flow, appleSigned: appleSigned) == nil
+    }
+
+    public func ipv6OutsideProxy(now: Date = Date(), tunnelUp: (String) -> Bool) -> Bool {
+        armed && throughProxy && (allowedUntil ?? .distantPast) <= now && !blocks(now: now, tunnelUp: tunnelUp) && !proxyCoversIPv6
+    }
+
+    static func proxyCore(_ flow: FilterPolicy.Flow) -> Bool {
+        proxyProcesses.contains(flow.process) || [flow.app, flow.via].compactMap { $0 }.contains { app in proxyIdentifiers.contains { app.hasPrefix($0) } }
+    }
+    /// Executables of proxy cores that run a TUN.
+    public static let proxyProcesses: Set<String> = ["mihomo", "verge-mihomo", "verge-mihomo-alpha", "clash-meta", "clash", "sing-box", "FlClashCore", "xray", "v2ray", "hysteria", "tuic-client", "tun2socks"]
+    static let proxyIdentifiers = ["io.kumo.", "com.nssurge.", "com.west2online.ClashX", "com.metacubex.ClashX", "io.nekohasekai.sfavt"]
 
     /// Why a connection still goes through while the kill switch blocks.
     public enum Exemption: Sendable, Equatable {
@@ -222,12 +279,59 @@ public struct KillSwitchPolicy: Sendable, Equatable {
         return String(decoding: name.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }
 
+    /// A proxy's TUN (mihomo with auto-route, sing-box) often leaves the default route on Wi-Fi and adds a fan of
+    /// narrower routes through its utun (1/8, 2/7, 4/6 … 128.0/1). Whether `tunnel` carries IPv4 by that looser rule:
+    /// both well-known resolvers go through it by a broad route, and so do most public /8s. Only a proxy tunnel the
+    /// app verified is judged this way; a VPN still needs the default route or both halves.
+    public static func ipv4Carried(tunnel: String) -> Bool {
+        let tunnelIndex = if_nametoindex(tunnel)
+        guard tunnelIndex != 0, let routes = ipv4Routes() else { return false }
+        return ipv4Carried(routes: routes, tunnel: tunnelIndex)
+    }
+
+    static let publicSamples: [UInt32] = (1...223).compactMap { first -> UInt32? in
+        [10, 127].contains(first) ? nil : UInt32(first) << 24 | 0x5A_5A5A
+    }
+    static let resolverProbes: [UInt32] = [0x0101_0101, 0x0808_0808]
+
+    static func ipv4Carried(routes: [(destination: UInt32, mask: UInt32, interface: UInt32)], tunnel: UInt32) -> Bool {
+        func route(_ address: UInt32) -> (interface: UInt32, length: Int)? {
+            var best = -1, interfaces = Set<UInt32>()
+            for route in routes where address & route.mask == route.destination & route.mask {
+                let length = route.mask.nonzeroBitCount
+                if length > best { best = length; interfaces = [route.interface] } else if length == best { interfaces.insert(route.interface) }
+            }
+            return best >= 0 && interfaces.count == 1 ? (interfaces.first!, best) : nil
+        }
+        guard resolverProbes.allSatisfy({ route($0).map { $0.interface == tunnel && $0.length <= 16 } == true }) else { return false }
+        let carried = publicSamples.filter { route($0)?.interface == tunnel }.count
+        return carried * 2 >= publicSamples.count
+    }
+
+    /// The tunnel that carries IPv4 by the looser rule above, read from the kernel now: the app names a proxy's
+    /// tunnel through the very rule the filter checks it by.
+    public static func ipv4SplitCarrierName() -> String? {
+        guard let routes = ipv4Routes() else { return nil }
+        for index in Set(routes.map(\.interface)) where ipv4Carried(routes: routes, tunnel: index) {
+            var name = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
+            guard if_indextoname(index, &name) != nil else { continue }
+            let text = String(decoding: name.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            if isTunnelInterface(text) { return text }
+        }
+        return nil
+    }
+
     /// Fail closed if the kernel has an unscoped IPv6 default or global-unicast override outside a tunnel,
     /// or if the route table cannot be read. Reject/blackhole routes do not leak; split-default routes
     /// (`::/1` + `8000::/1` or `2000::/3`) on tunnel interfaces override a physical `::/0`.
     public static func ipv6Covered() -> Bool {
         guard let routes = ipv6Routes() else { return false }
         return ipv6Covered(routes: routes)
+    }
+
+    public static func ipv6Covered(by tunnel: String) -> Bool {
+        guard let routes = ipv6Routes() else { return false }
+        return ipv6Covered(routes: routes, required: tunnel)
     }
 
     static func ipv6Routes() -> [(destination: [UInt8], prefix: Int, interface: String)]? {
@@ -299,7 +403,8 @@ public struct KillSwitchPolicy: Sendable, Equatable {
         ["utun", "ipsec", "ppp", "tun", "tap"].contains(where: interface.hasPrefix)
     }
 
-    static func ipv6Covered(routes: [(destination: [UInt8], prefix: Int, interface: String)]) -> Bool {
+    static func ipv6Covered(routes: [(destination: [UInt8], prefix: Int, interface: String)], required: String? = nil) -> Bool {
+        func covers(_ name: String) -> Bool { required.map { $0 == name } ?? isTunnelInterface(name) }
         let zero = [UInt8](repeating: 0, count: 16)
         let upperHalf: [UInt8] = [0x80] + [UInt8](repeating: 0, count: 15)
         let globalUnicast: [UInt8] = [0x20] + [UInt8](repeating: 0, count: 15)
@@ -311,10 +416,10 @@ public struct KillSwitchPolicy: Sendable, Equatable {
         let highHalf = routes.filter { matches($0, upperHalf, 1) }
         let global = routes.filter { matches($0, globalUnicast, 3) }
         // Any unscoped non-tunnel route for ::/1, 8000::/1, or 2000::/3 leaks global IPv6 traffic outside the tunnel.
-        guard lowHalf.allSatisfy({ isTunnelInterface($0.interface) }),
-              highHalf.allSatisfy({ isTunnelInterface($0.interface) }),
-              global.allSatisfy({ isTunnelInterface($0.interface) }) else { return false }
-        if defaults.isEmpty || defaults.allSatisfy({ isTunnelInterface($0.interface) }) { return true }
+        guard lowHalf.allSatisfy({ covers($0.interface) }),
+              highHalf.allSatisfy({ covers($0.interface) }),
+              global.allSatisfy({ covers($0.interface) }) else { return false }
+        if defaults.isEmpty || defaults.allSatisfy({ covers($0.interface) }) { return true }
         // A physical ::/0 is overridden only when tunnel routes cover both halves (::/1 + 8000::/1) or global unicast (2000::/3).
         return (!lowHalf.isEmpty && !highHalf.isEmpty) || !global.isEmpty
     }

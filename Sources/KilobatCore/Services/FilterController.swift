@@ -468,14 +468,26 @@ public final class FilterController: NSObject, @preconcurrency OSSystemExtension
         if budget || !quota.isEmpty || updaters || cloud { configuration["stateLease"] = StateLease.issued(boot: boot, uptime: uptime).configuration }
         if let restricted = preferences.allowedRuleNetworks, !restricted.isEmpty { configuration["allowedRuleNetworks"] = restricted }
         if preferences.vpnRequirement(for: preferences.profile) != .inherit { configuration["inheritedKillSwitch"] = killSwitch.configuration }
+        func blockingPolicy(_ connection: KillSwitchConnection) -> KillSwitchPolicy {
+            KillSwitchPolicy(armed: true, vpnDown: true, allowedUntil: preferences.killSwitchAllowedUntil,
+                             allowLAN: preferences.killSwitchLAN != false, vpnApps: killSwitch.vpnApps, connection: connection)
+        }
         switch preferences.vpnRequirement(for: preferences.profile) {
         case .off: configuration["killSwitch"] = KillSwitchPolicy().configuration
-        case .inherit: break
+        case .inherit:
+            let requirement = preferences.killSwitchDefaultConnection
+            if profileVPN, preferences.killSwitch == true, requirement.acceptsProxy,
+               !killSwitch.armed || killSwitch.connection != requirement {
+                configuration["killSwitch"] = blockingPolicy(requirement).configuration
+            }
         case .required where !profileVPN: configuration["killSwitch"] = KillSwitchPolicy().configuration
         case .required:
             configuration["requiresVPN"] = true
-            configuration["killSwitch"] = KillSwitchPolicy(armed: true, vpnDown: true, allowedUntil: preferences.killSwitchAllowedUntil,
-                                                         allowLAN: preferences.killSwitchLAN != false, vpnApps: killSwitch.vpnApps).configuration
+            var policy = blockingPolicy(preferences.killSwitchConnection(for: preferences.profile))
+            policy.proxyTunnel = killSwitch.proxyTunnel
+            policy.excludedProxyTunnel = killSwitch.excludedProxyTunnel
+            policy.proxyVerifiedAt = killSwitch.proxyVerifiedAt
+            configuration["killSwitch"] = policy.configuration
         }
         configuration["teamsBlockedApps"] = TeamsRuleEnforcement.blockedApps()
         return configuration

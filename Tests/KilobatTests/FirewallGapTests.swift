@@ -164,6 +164,31 @@ import Testing
         #expect(BlocklistSubscription.validURL("file:///etc/hosts") == nil)
     }
 
+    @MainActor @Test(arguments: [true, false])
+    func removingSubscriptionForgetsCacheOnlyAfterSaving(refuse: Bool) throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let subscription = BlocklistSubscription(name: "List", url: "https://lists.example/a", id: "sub-a")
+        var preferences = SavedPreferences()
+        preferences.blocklistSubscriptions = [subscription]
+        if refuse { preferences.schema = SavedPreferences.currentSchema + 1 }
+        let file = directory.appendingPathComponent("preferences.json")
+        try JSONEncoder().encode(preferences).write(to: file)
+        let cache = directory.appendingPathComponent(subscription.id + ".txt")
+        try Data("example.org".utf8).write(to: cache)
+        let store = TrafficStore(directory: directory, startMonitoring: false, ownsFiles: false)
+        let updater = ProtectionUpdater(directory: directory)
+        if refuse {
+            #expect(throws: (any Error).self) { try updater.removeSubscription(subscription.id, from: store) }
+        } else {
+            let removed = try updater.removeSubscription(subscription.id, from: store)
+            #expect(removed)
+        }
+        #expect(FileManager.default.fileExists(atPath: cache.path) == refuse)
+        #expect((store.preferences.blocklistSubscriptions?.first?.id == subscription.id) == refuse)
+    }
+
     @Test func addingChecksDuplicatesAndTheLimit() throws {
         var preferences = SavedPreferences()
         let first = try BlocklistSubscription.add(name: "", url: "https://lists.example/one.txt", to: &preferences)

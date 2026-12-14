@@ -106,6 +106,36 @@ import Testing
         #expect(output.reply(1) == nil)
     }
 
+    @Test func refusalOnlyFailsTheCallThatTriedToWrite() async {
+        let (started, start) = AsyncStream<Void>.makeStream()
+        var resume: CheckedContinuation<Void, Never>?
+        let tool = MCPTool(name: "test", title: "Test", description: "Test write", annotations: .init(readOnly: false)) { arguments, _ in
+            if arguments["refuse"] as? Bool == true {
+                LocalFiles.noteRefusedWrite()
+            } else {
+                await withCheckedContinuation { continuation in
+                    resume = continuation
+                    start.yield(())
+                }
+            }
+            return .text("ok")
+        }
+        let output = Output(), server = server(output, tools: [tool])
+        server.receive(Data(#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"test"}}"#.utf8))
+        var iterator = started.makeAsyncIterator()
+        _ = await iterator.next()
+        let request: [String: Any] = ["jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                      "params": ["name": "test", "arguments": ["refuse": true]]]
+        let refused = await server.respond(to: request)
+        resume?.resume()
+        await server.drain()
+        #expect(refused?["id"] as? Int == 2)
+        #expect((refused?["result"] as? [String: Any])?["isError"] as? Bool == true)
+        let success = output.reply(1)?["result"] as? [String: Any]
+        #expect(success != nil)
+        #expect(success?["isError"] == nil)
+    }
+
     @Test func testUsageSummaryTotalsDaysAndTopApps() {
         var calendar = Calendar(identifier: .gregorian); calendar.timeZone = TimeZone(identifier: "UTC")!
         let now = Date(timeIntervalSince1970: 1_800_000_000)   // 2027-01-15 08:00 UTC

@@ -68,6 +68,8 @@ public struct HouseholdPeer: Codable, Sendable, Equatable, Identifiable {
     public var network: String
     public var networkName: String
     public var paired: Date
+    var keyReference: String?
+    var keyAccount: String { keyReference ?? id }
     public init(id: String, name: String, network: String, networkName: String, paired: Date) {
         self.id = id; self.name = name; self.network = network; self.networkName = networkName; self.paired = paired
     }

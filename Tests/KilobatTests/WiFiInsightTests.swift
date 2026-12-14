@@ -55,7 +55,7 @@ struct WakeTimingTests {
     @Test func quickWakeIsFine() {
         let wake = WakeRecord(woke: woke, interface: "en0", wired: false, link: 0.4, address: 2.1, dns: 2.3, internet: 2.8, ping: 2.5, watched: 3)
         #expect(wake.problem == .none && wake.advice == nil)
-        #expect(wake.stagesLine.contains("Link 0.4 s") && wake.stagesLine.contains("Internet 2.8 s"))
+        #expect(wake.stagesLine.contains(localizedNumber("Link 0.4 s")) && wake.stagesLine.contains(localizedNumber("Internet 2.8 s")))
     }
     @Test func slowAddressIsNamed() {
         // The link back at once, the router's address 14 s later.

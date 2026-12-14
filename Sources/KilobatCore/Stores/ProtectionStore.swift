@@ -304,6 +304,14 @@ public struct ProtectionUpdater: Sendable {
         return parsed
     }
 
+    @MainActor public func removeSubscription(_ id: String, from store: TrafficStore) throws -> Bool {
+        var preferences = store.preferences
+        guard BlocklistSubscription.remove(id, from: &preferences) else { return false }
+        try store.applyImportedPreferences(preferences)
+        forget(id)
+        return true
+    }
+
     /// Deletes a list's downloaded copy and what was kept about it: for a subscription that was removed.
     public func forget(_ id: String) {
         try? FileManager.default.removeItem(at: directory.appendingPathComponent(id + ".txt"))

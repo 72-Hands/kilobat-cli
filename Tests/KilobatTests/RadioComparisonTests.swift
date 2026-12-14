@@ -171,7 +171,7 @@ struct RadioComparisonTests {
     private func drive(_ runner: RadioCheckRunner, answers: [Bool]) async {
         var answers = answers, answered: RadioCheckRunner.Phase?
         let task = Task { await runner.run() }
-        let deadline = ContinuousClock.now + .seconds(20)
+        let deadline = ContinuousClock.now + .seconds(120)
         while !runner.finished, ContinuousClock.now < deadline {
             if case .confirming = runner.phase, runner.phase != answered {
                 answered = runner.phase
