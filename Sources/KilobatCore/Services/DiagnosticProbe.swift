@@ -259,8 +259,8 @@ public actor DiagnosticProbe {
                                                 dnsMilliseconds: dnsTime, dnsServers: servers, captivePortal: portal, networkService: service, wiredInterface: wired, physicalGateway: physicalGateway, gatewayMAC: mac, tunneledRoute: tunneled,
                                                 radioAddress: radio.interface.map(Self.addressState(of:)))
         snapshot.secondary = await second
-        if let path, path.tunnel || path.ipv6Interface.map({ TrafficRoute.tunnelInterface(Substring($0)) }) == true {
-            snapshot.via = path.vpnName ?? path.interface
+        if let carrier = path?.diagnosticCarrier {
+            snapshot.via = carrier
             if proxied {
                 snapshot.viaProxy = true
                 snapshot.https = await httpsTask

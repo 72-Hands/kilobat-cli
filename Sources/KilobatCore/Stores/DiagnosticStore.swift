@@ -56,6 +56,14 @@ public final class DiagnosticStore: NSObject, @preconcurrency CLLocationManagerD
     public var snapshot: DiagnosticSnapshot? {
         didSet { if snapshot?.networkKey != oldValue?.networkKey { networkRevision &+= 1 } }
     }
+    /// Preserve the recorded sample for history, but never present a tunnel
+    /// measurement as current once a different carrier has been confirmed.
+    public var healthSnapshot: DiagnosticSnapshot? {
+        guard let snapshot else { return nil }
+        if let exitPath, snapshot.via != exitPath.diagnosticCarrier { return nil }
+        return snapshot
+    }
+
     /// The worst finding Health lists under its headline, as Health last drew it, and the network it was for.
     public private(set) var findingsLevel: ConnectionHealth?
     @ObservationIgnored private var findingsNetwork: String?
@@ -166,6 +174,8 @@ public final class DiagnosticStore: NSObject, @preconcurrency CLLocationManagerD
     public var diagnosing = false
     public var speedPhase: SpeedTestUpdate.Phase = .latency
     public var speedFraction = 0.0
+    private var runningBaseline: PingResult?
+    public var speedPing: PingResult? { speedRunning ? runningBaseline : speed?.baseline }
     public var speedDown: Double?
     public var speedUp: Double?
     public var speedDownHistory: [Double] = []
@@ -564,6 +574,9 @@ public final class DiagnosticStore: NSObject, @preconcurrency CLLocationManagerD
         if !publicLookup { path.publicAddress = nil }
         // The route shows at once; Cloudflare's answer can take seconds and follows when it comes.
         exitPath = path; exitNetwork = network
+        // A tunnel can stop without changing the Wi-Fi name or gateway.
+        // Compare with the sample too: it may have finished during a route change.
+        if snapshot != nil, healthSnapshot == nil { requestPromptCheck() }
         if due {
             lookingUp = true; lookupAttempt = Date(); defer { lookingUp = false }
             do {
@@ -621,8 +634,10 @@ public final class DiagnosticStore: NSObject, @preconcurrency CLLocationManagerD
         }
         speedRunning = true
         speedAttemptMessage = nil
+        runningBaseline = nil
         speedPhase = .latency; speedFraction = 0; speedDown = nil; speedUp = nil
         speedDownHistory = []; speedUpHistory = []; speedStarted = Date(); speedBytes = 0
+        let runStarted = speedStarted
         let testedNetwork = snapshot
         speedTask = Task { [weak self] in
             guard let self else { return }
@@ -632,7 +647,8 @@ public final class DiagnosticStore: NSObject, @preconcurrency CLLocationManagerD
                 let startPath = await self.speedPath(on: testedNetwork)
                 let result = try await SpeedTest.run(maximumBytes: maximumBytes, streams: streams ?? self.speedStreams, updates: { [weak self] update in
                     Task { @MainActor in
-                        guard let self, self.speedRunning else { return }
+                        guard let self, self.speedRunning, self.speedStarted == runStarted else { return }
+                        if let baseline = update.baseline { self.runningBaseline = baseline }
                         self.speedPhase = update.phase; self.speedFraction = update.fraction; self.speedBytes = update.bytes
                         if let rate = update.megabits {
                             if update.phase == .download { self.speedDown = rate; self.speedDownHistory.append(rate) }

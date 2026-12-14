@@ -6,6 +6,7 @@ public struct SpeedTestUpdate: Sendable {
     public let fraction: Double
     public let megabits: Double?
     public let bytes: Int
+    public var baseline: PingResult? = nil
 }
 
 /// Why a speed test ended without a result, as far as the person needs to know.
@@ -68,6 +69,8 @@ public enum SpeedTest {
         async let exit = ExitPath.current()
         async let radio = DiagnosticProbe().radio()
         let baseline = await DiagnosticProbe.ping("1.1.1.1", count: 5)
+        try Task.checkCancellation()
+        updates(SpeedTestUpdate(phase: .latency, fraction: 1, megabits: nil, bytes: 0, baseline: baseline))
         var context = SpeedTestContext(exit: await exit, radio: await radio)
         if !IPv6Probe.hasIPv4Route() { context.noIPv4Route = true }
         let before = InterfaceCounters.read()

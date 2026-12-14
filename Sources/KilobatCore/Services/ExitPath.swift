@@ -114,6 +114,12 @@ public struct ExitPath: Codable, Sendable, Equatable {
     }
     /// What carries the traffic, by name, when a tunnel does: "mihomo (Kumo)", "Tailscale". Nil when traffic leaves directly.
     public var via: String? { tunnel || ipv6Interface.map({ TrafficRoute.tunnelInterface(Substring($0)) }) == true ? vpnName : nil }
+    /// The carrier label used by a diagnostic sample, including unnamed tunnels.
+    public var diagnosticCarrier: String? {
+        guard tunnel || ipv6Interface.map({ TrafficRoute.tunnelInterface(Substring($0)) }) == true else { return nil }
+        return vpnName ?? interface
+    }
+
     /// "IPv4 through mihomo (Kumo) · IPv6 direct": each family's way out, when a tunnel carries one but not the other.
     public var familyLine: String? {
         let v6 = ipv6Interface.map { TrafficRoute.tunnelInterface(Substring($0)) }
