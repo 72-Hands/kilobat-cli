@@ -105,6 +105,23 @@ struct WiFiSharingTests {
         #expect(!WiFiShareNetwork.same(connected: nil, expected: "Studio Wi-Fi"))
     }
 
+    @Test func knownNetworkSharesSavedPasswordAndOpenQR() async throws {
+        let keychain = FakeKeychain([.system: (errSecSuccess, "coffee-pass")])
+        let secured = try await WiFiConnection().shareKnownDetails(name: "NeverConnectedTestSSID", secured: true, enterprise: false, lookup: keychain.lookup)
+        #expect(secured.name == "NeverConnectedTestSSID")
+        #expect(secured.password == "coffee-pass")
+        #expect(secured.security == "WPA")
+        #expect(secured.qrPayload == "WIFI:T:WPA;S:NeverConnectedTestSSID;P:coffee-pass;;")
+
+        let open = try await WiFiConnection().shareKnownDetails(name: "OpenCafeTestSSID", secured: false, enterprise: false, lookup: keychain.lookup)
+        #expect(open.security == "nopass")
+        #expect(open.password.isEmpty)
+
+        await #expect(throws: WiFiShareError.self) {
+            _ = try await WiFiConnection().shareKnownDetails(name: "CorpTestSSID", secured: true, enterprise: true, lookup: keychain.lookup)
+        }
+    }
+
     /// Forgetting a network quotes its name for the shell, apostrophes included, and refuses an odd interface.
     @Test func forgetQuotesTheName() {
         #expect(NetworkTools.forgetCommand("Anna's Wi-Fi", interface: "en0") == #"/usr/sbin/networksetup -removepreferredwirelessnetwork en0 'Anna'\''s Wi-Fi'"#)

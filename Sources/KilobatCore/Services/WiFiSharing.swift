@@ -172,6 +172,31 @@ extension WiFiConnection {
         return WiFiShareDetails(name: expectedName, password: password, security: security == .WEP ? "WEP" : "WPA")
     }
 
+    /// Shares a known (saved) network even when it isn't the currently joined one. Called only after device-owner authentication.
+    public func shareKnownDetails(name: String, secured: Bool, enterprise: Bool, lookup: WiFiPasswordLookup = .live) throws -> WiFiShareDetails {
+        let interface = CWWiFiClient.shared().interface()
+        if let interface, WiFiShareNetwork.same(connected: interface.ssid(), expected: name) {
+            return try shareDetails(expectedName: name, lookup: lookup)
+        }
+        guard !enterprise else {
+            throw WiFiShareError(String(localized: "This network uses enterprise or unsupported security. Share its setup instructions instead of a password."))
+        }
+        let profile = (interface?.configuration()?.networkProfiles.array as? [CWNetworkProfile])?.first { $0.ssid == name }
+        let profileSecurity: CWSecurity? = profile?.security
+        if let security = profileSecurity,
+           ![CWSecurity.none, .WEP, .wpaPersonal, .wpaPersonalMixed, .wpa2Personal, .wpa3Personal, .wpa3Transition, .unknown].contains(security) {
+            throw WiFiShareError(String(localized: "This network uses enterprise or unsupported security. Share its setup instructions instead of a password."))
+        }
+        if !secured || profileSecurity == CWSecurity.none { return WiFiShareDetails(name: name, password: "", security: "nopass") }
+        let ssid = profile?.ssidData ?? Data(name.utf8)
+        let result = lookup.find(ssid: ssid)
+        Self.log.notice("Known Wi-Fi password lookup: \(result.codes, privacy: .public) -> \(result.failure.map { "\($0)" } ?? "found", privacy: .public)")
+        guard let password = result.password else {
+            throw WiFiShareError(result.failure?.message ?? WiFiPasswordFailure.notFound.message, codes: result.codes)
+        }
+        return WiFiShareDetails(name: name, password: password, security: profileSecurity == CWSecurity.WEP ? "WEP" : "WPA")
+    }
+
     public func restart() async throws {
         guard let interface = CWWiFiClient.shared().interface() else { throw DiagnosticError(String(localized: "No Wi-Fi interface is available.")) }
         guard interface.powerOn() else { try interface.setPower(true); return }

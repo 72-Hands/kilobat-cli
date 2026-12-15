@@ -57,17 +57,22 @@ public struct ConnectionGlyph: Equatable, Sendable {
         let wifiBase: Base = hotspot ? .hotspot : .wifi(rssi: radio?.rssi)
         let unjoined: Base = radio?.radioOff == true ? .off : .idle
         let base: Base
+        func routeBase(forPort port: String?) -> Base {
+            // `ExitPath.connectionSymbol` returns nil specifically for Wi-Fi ports: keep the Wi-Fi glyph rather than falling back to the globe.
+            if let port, ExitPath.connectionSymbol(port: port) == nil { return joined ? wifiBase : unjoined }
+            return .route(symbol: ExitPath.connectionSymbol(port: port) ?? "network")
+        }
         if let exit, let device {
             if exit.tunnel || TrafficRoute.tunnelInterface(Substring(device)) {
                 // The tunnel's own port isn't in the route table: the physical port under it is. A cable wins when one
                 // is plugged in, as macOS routes it. With neither, a VPN that kept its route after Wi-Fi went off or
                 // left a network carries nothing, so the icon says what the Wi-Fi is doing, as macOS's does.
-                if let wired { base = .route(symbol: ExitPath.connectionSymbol(port: exit.connectedPorts?[wired]) ?? "network") }
+                if let wired { base = routeBase(forPort: exit.connectedPorts?[wired]) }
                 else { base = joined ? wifiBase : unjoined }
             } else if device == radio?.interface {
                 base = wifiBase
             } else {
-                base = .route(symbol: ExitPath.connectionSymbol(port: exit.port ?? exit.connectedPorts?[device]) ?? "network")
+                base = routeBase(forPort: exit.port ?? exit.connectedPorts?[device])
             }
         } else {
             base = joined ? wifiBase : unjoined

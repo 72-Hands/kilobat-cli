@@ -48,6 +48,15 @@ struct ConnectionGlyphTests {
         #expect(ConnectionGlyph.route(exit: nil, radio: off, wired: nil, hotspot: false) == ConnectionGlyph(base: .off))
     }
 
+    @Test func wifiPortNeverFallsBackToTheGlobeWhenRadioInterfaceIsMissing() {
+        let noInterface = RadioSample(ssid: "Home", interface: nil, rssi: -55, noise: -92, transmitMbps: 866, channel: 36, band: "5 GHz")
+        let direct = ExitPath(interface: "en0", port: "Wi-Fi")
+        #expect(ConnectionGlyph.route(exit: direct, radio: noInterface, wired: nil, hotspot: false) == ConnectionGlyph(base: .wifi(rssi: -55)))
+        var tunneled = ExitPath(interface: "utun4")
+        tunneled.connectedPorts = ["en0": "Wi-Fi"]
+        #expect(ConnectionGlyph.route(exit: tunneled, radio: noInterface, wired: "en0", hotspot: false) == ConnectionGlyph(base: .wifi(rssi: -55), badge: .vpn))
+    }
+
     @Test func busyScanIsAWaitNotAFailure() {
         #expect(WiFiScanBusy.matches(NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY))))
         #expect(WiFiScanBusy.matches(WiFiScanBusy()))
