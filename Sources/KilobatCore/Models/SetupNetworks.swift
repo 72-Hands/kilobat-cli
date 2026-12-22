@@ -13,7 +13,7 @@ public enum SetupDeviceKind: String, Codable, Sendable, CaseIterable {
     /// A development board, such as an ESP32, chosen by the person for a saved device; no Wi-Fi name says it.
     case devBoard
 
-    /// The icon key for `Image(symbol:)`: Phosphor glyphs from Assets/Symbols.xcassets.
+    /// The icon key for `Image(symbol:)`: Huapi glyphs from Assets/Symbols.xcassets.
     public var symbol: String {
         switch self {
         case .printer: "printer"

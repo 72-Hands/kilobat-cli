@@ -4,24 +4,11 @@ public enum ProfileVPNRequirement: String, Codable, CaseIterable, Sendable {
     case inherit, required, off
 }
 
-/// A profile's Internet kill switch as its picker offers it: the default, off, or the connection it waits for.
-/// Stored as `ProfileVPNRequirement` (`required` for all three kinds) plus the kind, so a profile saved or shared by an
-/// older version reads as it did, and an older version reading a proxy profile holds it to a VPN rather than to nothing.
-public enum KillSwitchRequirement: String, Codable, CaseIterable, Sendable {
-    case inherit, off, vpn, proxy, either
-
-    public init(_ vpn: ProfileVPNRequirement, connection: KillSwitchConnection?) {
-        self = vpn == .required ? Self(rawValue: (connection ?? .vpn).rawValue) ?? .vpn : Self(rawValue: vpn.rawValue) ?? .inherit
-    }
-    public var stored: ProfileVPNRequirement { ProfileVPNRequirement(rawValue: rawValue) ?? .required }
-    /// The connection it waits for; nil for the default and off.
-    public var connection: KillSwitchConnection? { KillSwitchConnection(rawValue: rawValue) }
-}
-
 public struct ProfileOptions: Equatable, Codable, Sendable {
     var mode: NewAppPolicy.Mode?
     var vpn: ProfileVPNRequirement?
-    var connection: KillSwitchConnection?
+    /// Legacy 1.64 choice. Cleared on load, including imported rules.
+    var connection: String?
     var apple: Bool?
     /// What the person wants from this profile, in their own words ("save mobile data; only Codex and Slack matter"),
     /// for an agent or a model deciding about new apps on their behalf.
@@ -31,16 +18,7 @@ public struct ProfileOptions: Equatable, Codable, Sendable {
 }
 
 extension SavedPreferences {
-    public var usesProfileProxy: Bool {
-        profileOptions?.values.contains { $0.vpn == .required && $0.connection?.acceptsProxy == true } == true
-    }
     public var usesProfileVPN: Bool { profileOptions?.values.contains(where: { $0.vpn == .required }) == true }
-
-    /// What profiles set to Use default wait for while the default is on; nil (a VPN) for settings saved before proxy tunnels counted.
-    public var killSwitchDefaultConnection: KillSwitchConnection {
-        get { killSwitchConnection.flatMap(KillSwitchConnection.init(rawValue:)) ?? .vpn }
-        set { killSwitchConnection = newValue == .vpn ? nil : newValue.rawValue }
-    }
 
     public func behaviourSummary(for profile: NetworkProfile) -> String {
         profile.keepsRules ? newAppsMode(for: profile).title : NewAppPolicy.Mode.allow.title
@@ -71,24 +49,7 @@ extension SavedPreferences {
     }
 
     public mutating func setVPNRequirement(_ vpn: ProfileVPNRequirement, for profile: NetworkProfile) {
-        setKillSwitchRequirement(KillSwitchRequirement(vpn, connection: nil), for: profile)
-    }
-
-    /// The profile's kill switch with its kind, as its picker shows it.
-    public func killSwitchRequirement(for profile: NetworkProfile) -> KillSwitchRequirement {
-        KillSwitchRequirement(vpnRequirement(for: profile), connection: profileOptions?[profile.rawValue]?.connection)
-    }
-
-    public mutating func setKillSwitchRequirement(_ requirement: KillSwitchRequirement, for profile: NetworkProfile) {
-        updateOptions(for: profile) {
-            $0.vpn = requirement == .inherit ? nil : requirement.stored
-            $0.connection = requirement.connection.flatMap { $0 == .vpn ? nil : $0 }
-        }
-    }
-
-    /// What the kill switch waits for in `profile` when it is on there: the profile's own kind, else the default's.
-    public func killSwitchConnection(for profile: NetworkProfile) -> KillSwitchConnection {
-        killSwitchRequirement(for: profile).connection ?? killSwitchDefaultConnection
+        updateOptions(for: profile) { $0.vpn = vpn == .inherit ? nil : vpn }
     }
 
     /// Whether the kill switch is on in `profile`: its own choice, or the default.
@@ -117,11 +78,7 @@ extension SavedPreferences {
     /// default for every other profile otherwise. The app's banner, `kilobat settings kill-switch` and MCP all write
     /// here, so what they read back (`KillSwitchState.enabled`) is what they just set.
     public mutating func setKillSwitchInUse(_ on: Bool) {
-        if vpnRequirement(for: profile) == .inherit {
-            killSwitch = on ? true : nil
-        } else {
-            updateOptions(for: profile) { $0.vpn = on ? .required : .off }
-        }
+        if vpnRequirement(for: profile) != .inherit { setVPNRequirement(on ? .required : .off, for: profile) } else { killSwitch = on ? true : nil }
         if !on { killSwitchAllowedUntil = nil }
     }
 

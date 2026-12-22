@@ -27,6 +27,16 @@ struct LidPolicyTests {
         PowerState(batteryPercent: percent, onAC: ac, thermal: thermal, lowPowerMode: false)
     }
 
+    @Test func onlyAnOlderHelperSilentlyDowngradesPowerToTimed() {
+        let power = LidLease(until: .distantFuture, reason: "Power", onlyOnAC: true, whilePluggedIn: true)
+        let timed = LidLease(until: start + LidPolicy.longest, reason: "Power", onlyOnAC: true)
+        #expect(LidHoldStatus(lease: timed).needsUpgrade(for: power))
+        #expect(!LidHoldStatus(lease: power).needsUpgrade(for: power))
+        #expect(!LidHoldStatus(lease: timed).needsUpgrade(for: timed))
+        #expect(!LidHoldStatus().needsUpgrade(for: power))
+        #expect(!LidHoldStatus(lease: timed).needsUpgrade(for: nil))
+    }
+
     @Test func failsafesEndAHold() {
         let lease = LidLease(until: start + 7200, reason: "Claude Code working", batteryFloor: 20)
         #expect(LidPolicy.stop(lease, since: start, power: power(), now: start + 60) == nil)
@@ -57,6 +67,41 @@ struct LidPolicyTests {
         #expect(lease.reason.count == 80 && lease.batteryFloor == 5)
         #expect(LidPolicy.clamp(LidLease(until: start, reason: " ", batteryFloor: 99), since: start).reason == "Kilobat")
         #expect(LidPolicy.clamp(LidLease(until: start, reason: "x", batteryFloor: 99), since: start).batteryFloor == 90)
+    }
+
+    @Test func whilePluggedInLeaseForcesACOnlyRunsIndefinitelyAndDecodesCompatibly() throws {
+        let raw = LidLease(until: .distantFuture, reason: "While plugged in", batteryFloor: 20, onlyOnAC: false, whilePluggedIn: true)
+        #expect(raw.isWhilePluggedIn && raw.summary == String(localized: "While plugged in"))
+        // Helper-side stop enforces AC-only even if the incoming lease omitted onlyOnAC.
+        #expect(LidPolicy.stop(raw, since: start, power: power(100, ac: false), now: start + 60) == "unplugged")
+        #expect(LidPolicy.stop(raw, since: start, power: power(5, ac: true), now: start + 48 * 3600) == nil)
+        #expect(LidPolicy.stop(raw, since: start, power: power(nil, ac: true), now: start + 48 * 3600) == nil)
+        #expect(LidPolicy.stop(raw, since: start, power: power(100, ac: true, thermal: "serious"), now: start + 60) == "running hot")
+        #expect(LidPolicy.stop(raw, since: start, power: power(100, ac: true, thermal: "critical"), now: start + 60) == "running hot")
+        #expect(LidPolicy.stop(raw, since: start, power: power(100, ac: true), now: start + 159, disconnected: start + 100) == nil)
+        #expect(LidPolicy.stop(raw, since: start, power: power(100, ac: true), now: start + 160, disconnected: start + 100) == "Kilobat quit")
+
+        let clamped = LidPolicy.clamp(raw, since: start)
+        #expect(clamped.onlyOnAC && clamped.isWhilePluggedIn && clamped.until == .distantFuture)
+
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+        let encodedPower = try encoder.encode(clamped)
+        let decodedPower = try decoder.decode(LidLease.self, from: encodedPower)
+        #expect(decodedPower == clamped && decodedPower.isWhilePluggedIn && decodedPower.onlyOnAC)
+
+        // Timed leases omit the optional flag; legacy JSON without it and explicit false both stay timed.
+        let timedData = try encoder.encode(LidLease(until: start + 3600, reason: "Build"))
+        let timedObject = try JSONSerialization.jsonObject(with: timedData) as? [String: Any]
+        #expect(timedObject?["whilePluggedIn"] == nil)
+        let legacyJSON = Data(#"{"until":"2027-01-15T12:00:00Z","reason":"Legacy","batteryFloor":20,"onlyOnAC":false}"#.utf8)
+        let legacy = try decoder.decode(LidLease.self, from: legacyJSON)
+        #expect(legacy.whilePluggedIn == nil && !legacy.isWhilePluggedIn)
+        let falseJSON = Data(#"{"until":"2027-01-16T08:00:00Z","reason":"Timed","batteryFloor":20,"onlyOnAC":false,"whilePluggedIn":false}"#.utf8)
+        let decodedFalse = try decoder.decode(LidLease.self, from: falseJSON)
+        #expect(!decodedFalse.isWhilePluggedIn)
+        let clampedFalse = LidPolicy.clamp(decodedFalse, since: start)
+        #expect(clampedFalse.whilePluggedIn == nil && !clampedFalse.onlyOnAC && clampedFalse.until == start + LidPolicy.longest)
     }
 
     @Test func readsSleepDisabledFromPmset() {
@@ -165,6 +210,33 @@ struct LidKeeperTests {
         #expect(now <= start + 8 * 3600 + 600)
     }
 
+    @Test func aFailedReleaseKeepsAskingUntilSleepIsBack() throws {
+        let fake = FakePower(), keeper = keeper(fake)
+        _ = keeper.hold(LidLease(until: start + 3600, reason: "x"), now: start)
+        fake.setWorks = false
+        let failed = keeper.release("no longer needed", now: start + 60)
+        #expect(failed.lease == nil && failed.restoring == true && fake.sleepDisabled == true)
+        #expect(try JSONDecoder().decode(LidHoldStatus.self, from: JSONEncoder().encode(failed)).restoring == true)
+        #expect(keeper.check(now: start + 70).restoring == true)
+        fake.setWorks = true
+        let restored = keeper.check(now: start + 80)
+        #expect(restored.restoring == nil && !keeper.restoring && fake.sleepDisabled == false)
+    }
+
+    @Test func theMarkerShowsAChangedSleepSettingWithoutAReply() {
+        let fake = FakePower(), directory = FileManager.default.temporaryDirectory.appendingPathComponent("kilobat-lid-" + UUID().uuidString)
+        #expect(!LidPolicy.sleepChanged(in: directory))
+        let keeper = keeper(fake, directory: directory)
+        _ = keeper.hold(LidLease(until: start + 3600, reason: "x"), now: start)
+        #expect(LidPolicy.sleepChanged(in: directory))
+        fake.setWorks = false
+        keeper.release("no longer needed", now: start + 60)
+        #expect(LidPolicy.sleepChanged(in: directory))
+        fake.setWorks = true
+        keeper.check(now: start + 70)
+        #expect(!LidPolicy.sleepChanged(in: directory))
+    }
+
     @Test func aRestartPutsSleepBack() {
         let fake = FakePower(), directory = FileManager.default.temporaryDirectory.appendingPathComponent("kilobat-lid-" + UUID().uuidString)
         _ = keeper(fake, directory: directory).hold(LidLease(until: start + 3600, reason: "x"), now: start)
@@ -183,6 +255,70 @@ struct LidKeeperTests {
         let sets = fake.sets.count
         keeper(fake, directory: directory).start(now: start + 180)
         #expect(fake.sets.count == sets)
+    }
+
+    @Test func whilePluggedInHoldsPastEightHoursAndClearsCleanlyOnUnplugHeatAndQuit() {
+        let fake = FakePower(), directory = FileManager.default.temporaryDirectory.appendingPathComponent("kilobat-lid-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        fake.power = PowerState(batteryPercent: 100, onAC: true, thermal: "nominal", lowPowerMode: false)
+        let keeper = keeper(fake, directory: directory)
+        // Deliberately pass onlyOnAC: false to verify helper-side enforcement.
+        let powerLease = LidLease(until: .distantFuture, reason: "While plugged in", batteryFloor: 20, onlyOnAC: false, whilePluggedIn: true)
+        var now = start
+        while now < start + 24 * 3600 {
+            let status = keeper.hold(powerLease, now: now)
+            #expect(status.lease?.isWhilePluggedIn == true && status.lease?.onlyOnAC == true)
+            now += 1800
+            #expect(keeper.check(now: now).lease != nil && fake.sleepDisabled == true)
+        }
+
+        // Unplugging ends the hold and leaves nothing stale on repeated renewals while on battery.
+        fake.power = PowerState(batteryPercent: 100, onAC: false, thermal: "nominal", lowPowerMode: false)
+        #expect(keeper.check(now: now + 10).released?.reason == "unplugged")
+        #expect(keeper.lease == nil && keeper.since == nil && fake.sleepDisabled == false && keeper.marker == nil)
+        let deniedUnplugged = keeper.hold(powerLease, now: now + 30)
+        #expect(deniedUnplugged.lease == nil && deniedUnplugged.released?.reason == "unplugged" && fake.sleepDisabled == false && keeper.marker == nil)
+
+        // Plugging back in acquires a fresh hold; overheating clears it and stays clear until cool.
+        fake.power = PowerState(batteryPercent: 95, onAC: true, thermal: "nominal", lowPowerMode: false)
+        #expect(keeper.hold(powerLease, now: now + 60).lease?.isWhilePluggedIn == true && fake.sleepDisabled == true)
+        fake.power = PowerState(batteryPercent: 95, onAC: true, thermal: "serious", lowPowerMode: false)
+        let deniedHot = keeper.hold(powerLease, now: now + 80)
+        #expect(deniedHot.lease == nil && deniedHot.released?.reason == "running hot" && keeper.since == nil && fake.sleepDisabled == false && keeper.marker == nil)
+        #expect(keeper.hold(powerLease, now: now + 100).lease == nil && fake.sleepDisabled == false)
+
+        // Cooling down resumes; reconnect within grace survives, quit past grace restores sleep.
+        fake.power = PowerState(batteryPercent: 95, onAC: true, thermal: "fair", lowPowerMode: false)
+        #expect(keeper.hold(powerLease, now: now + 120).lease?.isWhilePluggedIn == true && fake.sleepDisabled == true)
+        keeper.disconnect(now: now + 130)
+        #expect(keeper.check(now: now + 180).lease != nil)
+        #expect(keeper.hold(powerLease, now: now + 185).lease != nil)
+        keeper.disconnect(now: now + 200)
+        #expect(keeper.check(now: now + 260).released?.reason == "Kilobat quit" && fake.sleepDisabled == false && keeper.marker == nil)
+
+        // Crash recovery restores SleepDisabled for a plugged-in hold too.
+        #expect(keeper.hold(powerLease, now: now + 300).lease != nil && fake.sleepDisabled == true)
+        let restarted = self.keeper(fake, directory: directory)
+        restarted.start(now: now + 320)
+        #expect(restarted.lease == nil && restarted.marker == nil && fake.sleepDisabled == false)
+    }
+
+    @Test func transitioningFromLongPowerHoldToTimedHoldResetsTimedWindow() {
+        let fake = FakePower()
+        fake.power = PowerState(batteryPercent: 90, onAC: true, thermal: "nominal", lowPowerMode: false)
+        let keeper = keeper(fake)
+        let powerLease = LidLease(until: .distantFuture, reason: "While plugged in", onlyOnAC: true, whilePluggedIn: true)
+        #expect(keeper.hold(powerLease, now: start).lease?.isWhilePluggedIn == true)
+        #expect(keeper.check(now: start + 10 * 3600).lease != nil)
+
+        // After 10 hours on power, unplugging into a timed battery hold does not fail immediately on the old power start.
+        fake.power = PowerState(batteryPercent: 90, onAC: false, thermal: "nominal", lowPowerMode: false)
+        let timed = LidLease(until: start + 12 * 3600, reason: "Claude Code working", batteryFloor: 20, onlyOnAC: false)
+        let switched = keeper.hold(timed, now: start + 10 * 3600)
+        #expect(switched.lease?.isWhilePluggedIn == false && switched.lease?.until == start + 12 * 3600 && switched.since == start + 10 * 3600)
+        #expect(fake.sleepDisabled == true)
+        // The timed hold still ends at its deadline.
+        #expect(keeper.check(now: start + 12 * 3600).released?.reason == "time limit reached" && fake.sleepDisabled == false)
     }
 }
 

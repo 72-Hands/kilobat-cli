@@ -7,11 +7,16 @@ public struct LidLease: Codable, Equatable, Sendable {
     /// On battery, the hold ends at this percentage.
     public var batteryFloor: Int
     public var onlyOnAC: Bool
-    public init(until: Date, reason: String, batteryFloor: Int = 20, onlyOnAC: Bool = false) {
+    /// Optional for wire compatibility with older helpers; when true, the hold runs indefinitely while on AC.
+    public var whilePluggedIn: Bool?
+    public init(until: Date, reason: String, batteryFloor: Int = 20, onlyOnAC: Bool = false, whilePluggedIn: Bool? = nil) {
         self.until = until; self.reason = reason; self.batteryFloor = batteryFloor; self.onlyOnAC = onlyOnAC
+        self.whilePluggedIn = whilePluggedIn == true ? true : nil
     }
-    /// "until 18:30 or 20% battery".
+    public var isWhilePluggedIn: Bool { whilePluggedIn == true }
+    /// "While plugged in", or "until 18:30 or 20% battery".
     public var summary: String {
+        if isWhilePluggedIn { return String(localized: "While plugged in") }
         let time = until.formatted(date: .omitted, time: .shortened)
         return onlyOnAC ? String(localized: "until \(time) · on power only") : String(localized: "until \(time) or \(batteryFloor)% battery", comment: "Lid-closed awake hold: it ends at this time or at this battery level, whichever comes first")
     }
@@ -29,7 +34,16 @@ public struct LidHoldStatus: Codable, Equatable, Sendable {
     public var lease: LidLease?
     public var since: Date?
     public var released: LidRelease?
-    public init(lease: LidLease? = nil, since: Date? = nil, released: LidRelease? = nil) { self.lease = lease; self.since = since; self.released = released }
+    /// True while macOS hasn’t taken the original sleep setting back. Older helpers leave it out.
+    public var restoring: Bool?
+
+    public func needsUpgrade(for request: LidLease?) -> Bool {
+        request?.isWhilePluggedIn == true && lease?.isWhilePluggedIn == false
+    }
+
+    public init(lease: LidLease? = nil, since: Date? = nil, released: LidRelease? = nil, restoring: Bool? = nil) {
+        self.lease = lease; self.since = since; self.released = released; self.restoring = restoring
+    }
 }
 
 /// Places the lid holds SessionStore asks for: in the app, the power helper's client. Nil lifts the hold.
@@ -56,7 +70,15 @@ public struct LidHoldStatus: Codable, Equatable, Sendable {
 public enum LidPolicy {
     /// The helper's launchd label and Mach service; its plist is this plus .plist.
     public static let label = "co.seifi.kilobat.power"
-    /// However long a hold asks for, the Mac sleeps after 8 hours of holding.
+    /// Where the helper keeps its state. Only root writes here; the app may read it.
+    public static let directory = URL(fileURLWithPath: "/Library/Application Support/" + label)
+    static let markerName = "marker.json"
+    /// Whether the helper still has a sleep setting to put back. Its marker says so even when the helper doesn’t
+    /// answer, or is too old to report `restoring`.
+    public static func sleepChanged(in directory: URL = LidPolicy.directory) -> Bool {
+        FileManager.default.fileExists(atPath: directory.appendingPathComponent(markerName).path)
+    }
+    /// Timed holds can last up to eight hours.
     public static let longest: TimeInterval = 8 * 3600
     /// The app may restart or reconnect within this; after it, its hold ends.
     public static let grace: TimeInterval = 60
@@ -68,16 +90,21 @@ public enum LidPolicy {
     public static func stop(_ lease: LidLease, since: Date, power: PowerState, now: Date, disconnected: Date? = nil) -> String? {
         if let disconnected, now.timeIntervalSince(disconnected) >= grace { return "Kilobat quit" }
         if PowerState.heat(power.thermal) >= PowerState.heat("serious") { return "running hot" }
-        if lease.onlyOnAC && !power.onAC { return "unplugged" }
+        if (lease.onlyOnAC || lease.isWhilePluggedIn) && !power.onAC { return "unplugged" }
         if !power.onAC, let percent = power.batteryPercent, percent <= lease.batteryFloor { return "battery at \(percent)%" }
-        if now >= min(lease.until, since + longest) { return "time limit reached" }
+        if !lease.isWhilePluggedIn, now >= min(lease.until, since + longest) { return "time limit reached" }
         return nil
     }
 
-    /// A request as the helper takes it: a short reason, a floor in range, and no later than 8 hours after holding began.
+    /// A request as the helper takes it: a short reason, a floor in range, AC-only for plugged-in holds, and no later than 8 hours for timed holds.
     public static func clamp(_ lease: LidLease, since: Date) -> LidLease {
         var lease = lease
-        lease.until = min(lease.until, since + longest)
+        if lease.isWhilePluggedIn {
+            lease.onlyOnAC = true
+        } else {
+            lease.whilePluggedIn = nil
+            lease.until = min(lease.until, since + longest)
+        }
         lease.reason = String(lease.reason.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
         if lease.reason.isEmpty { lease.reason = "Kilobat" }
         lease.batteryFloor = min(floors.upperBound, max(floors.lowerBound, lease.batteryFloor))
@@ -116,7 +143,7 @@ public final class LidKeeper: @unchecked Sendable {
     public private(set) var disconnected: Date?
     private let system: System
     private let directory: URL
-    private var markerURL: URL { directory.appendingPathComponent("marker.json") }
+    private var markerURL: URL { directory.appendingPathComponent(LidPolicy.markerName) }
     private var releasedURL: URL { directory.appendingPathComponent("released.json") }
 
     public init(directory: URL, system: System) {
@@ -124,7 +151,9 @@ public final class LidKeeper: @unchecked Sendable {
         released = (try? Data(contentsOf: releasedURL)).flatMap { try? JSONDecoder().decode(LidRelease.self, from: $0) }
     }
 
-    public var status: LidHoldStatus { LidHoldStatus(lease: lease, since: since, released: released) }
+    public var status: LidHoldStatus { LidHoldStatus(lease: lease, since: since, released: released, restoring: restoring ? true : nil) }
+    /// No hold is live, but the setting it changed isn’t back yet.
+    public var restoring: Bool { lease == nil && FileManager.default.fileExists(atPath: markerURL.path) }
     var marker: Marker? { (try? Data(contentsOf: markerURL)).flatMap { try? JSONDecoder().decode(Marker.self, from: $0) } }
 
     /// At launch no lease is live, so a marker means the helper stopped while holding: put SleepDisabled back.
@@ -141,7 +170,9 @@ public final class LidKeeper: @unchecked Sendable {
             }
         }
         disconnected = nil
-        let start = since ?? now, lease = LidPolicy.clamp(request, since: start)
+        let resetTimedWindow = self.lease?.isWhilePluggedIn == true && !request.isWhilePluggedIn
+        let start = resetTimedWindow ? now : (since ?? now)
+        let lease = LidPolicy.clamp(request, since: start)
         // A hold that would end at once never starts.
         if let reason = LidPolicy.stop(lease, since: start, power: system.power(), now: now) {
             return self.lease == nil ? record(reason, now: now) : release(reason, now: now)
@@ -157,6 +188,8 @@ public final class LidKeeper: @unchecked Sendable {
                 try? FileManager.default.removeItem(at: markerURL)
                 return record("macOS refused", now: now)
             }
+            since = now
+        } else if resetTimedWindow {
             since = now
         }
         self.lease = lease
@@ -193,7 +226,7 @@ public final class LidKeeper: @unchecked Sendable {
     }
 
     private func restore(_ marker: Marker, reason: String, now: Date) {
-        // If putting it back fails, the marker stays and the next launch tries again.
+        // If putting it back fails, the marker stays, and the next check or launch tries again.
         if marker.previous || system.setSleepDisabled(false) { try? FileManager.default.removeItem(at: markerURL) }
         _ = record(reason, now: now)
     }

@@ -70,6 +70,172 @@ import Testing
         #expect(filter.decide(updated).verdict == .block)
     }
 
+    /// Work on a phone hotspot, with the rules "Decide for me" saved for a build tool that runs ssh over a cable.
+    private func workPolicy(_ change: (inout SavedPreferences) -> Void = { _ in }, budgetReached: Bool = false,
+                            killSwitch: KillSwitchPolicy = KillSwitchPolicy()) -> FilterPolicy {
+        var p = SavedPreferences()
+        p.profile = .work
+        p.defaultAllow = true
+        p.rules["Work"] = ["com.example.Builder": false]
+        p.saveAppRule("owner:com.example.Builder", allowed: false, profile: "Work", automatic: true)
+        change(&p)
+        return FilterPolicy(FilterController.policy(p, budgetReached: budgetReached, killSwitch: killSwitch))
+    }
+
+    private func ssh(to address: String?, host: String? = nil, port: String = "22", owner: String? = "owner:com.example.Builder") -> FilterPolicy.Flow {
+        var flow = FilterPolicy.Flow(app: "com.apple.ssh", process: "ssh", host: host, address: address, port: port, transport: "tcp")
+        flow.ownerRule = owner
+        return flow
+    }
+
+    @Test(arguments: ["fe80::1c2b:3d4e%en6", "fe80::1", "febf::1", "169.254.192.157", "169.254.1.2%en6", "::ffff:169.254.1.2"])
+    func anInheritedBlockLeavesACabledDeviceReachable(address: String) {
+        let flow = ssh(to: address, host: "build-mac.local")
+        let work = workPolicy()
+        #expect(work.decide(flow, appleSigned: { true }).verdict == .allow)
+        #expect(work.closes(flow, appleSigned: { true }) == nil)
+        #expect(work.trace(flow, appleSigned: { true }).decision.verdict == .allow)
+        #expect(workPolicy { $0.profile = .unrestricted }.decide(flow, appleSigned: { true }).verdict == .allow)
+    }
+
+    @Test(arguments: ["140.82.121.4", "2606:4700::1111", "172.20.10.1", "192.168.1.20", "10.0.0.5", "100.64.1.1", "fd12::1", "fec0::1",
+                      "127.0.0.1", "::1", "224.0.0.251", "ff02::fb", "169.253.1.1", "169.254.1", "169.254.300.1", "169.254.1.1.1", "169.254.+1.1", nil] as [String?])
+    func anInheritedBlockStillHoldsBeyondTheLink(address: String?) {
+        let flow = ssh(to: address, host: "build-mac.local")
+        let blocked = FilterPolicy.Reason.inheritedRule("owner:com.example.Builder", false)
+        let work = workPolicy()
+        #expect(work.decide(flow, appleSigned: { true }).reason == blocked)
+        #expect(work.closes(flow, appleSigned: { true }) == blocked)
+        #expect(workPolicy { $0.profile = .unrestricted }.decide(flow, appleSigned: { true }).verdict == .allow)
+    }
+
+    @Test func automaticGroupSavePreservesTimedOwnerDeny() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = TrafficStore(directory: folder, startMonitoring: false)
+        store.preferences.profile = .work
+        store.preferences.defaultAllow = true
+        store.preferences.setNewAppsMode(.allow, for: .work)
+        let key = "owner:com.example.Builder"
+        let cable = ssh(to: "fe80::1%en6")
+        let now = Date()
+        store.preferences.temporaryRules = ["Work|" + key: TemporaryRule(allowed: false, expires: now.addingTimeInterval(60))]
+        let group = ApprovalGroup(id: key, title: "Builder", summary: nil, breaks: nil, verdict: nil, feature: nil,
+                                  apple: false, bundlePath: nil, ownerBundleID: "com.example.Builder", members: [])
+        FilterController().decide(group, allowed: false, duration: .forever, store: store, automatic: true)
+        let work = FilterPolicy(FilterController.policy(store.preferences, budgetReached: false))
+        #expect(work.decide(cable, now: now, appleSigned: { true }).verdict == .block)
+        #expect(work.closes(cable, now: now, appleSigned: { true }) != nil)
+        let later = now.addingTimeInterval(61)
+        #expect(work.decide(cable, now: later, appleSigned: { false }).reason == .inheritedRule(key, false))
+        #expect(work.decide(cable, now: later, appleSigned: { true }).verdict == .allow)
+    }
+
+    @Test func manualAndLegacyBlocksStayInForce() throws {
+        let key = "owner:com.example.Builder"
+        let cable = ssh(to: "169.254.1.2")
+        let blocked = FilterPolicy.Reason.inheritedRule(key, false)
+        func policy(_ p: SavedPreferences) -> FilterPolicy {
+            FilterPolicy(FilterController.policy(p, budgetReached: false))
+        }
+        var p = SavedPreferences()
+        p.profile = .work
+        p.defaultAllow = true
+        p.rules["Work"] = [key: false]
+        #expect(policy(p).decide(cable, appleSigned: { true }).reason == blocked)
+        p.saveAppRule(key, allowed: false, profile: "Work", automatic: true)
+        #expect(policy(p).decide(cable, appleSigned: { true }).reason == blocked)
+        p.rules["Work"]?[key] = nil
+        p.saveAppRule(key, allowed: false, profile: "Work", automatic: true)
+        p = try JSONDecoder().decode(SavedPreferences.self, from: JSONEncoder().encode(p))
+        #expect(policy(p).decide(cable, appleSigned: { true }).verdict == .allow)
+        p.saveAppRule(key, allowed: false, profile: "Work")
+        #expect(policy(p).closes(cable, appleSigned: { true }) == blocked)
+        #expect(policy(p).decide(cable, appleSigned: { true }).reason == blocked)
+    }
+
+    @Test func importingMatchingRulesKeepsLocalProvenanceOnly() throws {
+        let key = "owner:com.example.Builder"
+        var local = SavedPreferences()
+        local.saveAppRule(key, allowed: false, profile: "Work", automatic: true)
+        var source = local
+        source.rules["Work"]?["com.example.New"] = true
+        let backup = try RuleBackup.parse(RuleBackup(source).data())
+        let merged = RuleImportPlan(backup, into: local, mode: .merge).result
+        #expect(merged.rules["Work"]?["com.example.New"] == true)
+        #expect(merged.automaticOwnerBlocks?["Work"]?.contains(key) == true)
+        let fresh = RuleImportPlan(backup, into: SavedPreferences(), mode: .merge).result
+        #expect(fresh.rules["Work"]?[key] == false)
+        #expect(fresh.automaticOwnerBlocks == nil)
+    }
+
+    @Test func replacingRulesTurnsAnAutomaticBlockIntoThePersonsOwn() throws {
+        let key = "owner:com.example.Builder"
+        var local = SavedPreferences()
+        local.profile = .work
+        local.defaultAllow = true
+        local.saveAppRule(key, allowed: false, profile: "Work", automatic: true)
+        var source = local
+        source.saveAppRule(key, allowed: false, profile: "Work")
+        let file = try RuleBackup.parse(RuleBackup(source).data())
+        let plan = RuleImportPlan(file, into: local, mode: .replace), replaced = plan.result
+        #expect(plan.changed == 1 && plan.lines.count == 1)
+        #expect(RuleImportPlan(file, into: replaced, mode: .replace).isEmpty)
+        #expect(replaced.rules["Work"]?[key] == false && replaced.automaticOwnerBlocks == nil)
+        #expect(FilterPolicy(FilterController.policy(replaced, budgetReached: false)).decide(ssh(to: "169.254.1.2"), appleSigned: { true }).reason == .inheritedRule(key, false))
+    }
+
+    @Test func unrelatedLocalTrafficKeepsTheOwnerBlock() {
+        let work = workPolicy()
+        var other = ssh(to: "169.254.1.2")
+        other.app = "com.example.Helper"
+        var inbound = ssh(to: "fe80::1")
+        inbound.direction = "incoming"
+        var datagram = ssh(to: "fe80::1")
+        datagram.transport = "udp"
+        for flow in [other, inbound, datagram, ssh(to: "169.254.1.2", port: "53")] {
+            #expect(work.decide(flow, appleSigned: { true }).reason == .inheritedRule("owner:com.example.Builder", false))
+        }
+    }
+
+    @Test func everyOtherBlockStillCoversACabledDevice() {
+        let cable = ssh(to: "fe80::1%en6")
+        var app = FilterPolicy.Flow(app: "com.example.Builder", process: "Builder", host: nil, address: "fe80::1%en6", port: "22")
+        app.ownerRule = "owner:com.example.Builder"
+        #expect(workPolicy().decide(app, appleSigned: { true }).verdict == .block)
+        #expect(workPolicy { $0.rules["Work"]?["com.example.Builder"] = nil }.decide(app, appleSigned: { true }).reason == .inheritedRule("owner:com.example.Builder", false))
+
+        #expect(workPolicy { $0.rules["Work"]?["com.apple.ssh"] = false }.decide(cable, appleSigned: { true }).reason == .appRule(false))
+        #expect(workPolicy { $0.rules["Work"]?["process:ssh"] = false }.decide(cable, appleSigned: { true }).reason == .appRule(false))
+        #expect(workPolicy { $0.defaultAllow = false }.decide(cable, appleSigned: { true }).reason == .newAppDefault(false))
+        #expect(workPolicy(budgetReached: true).decide(cable, appleSigned: { true }).reason == .budget)
+
+        var agent = cable
+        agent.agentRule = "agent:claude"
+        #expect(workPolicy { $0.rules["Work"]?["agent:claude"] = false }.decide(agent, appleSigned: { true }).reason == .inheritedRule("agent:claude", false))
+
+        let rule = ConnectionRule(app: "com.apple.ssh", host: "build-mac.local", allowed: false, profile: "Work")
+        let named = ssh(to: "fe80::1%en6", host: "build-mac.local")
+        #expect(workPolicy { $0.connectionRules = [rule] }.decide(named, appleSigned: { true }).reason == .connectionRule(rule))
+        #expect(workPolicy { $0.blockedHosts = ["build-mac.local"] }.decide(named, appleSigned: { true }).reason == .blocklist("build-mac.local"))
+
+        var restricted = workPolicy()
+        restricted.restrictedKeys = ["owner:com.example.Builder"]
+        #expect(restricted.decide(cable, appleSigned: { true }).reason == .networkRestriction("owner:com.example.Builder"))
+        var teams = workPolicy()
+        teams.teamsBlockedApps = ["com.apple.ssh"]
+        #expect(teams.decide(cable, appleSigned: { true }).verdict == .block)
+    }
+
+    @Test func theKillSwitchKeepsItsOwnLocalNetworkChoice() {
+        let cable = ssh(to: "fe80::1%en6")
+        let strict = KillSwitchPolicy(armed: true, vpnDown: true, allowLAN: false)
+        #expect(workPolicy(killSwitch: strict).decide(cable, appleSigned: { true }).reason == .killSwitch)
+        let lan = KillSwitchPolicy(armed: true, vpnDown: true, allowLAN: true)
+        #expect(workPolicy(killSwitch: lan).decide(cable, appleSigned: { true }).verdict == .allow)
+        #expect(workPolicy(killSwitch: lan).decide(ssh(to: "140.82.121.4")).reason == .killSwitch)
+    }
+
     @Test func lostOrUnidentifiedHotspotRevokesAccessEvenInUnrestricted() {
         var config: [String: Any] = ["enabled": true, "profile": "Unrestricted", "unrestricted": true, "activeNetwork": "phone",
                                     "allowedRuleNetworks": ["com.example.Tool": ["phone"]]]

@@ -102,7 +102,7 @@ struct SiriAnswersTests {
         let busy = [BusyApp(name: "Dropbox", download: 2_000, upload: 4_200_000), BusyApp(name: "Safari", download: 30_000, upload: 1_000)]
         let (answer, cause) = diagnose(input(snapshot(internet: [180, 190], loss: 0), busy: busy))
         #expect(cause == .busyApp)
-        #expect(answer.sentence == localizedNumber("Dropbox is uploading at 4.2 MB/s, which is filling your line. Pause it, and everything else should speed up."))
+        #expect(answer.sentence == "Dropbox is uploading at 4.2 MB/s, which is filling your line. Pause it, and everything else should speed up.")
         // On a healthy line it's said more gently.
         #expect(diagnose(input(snapshot(), busy: busy)).answer.sentence.hasPrefix("Your connection is healthy, but Dropbox is uploading"))
     }
@@ -220,7 +220,7 @@ struct SiriAnswersTests {
         let apps = [BusyApp(name: "Steam", download: 8_400_000, upload: 20_000), BusyApp(name: "Dropbox", download: 0, upload: 1_200_000),
                     BusyApp(name: "Safari", download: 300_000, upload: 1_000), BusyApp(name: "Mail", download: 100, upload: 0)]
         let answer = SiriAnswers.usageNow(apps, download: 8_800_000, upload: 1_300_000)
-        #expect(answer.sentence == localizedNumber("Steam is using the most right now, downloading at 8.4 MB/s. Then Dropbox at 1.2 MB/s and Safari at 301 KB/s."))
+        #expect(answer.sentence == "Steam is using the most right now, downloading at 8.4 MB/s. Then Dropbox at 1.2 MB/s and Safari at 301 KB/s.")
         #expect(answer.facts.count == 4)
         #expect(SiriAnswers.usageNow([], download: 9_000, upload: 3_000).sentence == "Nothing much right now: all your apps together use 12 KB/s.")
     }
@@ -228,7 +228,7 @@ struct SiriAnswersTests {
     @Test func dataUsedTodayWithTheBudget() {
         let answer = SiriAnswers.dataUsed(received: 2_900_000_000, sent: 310_000_000, topApps: ["Steam", "Safari", "Mail"],
                                           budget: .init(used: 4_100_000_000, limitGB: 5, cycle: BudgetCycle(period: .monthly)), now: now, calendar: Self.calendar)
-        #expect(answer.sentence == localizedNumber("You’ve used 3.21 GB today: 2.9 GB down and 310 MB up, mostly Steam and Safari. This network’s budget: 4.1 of 5 GB used this month."))
+        #expect(answer.sentence == "You’ve used 3.21 GB today: 2.9 GB down and 310 MB up, mostly Steam and Safari. This network’s budget: 4.1 of 5 GB used this month.")
         #expect(answer.tone == .caution)
         #expect(SiriAnswers.dataUsed(received: 1_000_000, sent: 0, topApps: [], budget: nil).facts.count == 3)
     }

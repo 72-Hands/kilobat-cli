@@ -33,8 +33,10 @@ public struct PowerState: Codable, Equatable, Sendable {
 
 /// Keeps macOS from idle-sleeping while it exists. Closing the lid still sleeps the Mac; only the power helper (LidKeeper) can stop that.
 public final class SleepAssertion: @unchecked Sendable {
+    let reason: String
     private var ids: [IOPMAssertionID] = []
     public init?(reason: String, display: Bool = false) {
+        self.reason = reason
         for type in ["PreventUserIdleSystemSleep"] + (display ? ["PreventUserIdleDisplaySleep"] : []) {
             var id = IOPMAssertionID(0)
             if IOPMAssertionCreateWithName(type as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), reason as CFString, &id) == kIOReturnSuccess { ids.append(id) }

@@ -591,7 +591,7 @@ public final class TrafficStore {
         let profile = (profile ?? preferences.profile).rawValue
         var next = preferences
         next.temporaryRules?.removeValue(forKey: profile + "|" + id)
-        next.rules[profile, default: [:]][id] = allowed
+        next.saveAppRule(id, allowed: allowed, profile: profile)
         preferences = next
     }
     public func setTemporary(_ id: String, allowed: Bool, minutes: Int = 15, in profile: NetworkProfile? = nil) {

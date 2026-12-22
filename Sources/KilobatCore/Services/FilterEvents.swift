@@ -588,17 +588,14 @@ public struct OpenFlowSweepTrigger {
     private var configuration: NSDictionary?
     private var lastSweep = Date.distantPast
     private var killSwitchBlocked = false
-    private var ipv6OutsideProxy = false
     private var previousProfile = ""
     private var previousRestrictions: Set<String> = []
     public init() {}
 
     public mutating func due(configuration: [String: Any], policy: FilterPolicy, tunnelUp: (String) -> Bool, now: Date = Date()) -> Bool {
         let blocked = policy.killSwitch.blocks(now: now, tunnelUp: tunnelUp)
-        // IPv4 can remain on the same TUN while IPv6 switches to a physical interface.
-        let outside = policy.killSwitch.ipv6OutsideProxy(now: now, tunnelUp: tunnelUp)
-        defer { ipv6OutsideProxy = outside; killSwitchBlocked = blocked; previousProfile = policy.profile; previousRestrictions = policy.restrictedKeys }
-        var due = (outside && !ipv6OutsideProxy) || (blocked && !killSwitchBlocked) || policy.profile != previousProfile || policy.restrictedKeys != previousRestrictions
+        defer { killSwitchBlocked = blocked; previousProfile = policy.profile; previousRestrictions = policy.restrictedKeys }
+        var due = (blocked && !killSwitchBlocked) || policy.profile != previousProfile || policy.restrictedKeys != previousRestrictions
         if self.configuration?.isEqual(to: configuration) != true {
             self.configuration = NSDictionary(dictionary: configuration, copyItems: true)
             due = true

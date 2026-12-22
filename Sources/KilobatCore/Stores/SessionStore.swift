@@ -167,7 +167,7 @@ public enum AgentCatalog {
     public var lid: (any LidHolding)? { didSet { lid?.request(lidRequest) } }
     public var notify: Bool { didSet { defaults.set(notify, forKey: "awake.notify") } }
     public var quietMinutes: Int { didSet { defaults.set(quietMinutes, forKey: "awake.quietMinutes") } }
-    /// One screen choice for everything the app holds awake: timers, downloads, agents, the app in front and plugged in.
+    /// The default screen choice, or the manual choice when individual preferences are enabled.
     public var keepDisplayOn: Bool {
         didSet {
             defaults.set(keepDisplayOn, forKey: "awake.display")
@@ -179,6 +179,55 @@ public enum AgentCatalog {
     }
     /// An ntfy topic or any webhook that receives a summary when a session ends.
     public var webhook: String { didSet { defaults.set(webhook, forKey: "awake.webhook") } }
+    public var automation: AwakeAutomation {
+        didSet {
+            guard automation != oldValue else { return }
+            defaults.set(try? JSONEncoder().encode(automation), forKey: "awake.automation")
+            if automation.reminder && !oldValue.reminder { requestAlertsIfNeeded() }
+            refreshAutomation(now: Date(), power: readPower())
+            updateAssertion()
+        }
+    }
+    public private(set) var activeAutomations: [AwakeRule] = []
+    public private(set) var pausedAutomations: Set<AwakeRule> = []
+    public private(set) var batteryPaused = false
+    @ObservationIgnored private var inputs = AwakeInputs()
+    @ObservationIgnored private var reminded: Date?
+    public var onTimerWarning: ((UUID, Date) -> Void)?
+
+    public func pauseAutomation(_ rule: AwakeRule) {
+        guard activeAutomations.contains(rule) else { return }
+        pausedAutomations.insert(rule)
+        activeAutomations.removeAll { $0 == rule }
+        updateAssertion()
+    }
+
+    public func resumeAutomation(_ rule: AwakeRule) {
+        pausedAutomations.remove(rule)
+        refreshAutomation(now: Date(), power: readPower())
+        updateAssertion()
+    }
+
+    private func refreshAutomation(now: Date, power: PowerState) {
+        let low = automation.floor > 0 && !power.onAC && (power.batteryPercent ?? 101) <= automation.floor
+        if batteryPaused != low {
+            batteryPaused = low
+            updateFrontmost(now: now, power: power)
+        }
+        let matches = automation.matches(inputs, at: now)
+        let remaining = pausedAutomations.intersection(matches)
+        if remaining != pausedAutomations { pausedAutomations = remaining }
+        let active = low ? [] : matches.filter { !remaining.contains($0) }
+        if active != activeAutomations { activeAutomations = active }
+    }
+
+    public func extendTimer(id: UUID, deadline: Date, now: Date = Date()) {
+        guard awake?.id == id, case .timer(let until) = mode, until == deadline, until > now else { return }
+        mode = .timer(until: until + 900)
+        awake?.title = mode?.title ?? ""
+        updateAssertion(now: now)
+    }
+
     public var onEnd: ((WorkSession) -> Void)?
     /// The lid hold wanted right now, nil when the Mac may sleep with the lid closed.
     public private(set) var lidRequest: LidLease?
@@ -189,14 +238,16 @@ public enum AgentCatalog {
     /// How the last condition ended: "Keynote quit", "Battery at 18%".
     public private(set) var frontmostEnded: String?
 
-    /// Off by default: plugging in the power adapter starts an indefinite awake session, and unplugging ends it.
+    /// Off by default: plugging in the power adapter starts an indefinite awake session (including with the lid closed on AC), and unplugging ends it.
     /// Only a session it started: one the person started, a transfer, a frontmost condition or an agent run is left alone.
     public var awakeOnPower: Bool {
         didSet {
             defaults.set(awakeOnPower, forKey: "awake.power")
             guard awakeOnPower != oldValue else { return }
             // Once watching, the watcher stays: a plug-in while the setting is off still clears an earlier Turn Off.
-            if awakeOnPower { watchPower() } else if awakeByPower { finish(reason: "Turned off", now: Date()) }
+            if awakeOnPower { watchPower() }
+            else if awakeByPower { finish(reason: "Turned off", now: Date()) }
+            else { updateAssertion() }
         }
     }
     /// The awake session was started by plugging in, not by the person, so unplugging ends it.
@@ -220,9 +271,10 @@ public enum AgentCatalog {
     /// Off in tests, which report activations and power changes themselves.
     var observesWorkspace = true
     /// Whether the shared assertion keeps the screen on too.
-    private(set) var displayHeld = false
+    public private(set) var displayHeld = false
     private let defaults: UserDefaults
     private let directory: URL?
+    var assertionReason: String? { assertion?.reason }
     private var assertion: SleepAssertion?
     /// The frontmost condition's own assertion, so focus changes never touch the one sessions and agents share.
     private var frontmostAssertion: SleepAssertion?
@@ -243,8 +295,10 @@ public enum AgentCatalog {
     /// Each hooked run's children still at work, and when runs that reported done last had any.
     private var busyTasks: [String: Int] = [:]
     private var finishing: [String: Date] = [:]
-    /// When the current stretch of wanting a lid hold began; the time limit counts from here.
+    /// When the current timed stretch of wanting a lid hold began; the time limit counts from here.
     private var lidSince: Date?
+    /// Latest timed lid lease under `allowLidClosed`, kept separate from the AC-only power hold.
+    private var timedLidRequest: LidLease?
     /// When each run began waiting for the person.
     private var waitingSince: [String: Date] = [:]
     /// Lid holds the CLI and the MCP server asked for, by their process.
@@ -253,6 +307,7 @@ public enum AgentCatalog {
     /// `directory` nil keeps history in memory only, for the CLI.
     public init(directory: URL? = nil, defaults: UserDefaults = .standard, bootTime: Double = KillSwitchState.bootTime()) {
         self.directory = directory; self.defaults = defaults
+        automation = defaults.data(forKey: "awake.automation").flatMap { try? JSONDecoder().decode(AwakeAutomation.self, from: $0) } ?? AwakeAutomation()
         keepAwakeForAgents = defaults.object(forKey: "awake.agents") as? Bool ?? true
         keepAwakeWhileWaiting = defaults.bool(forKey: "awake.waiting")
         allowLidClosed = defaults.bool(forKey: "awake.lidClosed")
@@ -299,6 +354,7 @@ public enum AgentCatalog {
     }
     public var holdingForAgents: Bool { !awakeAgents.isEmpty }
     /// "While plugged in" is enabled, on AC power, and not paused for this plug-in (whether leading or stacked under a manual hold).
+    public var powerDisplay: Bool { automation.separateScreen ? automation.automaticScreen : keepDisplayOn }
     public var holdingForPower: Bool { awakeOnPower && onAC == true && !powerSuppressed }
     /// "While plugged in" is enabled and on AC power, but turned off until the next unplug.
     public var powerPaused: Bool { awakeOnPower && onAC == true && powerSuppressed }
@@ -306,13 +362,21 @@ public enum AgentCatalog {
     public func start(_ mode: AwakeMode, now: Date = Date()) { begin(mode, byPower: false, now: now) }
     private func begin(_ mode: AwakeMode, byPower: Bool, now: Date) {
         if awake != nil { finish(reason: "Replaced", now: now) }
-        self.mode = mode; awakeByPower = byPower
+        if automation.floor > 0 { refreshAutomation(now: now, power: readPower()) }
+        self.mode = mode; awakeByPower = byPower; reminded = nil
         samples = []; quietSince = nil
         awake = WorkSession(kind: .awake, title: byPower ? Self.pluggedInTitle : mode.title, start: now, batteryStart: PowerState.read().batteryPercent, lastActive: now)
         updateAssertion(now: now); requestAlertsIfNeeded()
     }
     /// Ends only a manual session (timer, indefinite, or downloads), leaving frontmost watches and automatic rules
     /// intact — and handing back to "While plugged in" if the Mac is on AC power and not paused.
+    public func pausePower(now: Date = Date()) {
+        guard holdingForPower else { return }
+        powerSuppressed = true
+        if awakeByPower { finish(reason: "Turned off", now: now) }
+        else { updateAssertion(now: now) }
+    }
+
     public func stopManual(now: Date = Date()) {
         guard mode != nil, !awakeByPower else { return }
         finish(reason: "Turned off", now: now)
@@ -321,8 +385,9 @@ public enum AgentCatalog {
     /// Turning it off ends the awake session and the frontmost condition; agent runs keep their own setting.
     /// A plugged-in session turned off stays off until the adapter is plugged in again.
     public func stop(now: Date = Date()) {
-        if awakeByPower { powerSuppressed = true }
+        if awakeByPower || holdingForPower { powerSuppressed = true }
         finish(reason: "Turned off", now: now); endFrontmost("Turned off")
+        updateAssertion(now: now)
     }
 
     /// Starts following the power adapter, when awake-on-power is on: the app calls this at launch, and turning the
@@ -330,17 +395,25 @@ public enum AgentCatalog {
     public func watchPower(now: Date = Date()) {
         guard awakeOnPower else { return }
         if observesWorkspace && powerWatcher == nil { powerWatcher = PowerSourceWatcher { [weak self] in self?.powerChanged() } }
-        if onAC == nil { onAC = readPower().onAC }
+        let plugged = readPower().onAC
+        if onAC == nil { onAC = plugged }
+        else if plugged != onAC { onAC = plugged; powerSuppressed = false }
         if onAC == false { powerSuppressed = false }
         startForPower(now: now)
+        updateAssertion(now: now)
     }
     /// The Mac switched between the adapter and its battery. Plugging in starts the session and clears an earlier
     /// Turn Off; unplugging ends only a session it started.
     public func powerChanged(now: Date = Date()) {
-        let plugged = readPower().onAC
+        let power = readPower()
+        refreshAutomation(now: now, power: power)
+        applyPowerChange(plugged: power.onAC, now: now)
+    }
+    private func applyPowerChange(plugged: Bool, now: Date) {
         guard plugged != onAC else { return }
         onAC = plugged; powerSuppressed = false
         if plugged { startForPower(now: now) } else if awakeByPower { finish(reason: "Unplugged", now: now) }
+        updateAssertion(now: now)
     }
     /// A session the person started, or a transfer, is never replaced.
     private func startForPower(now: Date) {
@@ -379,7 +452,11 @@ public enum AgentCatalog {
         guard allowLidClosed, owner > 0, until > now else { return nil }
         lidOwners[owner] = (until, String(reason.prefix(80)))
         updateAssertion(now: now)
-        return lidRequest
+        guard let timed = timedLidRequest else {
+            if lidOwners.removeValue(forKey: owner) != nil { updateAssertion(now: now) }
+            return nil
+        }
+        return timed
     }
     public func releaseLid(owner: Int32, now: Date = Date()) {
         guard lidOwners.removeValue(forKey: owner) != nil else { return }
@@ -387,8 +464,11 @@ public enum AgentCatalog {
     }
 
     /// Called every couple of seconds with the latest per-app traffic and any live CLI agent processes discovered on the Mac.
-    public func tick(apps: [AppTraffic], agentRoots: [AgentProcessTree.Root] = [], interval: TimeInterval, now: Date = Date()) {
+    public func tick(apps: [AppTraffic], agentRoots: [AgentProcessTree.Root] = [], interval: TimeInterval, now: Date = Date(), inputs: AwakeInputs = AwakeInputs()) {
         let power = readPower()
+        self.inputs = inputs
+        refreshAutomation(now: now, power: power)
+        if onAC != nil { applyPowerChange(plugged: power.onAC, now: now) }
         updateFrontmost(now: now, power: power)
         trackAgents(apps, agentRoots: agentRoots, interval: interval, power: power, now: now)
         if var session = awake, let mode {
@@ -402,11 +482,15 @@ public enum AgentCatalog {
             awake = session
             switch mode {
             case .timer(let until) where now >= until: finish(reason: "Timer ended", now: now)
+            case .timer(let until) where automation.reminder && !batteryPaused && until - 300 <= now && until - 300 > session.start && reminded != until:
+                reminded = until
+                onTimerWarning?(session.id, until)
             case .untilQuiet where now.timeIntervalSince(session.start) > 60 && quietSince.map({ now.timeIntervalSince($0) >= Double(quietMinutes * 60) }) == true:
                 finish(reason: "Went quiet", now: now)
             default: break
             }
         }
+        startForPower(now: now)
         updateAssertion(now: now)
         if now.timeIntervalSince(lastDestinationSample) >= 30, !agents.isEmpty {
             lastDestinationSample = now
@@ -731,13 +815,22 @@ public enum AgentCatalog {
 
     private func updateAssertion(now: Date = Date()) {
         let working = awakeAgents
-        let wanted = mode != nil || !working.isEmpty
-        let display = keepDisplayOn
-        if wanted && (assertion == nil || displayHeld != display) {
-            let reason = awakeTitle.map { "Kilobat: " + $0 } ?? "Kilobat: " + Array(Set(working.map(\.title))).sorted().joined(separator: ", ") + " working"
-            assertion?.release()
-            assertion = SleepAssertion(reason: reason, display: display); displayHeld = assertion != nil && display
-        } else if !wanted { assertion?.release(); assertion = nil; displayHeld = false }
+        let automatic = holdingForPower || !activeAutomations.isEmpty
+        let wanted = !batteryPaused && (mode != nil || !working.isEmpty || automatic)
+        let display: Bool
+        if automation.separateScreen {
+            let manualScreen: Bool
+            if case .untilQuiet = mode { manualScreen = automation.downloadScreen }
+            else { manualScreen = mode != nil && !awakeByPower && keepDisplayOn }
+            display = manualScreen || (!working.isEmpty && automation.agentScreen) || (automatic && automation.automaticScreen)
+        } else { display = keepDisplayOn }
+        if wanted {
+            let reason = "Kilobat: " + (awakeTitle ?? activeAutomations.first?.title ?? Array(Set(working.map(\.title))).sorted().joined(separator: ", ") + " working")
+            if assertion?.reason != reason || displayHeld != display {
+                assertion = SleepAssertion(reason: reason, display: display)
+                displayHeld = assertion != nil && display
+            }
+        } else { assertion?.release(); assertion = nil; displayHeld = false }
         updateLid(now: now)
     }
 
@@ -752,7 +845,7 @@ public enum AgentCatalog {
             alert(String(localized: "Let the Mac sleep: battery at \(percent)%"), String(localized: "Kilobat stopped keeping it awake while \(condition.name) is in front."))
             return
         }
-        if !frontmostActive { frontmostAssertion?.release(); frontmostAssertion = nil }
+        if !frontmostActive || batteryPaused { frontmostAssertion?.release(); frontmostAssertion = nil }
         else if frontmostAssertion == nil { frontmostAssertion = SleepAssertion(reason: "Kilobat: " + condition.title, display: condition.display) }
     }
     private func endFrontmost(_ reason: String) {
@@ -761,14 +854,14 @@ public enum AgentCatalog {
         frontmostAssertion?.release(); frontmostAssertion = nil
     }
 
-    /// Asks for a lid hold while a run works or a lid-closed session or command runs. An agent waiting for you counts
-    /// only with "while an agent waits" on, for 30 minutes at most; the whole stretch ends at the time limit.
+    /// Asks for a lid hold while "While plugged in" is active on AC, or while a run works or a lid-closed session
+    /// or command runs under `allowLidClosed`. An agent waiting for you counts only with "while an agent waits" on,
+    /// for 30 minutes at most; timed stretches end at the time limit.
     private func updateLid(now: Date) {
         waitingSince = waitingSince.filter { agents[$0.key]?.state == .waitingForYou }
         lidOwners = lidOwners.filter { probe.alive($0.key) && $0.value.until > now }
         var ends: [Date] = [], reasons: [String] = []
         if allowLidClosed {
-            // The plugged-in session never holds the lid.
             if let mode, lidClosedForAwake, !awakeByPower {
                 if case .timer(let until) = mode { ends.append(until) } else { ends.append(.distantFuture) }
                 reasons.append("Awake " + mode.title.prefix(1).lowercased() + mode.title.dropFirst())
@@ -787,13 +880,22 @@ public enum AgentCatalog {
             }
             for owner in lidOwners.values.sorted(by: { $0.until < $1.until }) { ends.append(owner.until); reasons.append(owner.reason) }
         }
-        var request: LidLease?
+        var timed: LidLease?
         if let end = ends.max() {
             let since = lidSince ?? now
             lidSince = since
             let until = min(end, since + Double(min(lidMaxHours, 8)) * 3600)
-            if until > now { request = LidLease(until: until, reason: reasons.joined(separator: ", "), batteryFloor: lidBatteryFloor, onlyOnAC: lidOnlyOnAC) }
+            if until > now { timed = LidLease(until: until, reason: reasons.joined(separator: ", "), batteryFloor: lidBatteryFloor, onlyOnAC: lidOnlyOnAC) }
         } else { lidSince = nil }
+        if batteryPaused { timed = nil }
+        timedLidRequest = timed
+        let request: LidLease?
+        if holdingForPower {
+            let reason = timed == nil ? Self.pluggedInTitle : ([Self.pluggedInTitle] + reasons).joined(separator: ", ")
+            request = LidLease(until: .distantFuture, reason: reason, batteryFloor: lidBatteryFloor, onlyOnAC: true, whilePluggedIn: true)
+        } else {
+            request = timed
+        }
         guard request != lidRequest else { return }
         lidRequest = request
         lid?.request(request)
@@ -837,7 +939,7 @@ public enum AgentCatalog {
 
     /// Asks for notification permission once, the first time a session could send one.
     private func requestAlertsIfNeeded() {
-        guard notify, Bundle.main.bundleIdentifier != nil, !defaults.bool(forKey: "awake.askedAlerts") else { return }
+        guard notify || automation.reminder, Bundle.main.bundleIdentifier != nil, !defaults.bool(forKey: "awake.askedAlerts") else { return }
         defaults.set(true, forKey: "awake.askedAlerts")
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }

@@ -10,10 +10,8 @@ public struct SharedProfile: Codable, Sendable {
     public let symbol: String?
     public let newApps: NewAppPolicy.Mode
     public let allowApple: Bool
-    public let vpn: ProfileVPNRequirement
-    /// What `vpn == .required` waits for, when not a VPN; absent in files from before proxy tunnels counted, and
-    /// ignored by versions that don't know it, which then wait for a VPN.
-    public let connection: KillSwitchConnection?
+    public private(set) var vpn: ProfileVPNRequirement
+    private var connection: String?
     public let apps: [RuleBackup.AppRule]
     public let destinations: [RuleBackup.DestinationRule]
 
@@ -28,7 +26,6 @@ public struct SharedProfile: Codable, Sendable {
         newApps = preferences.newAppsMode(for: profile)
         allowApple = preferences.allowsApple(in: profile)
         vpn = preferences.vpnRequirement(for: profile)
-        connection = preferences.killSwitchRequirement(for: profile).connection.flatMap { $0 == .vpn ? nil : $0 }
         apps = saved.apps ?? []
         destinations = saved.destinations ?? []
     }
@@ -48,7 +45,9 @@ public struct SharedProfile: Codable, Sendable {
 
     public static func parse(_ data: Data) throws -> Self {
         guard data.count <= RuleBackup.maxBytes else { throw RuleBackupError.invalid(String(localized: "This profile file is too large.")) }
-        let file = try JSONDecoder().decode(Self.self, from: data)
+        var file = try JSONDecoder().decode(Self.self, from: data)
+        if file.vpn == .required && file.connection == "proxy" { file.vpn = .off }
+        file.connection = nil
         try file.validate()
         return file
     }
@@ -84,7 +83,8 @@ public struct SharedProfile: Codable, Sendable {
         let profile = try next.addProfile(named: name, symbol: symbol)
         next.setNewAppsMode(newApps, for: profile)
         next.setAllowsApple(allowApple, for: profile)
-        next.setKillSwitchRequirement(KillSwitchRequirement(vpn, connection: connection), for: profile)
+        next.setVPNRequirement(vpn, for: profile)
+        next.automaticOwnerBlocks?[profile.rawValue] = nil
         next.rules[profile.rawValue] = Dictionary(uniqueKeysWithValues: apps.map { ($0.app, $0.allow) })
         let added = destinations.map {
             ConnectionRule(app: $0.app, host: $0.host, port: $0.port ?? "", direction: $0.direction ?? "any", allowed: $0.allow,

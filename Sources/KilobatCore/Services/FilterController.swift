@@ -438,18 +438,21 @@ public final class FilterController: NSObject, @preconcurrency OSSystemExtension
     private nonisolated static func policy(_ preferences: SavedPreferences, budgetReached: Bool, quotaReached: [String] = [], metered: Bool,
                                            killSwitch: KillSwitchPolicy, protection: ProtectionSettings, profileVPN: Bool,
                                            boot: String = StateLease.currentBoot, uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [String: Any] {
+        let ruleEncoder = JSONEncoder()
+        ruleEncoder.outputFormatting = .sortedKeys
         let budget = budgetReached && preferences.profile != .unrestricted
         let quota = preferences.profile == .unrestricted ? [] : quotaReached.sorted()
         let updaters = UpdaterPause.active(preferences, metered: metered)
         let cloud = CloudSyncPause.active(preferences, metered: metered)
         var configuration: [String: Any] = ["enabled": true, "unrestricted": preferences.profile == .unrestricted, "profile": preferences.profile.rawValue,
          "defaultAllow": preferences.profileOptions?[preferences.profile.rawValue]?.mode.map { [.allow, .alert].contains($0) } ?? preferences.defaultAllow,
+         "automaticOwnerBlocks": preferences.automaticOwnerBlocks?[preferences.profile.rawValue]?.sorted() ?? [],
          "rules": preferences.rules[preferences.profile.rawValue] ?? [:],
          "budgetReached": budget,
          "quotaReached": quota,
          "updatersPaused": updaters,
          "syncPaused": cloud,
-         "connectionRules": (try? JSONEncoder().encode((preferences.connectionRules ?? []).filter { $0.profile == preferences.profile.rawValue }))?.base64EncodedString() ?? "",
+         "connectionRules": (try? ruleEncoder.encode((preferences.connectionRules ?? []).filter { $0.profile == preferences.profile.rawValue }))?.base64EncodedString() ?? "",
          "temporary": (preferences.temporaryRules ?? [:]).filter { $0.key.hasPrefix(preferences.profile.rawValue + "|") }.reduce(into: [String: [String: Any]]()) { output, item in
              var rule: [String: Any] = ["allowed": item.value.allowed, "expires": item.value.expires.timeIntervalSince1970]
              if let pid = item.value.pid { rule["pid"] = NSNumber(value: pid) }
@@ -468,25 +471,15 @@ public final class FilterController: NSObject, @preconcurrency OSSystemExtension
         if budget || !quota.isEmpty || updaters || cloud { configuration["stateLease"] = StateLease.issued(boot: boot, uptime: uptime).configuration }
         if let restricted = preferences.allowedRuleNetworks, !restricted.isEmpty { configuration["allowedRuleNetworks"] = restricted }
         if preferences.vpnRequirement(for: preferences.profile) != .inherit { configuration["inheritedKillSwitch"] = killSwitch.configuration }
-        func blockingPolicy(_ connection: KillSwitchConnection) -> KillSwitchPolicy {
-            KillSwitchPolicy(armed: true, vpnDown: true, allowedUntil: preferences.killSwitchAllowedUntil,
-                             allowLAN: preferences.killSwitchLAN != false, vpnApps: killSwitch.vpnApps, connection: connection)
-        }
         switch preferences.vpnRequirement(for: preferences.profile) {
         case .off: configuration["killSwitch"] = KillSwitchPolicy().configuration
-        case .inherit:
-            let requirement = preferences.killSwitchDefaultConnection
-            if profileVPN, preferences.killSwitch == true, requirement.acceptsProxy,
-               !killSwitch.armed || killSwitch.connection != requirement {
-                configuration["killSwitch"] = blockingPolicy(requirement).configuration
-            }
+        case .inherit: break
         case .required where !profileVPN: configuration["killSwitch"] = KillSwitchPolicy().configuration
         case .required:
             configuration["requiresVPN"] = true
-            var policy = blockingPolicy(preferences.killSwitchConnection(for: preferences.profile))
-            policy.proxyTunnel = killSwitch.proxyTunnel
+            var policy = KillSwitchPolicy(armed: true, vpnDown: true, allowedUntil: preferences.killSwitchAllowedUntil,
+                                          allowLAN: preferences.killSwitchLAN != false, vpnApps: killSwitch.vpnApps)
             policy.excludedProxyTunnel = killSwitch.excludedProxyTunnel
-            policy.proxyVerifiedAt = killSwitch.proxyVerifiedAt
             configuration["killSwitch"] = policy.configuration
         }
         configuration["teamsBlockedApps"] = TeamsRuleEnforcement.blockedApps()

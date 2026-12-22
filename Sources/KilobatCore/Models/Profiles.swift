@@ -264,6 +264,18 @@ extension SavedPreferences {
     /// profile no longer defined falls back to Work, so nothing points at rules that are gone.
     public mutating func settleProfiles() {
         schema = nil
+        // Proxy-only becomes explicitly off, even under an enabled VPN default.
+        // "Either" already stores the VPN requirement, so only its qualifier goes away.
+        if killSwitchConnection != nil || profileOptions?.values.contains(where: { $0.connection != nil }) == true {
+            if killSwitchConnection == "proxy" { killSwitch = nil }
+            killSwitchConnection = nil
+            profileOptions = profileOptions?.mapValues { option in
+                var migrated = option
+                if option.vpn == .required && option.connection == "proxy" { migrated.vpn = .off }
+                migrated.connection = nil
+                return migrated
+            }
+        }
         let known = Set(NetworkProfile.builtIn.map(\.rawValue) + (profileDefinitions ?? []).filter(\.custom).map(\.id))
         if let custom = customProfile {
             if known.contains(custom), profile == .work { profile = NetworkProfile(stored: custom) }

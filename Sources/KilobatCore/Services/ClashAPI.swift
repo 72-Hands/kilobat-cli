@@ -72,18 +72,59 @@ public struct ClashAPI: Sendable {
               let url = URL(string: "http://" + hostPort + path) else { throw DiagnosticError("The proxy app's API address isn't valid.") }
         var request = URLRequest(url: url, timeoutInterval: timeout)
         if let secret, !secret.isEmpty { request.setValue("Bearer " + secret, forHTTPHeaderField: "Authorization") }
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = timeout
-        configuration.timeoutIntervalForResource = timeout + 1
-        configuration.httpShouldSetCookies = false
-        configuration.urlCache = nil
-        configuration.connectionProxyDictionary = [:]
         let fetcher = BoundedFetch(maxBytes: maxBytes)
-        let (data, response) = try await fetcher.run(request, configuration: configuration)
+        let (data, response) = try await fetcher.run(request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if status == 401 { throw DiagnosticError("The proxy app's API wants a secret Kilobat couldn't read.") }
         guard (200..<300).contains(status) else { throw DiagnosticError("The proxy app's API answered HTTP \(status).") }
         return data
+    }
+
+    private final class Transport: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        static let shared = Transport()
+        static let standard = session(resourceTimeout: 5)
+        static let diagnostics = session(resourceTimeout: 60)
+
+        private static func session(resourceTimeout: TimeInterval) -> URLSession {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.timeoutIntervalForResource = resourceTimeout
+            configuration.httpShouldSetCookies = false
+            configuration.httpCookieStorage = nil
+            configuration.urlCredentialStorage = nil
+            configuration.urlCache = nil
+            configuration.connectionProxyDictionary = [:]
+            return URLSession(configuration: configuration, delegate: shared, delegateQueue: nil)
+        }
+        private let lock = NSLock()
+        private var active = [ObjectIdentifier: BoundedFetch]()
+
+        func attach(_ owner: BoundedFetch, to task: URLSessionTask) {
+            lock.withLock { active[ObjectIdentifier(task)] = owner }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+            guard let owner = lock.withLock({ active[ObjectIdentifier(dataTask)] }) else {
+                completionHandler(.cancel)
+                return
+            }
+            owner.urlSession(session, dataTask: dataTask, didReceive: response, completionHandler: completionHandler)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            let owner = lock.withLock { active[ObjectIdentifier(dataTask)] }
+            owner?.urlSession(session, dataTask: dataTask, didReceive: data)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            let owner = lock.withLock { active.removeValue(forKey: ObjectIdentifier(task)) }
+            owner?.urlSession(session, task: task, didCompleteWithError: error)
+        }
     }
 
     /// Ephemeral fetch that refuses HTTP redirects (so Bearer tokens can't leak) and caps body bytes.
@@ -99,10 +140,14 @@ public struct ClashAPI: Sendable {
         private var userCancelled = false
         init(maxBytes: Int) { self.maxBytes = maxBytes }
 
-        func run(_ request: URLRequest, configuration: URLSessionConfiguration) async throws -> (Data, URLResponse) {
+        func run(_ request: URLRequest) async throws -> (Data, URLResponse) {
             if Task.isCancelled { throw CancellationError() }
-            let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
-            defer { session.invalidateAndCancel() }
+            let session = request.timeoutInterval == 4 ? Transport.standard : Transport.diagnostics
+            let deadline: Task<Void, Error>? = request.timeoutInterval == 4 ? nil : Task { [weak self] in
+                try await Task.sleep(for: .seconds(request.timeoutInterval + 1))
+                self?.expire()
+            }
+            defer { deadline?.cancel() }
             return try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { continuation in
                     let taskToStart: URLSessionDataTask? = lock.withLock {
@@ -113,6 +158,7 @@ public struct ClashAPI: Sendable {
                         }
                         self.continuation = continuation
                         let created = session.dataTask(with: request)
+                        Transport.shared.attach(self, to: created)
                         self.task = created
                         return created
                     }
@@ -125,10 +171,17 @@ public struct ClashAPI: Sendable {
             } onCancel: { cancel() }
         }
 
+        private func expire() {
+            let active = lock.withLock { task }
+            finish(.failure(URLError(.timedOut)))
+            active?.cancel()
+        }
+
         private func cancel() {
             let (taskToCancel, waiting): (URLSessionDataTask?, CheckedContinuation<(Data, URLResponse), Error>?) = lock.withLock {
                 userCancelled = true
                 let active = task
+                task = nil
                 guard !finished else { return (active, nil) }
                 finished = true
                 let waiting = continuation
@@ -143,15 +196,10 @@ public struct ClashAPI: Sendable {
             let waiting: CheckedContinuation<(Data, URLResponse), Error>? = lock.withLock {
                 guard !finished else { return nil }
                 finished = true
-                defer { continuation = nil }
+                defer { continuation = nil; task = nil }
                 return continuation
             }
             waiting?.resume(with: outcome)
-        }
-
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-            completionHandler(nil)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,

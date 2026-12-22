@@ -23,7 +23,7 @@ public struct ConnectionRoute: Codable, Equatable, Sendable, Identifiable {
         self.service = service; self.interface = interface; self.router = router; self.kind = kind; self.primary = primary; self.internet = internet
     }
 
-    /// The icon key: the system's hotspot glyph beside macOS's own, Phosphor's otherwise.
+    /// The icon key: the system's hotspot glyph beside macOS's own, Huapi's otherwise.
     public var symbol: String {
         switch kind {
         case .wifi: "wifi"

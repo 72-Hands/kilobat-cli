@@ -124,8 +124,8 @@ struct ProfileEditingTests {
         p.pauseCloudSync = true
         p.focusPausesUpdaters = true
         p.killSwitch = true
-        p.killSwitchLAN = true
         p.killSwitchConnection = "proxy"
+        p.killSwitchLAN = true
         p.killSwitchAllowedUntil = Date(timeIntervalSince1970: 2_000_000_000)
         p.protectThreats = true
         p.protectTrackers = true
@@ -148,6 +148,7 @@ struct ProfileEditingTests {
         p.connectionLogBrowsers = true
         p.cutOpenConnections = true
         p.cutOpenConnectionsOnly = ["process:nc"]
+        p.automaticOwnerBlocks = [:]
         p.schema = 1
         return p
     }

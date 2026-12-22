@@ -31,7 +31,7 @@ struct DiagnosticTests {
         #expect(idle.grade(.streaming, obs: true, bitrate: 6_000)?.level == .good)
         #expect(idle.grade(.streaming, obs: true, bitrate: 9_000)?.level == .fair)
         #expect(idle.grade(.streaming, obs: true, bitrate: 12_000)?.level == .poor)
-        #expect(idle.grade(.streaming, obs: true)?.reason == localizedNumber("Go live at up to 7,600 kbps"))
+        #expect(idle.grade(.streaming, obs: true)?.reason == "Go live at up to 7,600 kbps")
 
         // A slower live ping replaces the test's idle one; the bandwidth stays the test's.
         let live = RealtimeLine(speed: speed, ping: PingResult(host: "1.1.1.1", samples: [70, 72, 68, 70], lossPercent: 0))
@@ -49,7 +49,7 @@ struct DiagnosticTests {
         #expect(RealtimeLine(speed: nil, ping: nil).grade(.gaming) == nil)
 
         let lossy = RealtimeLine(latency: 30, jitter: 5, loss: 3, down: 50, up: 20)
-        #expect(lossy.grade(.gaming) == RealtimeGrade(.poor, localizedNumber("Laggy · 3.0% loss")))
+        #expect(lossy.grade(.gaming) == RealtimeGrade(.poor, "Laggy · 3.0% loss"))
         #expect(lossy.grade(.calls)?.level == .fair)
         #expect(RealtimeLine(latency: 20, jitter: 2, loss: 0, down: 0.05, up: 0.05).grade(.calls)?.level == .poor)
     }

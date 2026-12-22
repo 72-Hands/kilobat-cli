@@ -302,13 +302,6 @@ public actor WiFiConnection {
             guard interface.ssid() == nil else { throw WiFiError.notDisconnected }
         }
     }
-    public func forget(_ name: String) async throws {
-        let interface: String = try await Self.onWLAN {
-            guard let name = CWWiFiClient.shared().interface()?.interfaceName else { throw WiFiError.unavailable }
-            return name
-        }
-        try await NetworkTools.forgetWiFi(name, interface: interface)
-    }
     public func power(_ on: Bool) async throws {
         try await Self.onWLAN {
             guard let interface = CWWiFiClient.shared().interface() else { throw WiFiError.unavailable }

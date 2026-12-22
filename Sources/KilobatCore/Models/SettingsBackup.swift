@@ -240,9 +240,6 @@ public enum SettingsFile {
         list.append(optionalFlag("updaters.pauseUpdaters", .filter, String(localized: "Pause updaters on metered networks"), "pauseUpdaters", \.pauseUpdaters, true, pro: true, cli: "pause-updaters"))
         list.append(optionalFlag("updaters.pauseCloudSync", .filter, String(localized: "Pause cloud sync on metered networks"), "pauseCloudSync", \.pauseCloudSync, true, pro: true, cli: "pause-cloud-sync"))
         list.append(optionalFlag("killSwitch.enabled", .filter, String(localized: "VPN kill switch"), "killSwitch", \.killSwitch, false, pro: true, cli: "kill-switch"))
-        list.append(optionalChoice("killSwitch.connection", .filter, String(localized: "Kill switch’s required connection", comment: "Settings file preview: what the kill switch waits for by default"),
-                                   "killSwitchConnection", \.killSwitchConnection, KillSwitchConnection.vpn.rawValue, choices: KillSwitchConnection.allCases.map(\.rawValue),
-                                   title: { KillSwitchConnection(rawValue: $0)?.title ?? $0 }, pro: true))
         list.append(optionalFlag("killSwitch.allowLocalNetwork", .filter, String(localized: "Kill switch lets the local network through", comment: "Settings file preview: the kill switch's LAN option"),
                                  "killSwitchLAN", \.killSwitchLAN, true, cli: "kill-switch-lan"))
         // Protection.
@@ -396,6 +393,8 @@ public enum SettingsFile {
             "deviceNotes",
             // Running with the lid shut needs the power helper approved on this Mac.
             "awake.lidClosed", "awake.lidForAwake",
+            // Automation includes local app, process and Wi-Fi names.
+            "awake.automation",
             // No Settings row.
             "localReachOnJoin",
             // Which model answers new apps: its API key is in this Mac's Keychain, and the log is what it decided here.
@@ -428,9 +427,9 @@ public enum SettingsFile {
         "profileOptions": .rules, "fallbackProfile": .rules, "allowedRuleNetworks": .perNetwork, "networkProfiles": .perNetwork, "limitGB": .perNetwork, "budgetCycle": .perNetwork, "networkLimits": .perNetwork, "networkCycles": .perNetwork,
         "networkBudgetModes": .perNetwork, "networkCost": .perNetwork, "networkFastestDNS": .perNetwork,
         "quotas": .export, "blocklistName": .informational,
-        "temporaryRules": .never, "profile": .never, "customProfile": .never, "autoProfileFrom": .never, "profileScheduleState": .never, "dataPacks": .never,
+        "automaticOwnerBlocks": .never, "temporaryRules": .never, "profile": .never, "customProfile": .never, "autoProfileFrom": .never, "profileScheduleState": .never, "dataPacks": .never,
         "cutOpenConnections": .never, "cutOpenConnectionsOnly": .never,
-        "focusPausesUpdaters": .never, "killSwitchAllowedUntil": .never, "blockedDomains": .never, "destinationHistory": .never, "schema": .never,
+        "focusPausesUpdaters": .never, "killSwitchAllowedUntil": .never, "killSwitchConnection": .never, "blockedDomains": .never, "destinationHistory": .never, "schema": .never,
     ]
 
     /// The class of a stored key, or nil when nobody classified it.
@@ -649,6 +648,11 @@ public struct SettingsBackup: Equatable, Sendable {
         if let settings = root["settings"] {
             guard let object = settings.object else { throw SettingsBackupError.unreadable }
             backup.settings = object
+            if var legacy = object["killSwitch"]?.object, let kind = legacy["connection"]?.string {
+                legacy["connection"] = nil
+                if kind == "proxy", legacy["enabled"] == .bool(true) { legacy["enabled"] = .bool(false) }
+                backup.settings["killSwitch"] = .object(legacy)
+            }
             try backup.check()
         }
         if let value = root["allowedRuleNetworks"] {

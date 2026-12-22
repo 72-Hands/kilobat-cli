@@ -95,7 +95,7 @@ import KilobatCore
             let onPower = (plugged?["enabled"] as? Bool) == true && (plugged?["active"] as? Bool) != true ? " · stays awake whenever plugged in" : ""
             CLIOutput.text("  Awake     \(reasons.isEmpty ? "Kilobat isn’t keeping the Mac awake" : reasons.joined(separator: ", "))\(onPower)")
             let hold = value["lidHold"] as? [String: Any], until = (hold?["until"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) }
-            CLIOutput.text("  Lid       " + (until.map { "Can close: Kilobat keeps the Mac running until " + $0.formatted(date: .omitted, time: .shortened) } ?? ((value["lidClosedAllowed"] as? Bool) == true ? "Allowed for agent runs; closing it now sleeps the Mac" : "Closing it sleeps the Mac")))
+            CLIOutput.text("  Lid       " + (hold?["whilePluggedIn"] as? Bool == true ? "Can close: until you unplug" : until.map { "Can close: Kilobat keeps the Mac running until " + $0.formatted(date: .omitted, time: .shortened) } ?? ((value["lidClosedAllowed"] as? Bool) == true ? "Allowed for agent runs; closing it now sleeps the Mac" : "Closing it sleeps the Mac")))
             let updaters = value["updaters"] as? [String: Any]
             CLIOutput.text("  Updaters  " + ((updaters?["paused"] as? Bool) == true ? "Paused on this metered network · kilobat updaters"
                 : (updaters?["pauseOnMetered"] as? Bool) == true ? "Running here; paused on metered networks while the filter is on" : "Never paused"))
@@ -257,7 +257,7 @@ import KilobatCore
 
     /// Asks the app for a lid hold owned by this process; the app's answer says why when it can't.
     static func holdLid(until: Date, reason: String) async throws -> LidLease {
-        let setup = "Turn on “Allow running with the lid closed” in Kilobat › Settings › Calls, games & streaming › Awake & agents."
+        let setup = "Turn on “Closed lid for timers, downloads and agents” in Kilobat › Settings › Awake."
         guard AppRelay.appRunning else { throw CLIError("--lid-closed needs the Kilobat app running. Open it, then: " + setup) }
         guard let data = await AppRelay.ask(LidRelayRequest.hold(until: until, owner: getpid(), reason: reason).action, timeout: .seconds(4)),
               let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -366,7 +366,10 @@ import KilobatCore
         let exitPath = exitRead
         let vpn = exitPath.tunnel && !exitPath.throughProxy ? exitPath.interface : nil
         let killSwitch = ProxyCLI.killSwitch(app)
-        let reasons = Array(Set(DiagnosticProbe.matches(#"named: "(Kilobat[^"]*)""#, in: await assertions.output))).sorted()
+        let automatic = KilobatCLI.appDefaults.data(forKey: "awake.automation").flatMap { try? JSONDecoder().decode(AwakeAutomation.self, from: $0) }
+        let powerDisplay = automatic?.separateScreen == true ? automatic?.automaticScreen == true : KilobatCLI.appDefaults.bool(forKey: "awake.display")
+        let rules = (app?["awakeRules"] as? [String] ?? []).map { "Kilobat: " + $0 }
+        let reasons = Array(Set(rules + DiagnosticProbe.matches(#"named: "(Kilobat[^"]*)""#, in: await assertions.output))).sorted()
 
         var advice: [String] = []
         if !link.connected { advice.append("Offline: network tasks will fail until the Mac reconnects.") }
@@ -393,7 +396,7 @@ import KilobatCore
                 "keptAwake": !reasons.isEmpty || holdUntil != nil, "awakeReasons": reasons,
                 "awakeUntil": holdUntil.map { ISO8601DateFormatter().string(from: $0) } ?? NSNull(),
                 // The setting is saved; whether its session is running now only the app knows.
-                "awakeOnPower": ["enabled": KilobatCLI.appDefaults.bool(forKey: "awake.power"), "display": KilobatCLI.appDefaults.bool(forKey: "awake.display"),
+                "awakeOnPower": ["enabled": KilobatCLI.appDefaults.bool(forKey: "awake.power"), "display": app?["powerDisplay"] as? Bool ?? powerDisplay,
                                  "active": app?["awakeByPower"] as? Bool ?? false] as [String: Any],
                 // Only the app knows; it reports both when it runs.
                 "lidClosedAllowed": app?["lidClosedAllowed"] as? Bool ?? false, "lidHold": app?["lidHold"] ?? NSNull(),

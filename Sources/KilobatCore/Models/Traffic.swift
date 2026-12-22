@@ -229,7 +229,29 @@ public struct SavedPreferences: Codable, Equatable {
     public var profileScheduleState: ProfileScheduleState? = nil
     /// Where apps sent and received data, per site per day (Pro); nil is off. See `DestinationHistory`.
     public var destinationHistory: DestinationHistorySettings? = nil
-    public var rules: [String: [String: Bool]] = [:]
+    public var rules: [String: [String: Bool]] = [:] {
+        didSet {
+            guard let marked = automaticOwnerBlocks else { return }
+            for (profile, keys) in marked {
+                let remaining = keys.filter { rules[profile]?[$0] == false && oldValue[profile]?[$0] == false }
+                if remaining != keys { automaticOwnerBlocks?[profile] = remaining.isEmpty ? nil : remaining }
+            }
+        }
+    }
+    // A previous decision in the log cannot prove who last wrote the current rule.
+    var automaticOwnerBlocks: [String: Set<String>]?
+
+    mutating func saveAppRule(_ key: String, allowed: Bool, profile: String, automatic: Bool = false) {
+        let fresh = rules[profile]?[key] == nil
+        rules[profile, default: [:]][key] = allowed
+        guard key.hasPrefix("owner:") else { return }
+        if automatic && !allowed && fresh {
+            if automaticOwnerBlocks == nil { automaticOwnerBlocks = [:] }
+            automaticOwnerBlocks?[profile, default: []].insert(key)
+        } else if !automatic {
+            automaticOwnerBlocks?[profile]?.remove(key)
+        }
+    }
     public var limitGB: Double = 5
     public var fallbackProfile: String? = nil
     public var profileOptions: [String: ProfileOptions]? = nil
@@ -277,9 +299,8 @@ public struct SavedPreferences: Codable, Equatable {
     public var focusPausesUpdaters: Bool? = nil
     /// The VPN kill switch (Pro): new connections wait while the VPN is down. Nil is off. See `KillSwitchState`.
     public var killSwitch: Bool? = nil
-    /// What the kill switch waits for in profiles set to Use default: "vpn", "proxy" or "either"; nil is a VPN.
-    /// See `killSwitchDefaultConnection`.
-    public var killSwitchConnection: String? = nil
+    /// Read once by settleProfiles when upgrading 1.64 preferences.
+    var killSwitchConnection: String? = nil
     /// While the kill switch blocks, the local network stays reachable; nil means it does.
     public var killSwitchLAN: Bool? = nil
     /// "Allow for 5 minutes": the kill switch lets traffic through until then, or until the VPN is back.

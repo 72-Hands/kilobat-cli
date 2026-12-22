@@ -257,7 +257,7 @@ public enum ApprovalGuide {
     /// Answers every process in a group. A lasting answer also saves rules for the feature's other known processes and
     /// the owning app, so they don't ask later; once only releases what's waiting. Returns the rule keys saved.
     @discardableResult
-    public func decide(_ group: ApprovalGroup, allowed: Bool, duration: ApprovalDuration, store: TrafficStore, explainer: Explainer = .shared) -> [String] {
+    public func decide(_ group: ApprovalGroup, allowed: Bool, duration: ApprovalDuration, store: TrafficStore, automatic: Bool = false, explainer: Explainer = .shared) -> [String] {
         let waiting = Set(group.members.map(\.app))
         for member in group.members { decide(member, allowed: allowed, duration: duration, store: store) }
         guard duration != .once else { return [] }
@@ -277,11 +277,11 @@ public enum ApprovalGuide {
                     temp["\(profileKey)|\(key)"] = TemporaryRule(allowed: allowed, expires: expires)
                     prefs.temporaryRules = temp
                 } else {
-                    var rules = prefs.rules[profileKey] ?? [:]
-                    rules[key] = allowed
-                    prefs.rules[profileKey] = rules
+                    prefs.saveAppRule(key, allowed: allowed, profile: profileKey, automatic: automatic)
                     let temporaryKey = "\(profileKey)|\(key)"
-                    prefs.temporaryRules?.removeValue(forKey: temporaryKey)
+                    if !automatic || !key.hasPrefix("owner:") || prefs.temporaryRules?[temporaryKey]?.allowed != false {
+                        prefs.temporaryRules?.removeValue(forKey: temporaryKey)
+                    }
                 }
             }
             if changed { store.preferences = prefs }

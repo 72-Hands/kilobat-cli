@@ -400,6 +400,10 @@ public struct RuleImportPlan: Equatable {
                 rules[app] = allow
             }
             if mode == .replace {
+                // Kilobat’s own block becomes the person’s, which also ends its exception for linked devices.
+                for key in (next.automaticOwnerBlocks?[id] ?? []).sorted() where wanted[key] == false {
+                    line(.changed, String(localized: "\(verdict(false)) \(appName(key)) in \(title), was \(String(localized: "Automatic"))", comment: "Rules import preview: verdict, app, profile, old verdict"))
+                }
                 for (app, old) in rules.sorted(by: { $0.key < $1.key }) where wanted[app] == nil {
                     line(.removed, String(localized: "\(verdict(old)) \(appName(app)) in \(title)", comment: "Rules import preview: verdict, app, profile"))
                     rules[app] = nil
@@ -408,6 +412,8 @@ public struct RuleImportPlan: Equatable {
             next.rules[id] = rules.isEmpty ? nil : rules
         }
         if mode == .replace {
+            // The file’s rules are the person’s own, so no block here counts as one Kilobat made.
+            next.automaticOwnerBlocks = nil
             for (id, rules) in next.rules.sorted(by: { $0.key < $1.key }) where !fileProfiles.contains(id) {
                 for (app, old) in rules.sorted(by: { $0.key < $1.key }) { line(.removed, String(localized: "\(verdict(old)) \(appName(app)) in \(next.title(of: id))", comment: "Rules import preview: verdict, app, profile")) }
                 next.rules[id] = nil

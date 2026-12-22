@@ -69,6 +69,7 @@ public struct FilterPolicy: Sendable {
     public var rules: [String: Bool] = [:] { didSet { compileAppRules() } }
     /// Developer rules (`team:<Team ID>` keys among `rules`) by Team ID, kept apart once instead of per flow.
     public private(set) var developerRules: [String: Bool] = [:]
+    private var automaticOwnerBlocks: Set<String> = []
     private var hasScopedRules = false
     private var hasDomainRules = false
     private mutating func compileAppRules() {
@@ -143,6 +144,7 @@ public struct FilterPolicy: Sendable {
         allowApple = configuration["allowApple"] as? Bool == true
         profile = configuration["profile"] as? String ?? ""
         teamsBlockedApps = Set(configuration["teamsBlockedApps"] as? [String] ?? [])
+        automaticOwnerBlocks = Set(configuration["automaticOwnerBlocks"] as? [String] ?? [])
         rules = configuration["rules"] as? [String: Bool] ?? [:]
         for (key, value) in configuration["temporary"] as? [String: [String: Any]] ?? [:] {
             if let allowed = value["allowed"] as? Bool, let expires = value["expires"] as? Double {
@@ -163,26 +165,20 @@ public struct FilterPolicy: Sendable {
         compileAppRules()
     }
 
-    /// Resolves a per-profile `requiresVPN` policy against the live tunnel state, matching `FilterDataProvider`. The
-    /// profile's kind decides what counts: a VPN carries all of IPv4 by the default route or both halves and covers
-    /// IPv6, and is never the proxy tunnel the app verified; that proxy tunnel counts by its split routes.
+    /// Resolves a per-profile `requiresVPN` policy against the live VPN tunnel state, matching `FilterDataProvider`.
     public mutating func resolveRequiredVPN(live: KillSwitchPolicy? = nil,
                                             carrier: () -> String? = KillSwitchPolicy.ipv4CarrierName,
-                                            ipv6Covered: () -> Bool = KillSwitchPolicy.ipv6Covered,
-                                            proxyCarried: (String) -> Bool = { KillSwitchPolicy.interfaceUp($0) && KillSwitchPolicy.ipv4Carried(tunnel: $0) }) {
+                                            ipv6Covered: () -> Bool = KillSwitchPolicy.ipv6Covered) {
         guard requiresVPN else { return }
         if let live, live.armed {
             killSwitch.vpnDown = live.vpnDown
             killSwitch.tunnel = live.tunnel
-            if killSwitch.proxyTunnel == nil { killSwitch.proxyTunnel = live.proxyTunnel }
             return
         }
-        let proxy = killSwitch.proxyTunnel
-        var tunnel: String?
-        if killSwitch.connection.acceptsVPN, let vpn = carrier(), KillSwitchPolicy.isTunnelInterface(vpn), vpn != proxy, vpn != killSwitch.excludedProxyTunnel, ipv6Covered() { tunnel = vpn }
-        if tunnel == nil, killSwitch.connection.acceptsProxy, let proxy, proxyCarried(proxy) { tunnel = proxy }
-        killSwitch.vpnDown = tunnel == nil
-        killSwitch.tunnel = tunnel
+        let tunnel = carrier()
+        let covered = tunnel.map { $0 != killSwitch.excludedProxyTunnel && KillSwitchPolicy.isTunnelInterface($0) && ipv6Covered() } ?? false
+        killSwitch.vpnDown = !covered
+        killSwitch.tunnel = covered ? tunnel : nil
     }
 
     /// This policy as it applies at `uptime` in `boot`. What the app worked out lapses with its lease; a configuration
@@ -263,9 +259,9 @@ public struct FilterPolicy: Sendable {
             switch self {
             case .filterOff: "Filter off"
             case .unrestricted: "Unrestricted profile"
-            case .killSwitch: "Kill switch: outside the required VPN or proxy tunnel"
+            case .killSwitch: "VPN kill switch: the VPN is down"
             case .killSwitchExempt: "Needed while the VPN reconnects"
-            case .killSwitchPaused: "Kill switch paused"
+            case .killSwitchPaused: "VPN kill switch paused"
             case .connectionRule(let rule): "Destination rule: \(rule.host)\(rule.port.isEmpty ? "" : ":" + rule.port) · \(rule.direction)\(rule.transport.map { " · " + $0.uppercased() } ?? "")\(rule.exact == true ? " · exact host" : "")"
             case .protection(let detail): detail.summary
             case .siteAllowed(let site): "Allowed site: " + site
@@ -429,8 +425,6 @@ public struct FilterPolicy: Sendable {
             case .localNetwork?: trace?.note(.allow, .killSwitchExempt(.localNetwork))
             case let exemption?: if apply(.allow, .killSwitchExempt(exemption)) { return decided! }
             }
-        } else if killSwitch.blocksOutsideProxy(flow, now: now, tunnelUp: tunnelUp, appleSigned: appleSigned) {
-            if apply(.block, .killSwitch) { return decided! }
         } else if let trace, let until = killSwitch.pausedUntil(now: now, tunnelUp: tunnelUp) {
             trace.note(.allow, .killSwitchPaused(until))
         }
@@ -455,9 +449,16 @@ public struct FilterPolicy: Sendable {
             trace.note(.allow, .siteAllowed(site))
         }
         if unrestricted, apply(.allow, .unrestricted) { return decided! }
-        // A group block also holds for helpers first launched after it was written.
-        let inherited = [flow.ownerRule, flow.agentRule, hasScopedRules ? flow.app.map(ProfileRuleIdentity.owner) : nil].compactMap { $0 }
-        if let key = (inherited + domains).first(where: { rules[$0] == false }), apply(.block, .inheritedRule(key, false)) { return decided! }
+        // A build tool can use system SSH over a local link while its Internet access is blocked.
+        let ownKey = hasScopedRules ? flow.app.map(ProfileRuleIdentity.owner) : nil
+        let inherited = [flow.ownerRule, flow.agentRule, ownKey].compactMap { $0 }
+        func reachesLinkedDevice(_ key: String) -> Bool {
+            if let rule = temporary[key], !rule.allowed, rule.applies(pid: flow.pid, now: now) { return false }
+            return key == flow.ownerRule && key != ownKey && automaticOwnerBlocks.contains(key) && flow.app == "com.apple.ssh"
+                && flow.direction == "outgoing" && flow.transport == "tcp" && flow.port == "22"
+                && flow.address.map(LinkLocalAddress.isUnicast) == true && appleSigned()
+        }
+        if let key = (inherited + domains).first(where: { rules[$0] == false && !reachesLinkedDevice($0) }), apply(.block, .inheritedRule(key, false)) { return decided! }
         if let app = flow.app, !compiledRulesByApp.isEmpty {
             let procKeys = ProcessRuleKey.keys("process:" + flow.process)
             var matchedBuckets: [[(order: Int, rule: CompiledConnectionRule)]] = []

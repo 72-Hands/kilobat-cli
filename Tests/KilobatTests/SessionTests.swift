@@ -459,7 +459,7 @@ import Testing
         let start = Date()
         let long = WorkSession(kind: .agent, title: "Codex", start: start, end: start + 5_400, received: 1_200_000, sent: 30_000,
                                events: ["Wi-Fi changed"], batteryStart: 80, batteryEnd: 62, lastActive: start)
-        #expect(long.summary.contains(localizedNumber("↓ 1.2 MB  ↑ 30 KB")))
+        #expect(long.summary.contains("↓ 1.2 MB  ↑ 30 KB"))
         #expect(long.summary.contains("1 network change") && long.summary.contains("battery −18%"))
         #expect(!long.summary.contains("under a minute"))
         let short = WorkSession(kind: .awake, title: "Until you turn it off", start: start, end: start + 20, batteryStart: 50, batteryEnd: 50, lastActive: start)

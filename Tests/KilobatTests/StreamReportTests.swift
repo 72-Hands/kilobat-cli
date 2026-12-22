@@ -251,7 +251,7 @@ struct StreamReportTests {
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         let report = StreamAnalysis.report(start: start, end: start.addingTimeInterval(600), network: nil, samples: samples)
         #expect(report.drops.first?.cause.kind == .bitrate)
-        #expect(report.advice?.contains(localizedNumber("5,700 kbps")) == true)
+        #expect(report.advice?.contains("5,700 kbps") == true)
         // The same drop with an upload that carries it is past the router: the provider or the path to the ingest server.
         samples.uplink = 40
         #expect(StreamAnalysis.report(start: start, end: start.addingTimeInterval(600), network: nil, samples: samples).drops.first?.cause.kind == .beyondRouter)
@@ -296,7 +296,7 @@ struct StreamReportTests {
         #expect(StreamHeadroom.sustainable(upload: 7.5) == 5_700)
 
         let ready = StreamReadiness(bitrate: 6_160, bitrateSource: "obs", upload: 12.4, uploadSource: .test, uploadDate: Date(), latency: 20, jitter: 2, lossPercent: 0, metered: false)
-        #expect(ready.ready && ready.headline == "Ready to go live" && ready.summary.contains(localizedNumber("12.4 Mbps")) && ready.summary.contains("8"))
+        #expect(ready.ready && ready.headline == "Ready to go live" && ready.summary.contains("12.4 Mbps") && ready.summary.contains("8"))
         let short = StreamReadiness(bitrate: 6_160, bitrateSource: "obs", upload: 5, uploadSource: .history, uploadDate: Date().addingTimeInterval(-7_200),
                                     latency: 20, jitter: 45, lossPercent: 2, metered: true, busy: [.init(kind: .app, app: "Dropbox", uploading: true)])
         #expect(!short.ready && short.verdict == .short && short.unstable && short.suggested == 3_800)

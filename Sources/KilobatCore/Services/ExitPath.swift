@@ -141,7 +141,7 @@ public struct ExitPath: Codable, Sendable, Equatable {
     public var throughVPN: Bool { tunnel && !ipv6Outside }
     /// The VPN carries everything by the kill switch's own rule (the default route or both halves of IPv4): a tunnel found
     /// only from narrower split routes isn't one the filter would let through, so the kill switch never counts on it.
-    public var killSwitchCarrier: Bool { vpn == .full && splitRoutes != true }
+    public var killSwitchCarrier: Bool { vpn == .full && splitRoutes != true && !throughProxy }
     /// A read that shows no tunnel right after one that did: worth a second look before saying the VPN is off.
     public static func lostTunnel(previous: ExitPath?, current: ExitPath) -> Bool { previous?.tunnel == true && !current.tunnel }
     /// A flag for an ISO country code, such as 🇯🇵 for JP.

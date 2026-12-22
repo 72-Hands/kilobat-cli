@@ -7,6 +7,7 @@ let package = Package(
     targets: [
         .target(name: "KilobatCore", resources: [.process("Resources")]),
         .executableTarget(name: "KilobatCLI", dependencies: ["KilobatCore"]),
-        .testTarget(name: "KilobatTests", dependencies: ["KilobatCore"])
+        .target(name: "TestEnvironment", path: "Tests/TestEnvironment", publicHeadersPath: "."),
+        .testTarget(name: "KilobatTests", dependencies: ["TestEnvironment", "KilobatCore"])
     ]
 )

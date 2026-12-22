@@ -178,16 +178,132 @@ import Testing
         #expect(sessions.holdingAwake && !sessions.displayHeld)
     }
 
-    @Test func neverAsksForTheLid() {
-        let power = Power(), sessions = store(power)
-        sessions.allowLidClosed = true; sessions.lidClosedForAwake = true
+    @Test func holdsLidIndefinitelyOnACRegardlessOfSeparateLidPreference() {
+        // Existing user with awake.power saved on and separate lid preferences off.
+        let power = Power(), fixture = FixtureDefaults(product: "Kilobat")
+        let suite = fixture.domain
+        defer { withExtendedLifetime(fixture) {} }
+        power.plug(true)
+        UserDefaults(suiteName: suite)!.set(true, forKey: "awake.power")
+        let existing = store(power, suite: suite), existingRecorder = LidRecorder()
+        existing.lid = existingRecorder
+        #expect(existing.lidRequest == nil)
+        existing.watchPower(now: start)
+        #expect(existing.awakeByPower && existing.lidRequest?.isWhilePluggedIn == true)
+        #expect(existing.lidRequest?.onlyOnAC == true && existing.lidRequest?.until == .distantFuture)
+        #expect(existing.lidRequest?.summary == String(localized: "While plugged in"))
+        #expect(existingRecorder.last == existing.lidRequest)
+
+        // Stays requested past 8 hours with no redundant churn.
+        let requestCount = existingRecorder.requests.count
+        existing.tick(apps: [], interval: 2, now: start + 10 * 3600)
+        #expect(existing.lidRequest?.isWhilePluggedIn == true && existingRecorder.requests.count == requestCount)
+
+        // Manual pause clears the lid hold until unplug + replug.
+        existing.stop(now: start + 10 * 3600 + 10)
+        #expect(existing.powerPaused && existing.lidRequest == nil && existingRecorder.last == nil)
+        existing.awakeOnPower = false; existing.awakeOnPower = true
+        #expect(existing.lidRequest == nil)
+        plug(existing, power, false, at: 10 * 3600 + 20)
+        #expect(existing.lidRequest == nil)
+        plug(existing, power, true, at: 10 * 3600 + 30)
+        #expect(existing.lidRequest?.isWhilePluggedIn == true)
+
+        // Unplug observed on tick (even without powerChanged) clears the hold instead of leaving it stale.
+        power.plug(false)
+        existing.tick(apps: [], interval: 2, now: start + 10 * 3600 + 40)
+        #expect(existing.awake == nil && !existing.holdingForPower && existing.lidRequest == nil && existingRecorder.last == nil)
+    }
+
+    @Test func simultaneousManualSessionAndPowerChangesKeepLidHoldAccurate() {
+        let power = Power(), sessions = store(power), recorder = LidRecorder()
+        sessions.lid = recorder
         sessions.awakeOnPower = true
+
+        // Manual timer on battery does not ask for the lid when allowLidClosed is off.
+        sessions.start(.timer(until: start + 3600), now: start)
+        #expect(sessions.lidRequest == nil)
+
+        // Plugging in while the manual timer runs adds the AC-only power lid hold immediately.
         plug(sessions, power, true, at: 5)
-        sessions.tick(apps: [], interval: 2, now: start + 7)
-        #expect(sessions.awakeByPower && sessions.lidRequest == nil)
-        // A session started by hand would.
-        sessions.start(.indefinite, now: start + 10)
-        #expect(sessions.lidRequest != nil)
+        #expect(!sessions.awakeByPower && sessions.holdingForPower && sessions.lidRequest?.isWhilePluggedIn == true && sessions.lidRequest?.onlyOnAC == true)
+
+        // Unplugging while the manual timer runs drops the power lid hold immediately without ending the timer.
+        plug(sessions, power, false, at: 10)
+        #expect(sessions.mode == .timer(until: start + 3600) && sessions.holdingAwake && sessions.lidRequest == nil)
+
+        // Plugging back in and ending only the manual session hands back to power without dropping the lid hold.
+        plug(sessions, power, true, at: 15)
+        #expect(sessions.lidRequest?.isWhilePluggedIn == true)
+        let beforeHandback = recorder.requests.count
+        sessions.stopManual(now: start + 20)
+        #expect(sessions.awakeByPower && sessions.lidRequest?.isWhilePluggedIn == true && recorder.requests.count == beforeHandback)
+
+        // Turning awakeOnPower off while a manual session is stacked on AC clears the power lid hold immediately.
+        sessions.start(.timer(until: start + 3600), now: start + 25)
+        #expect(!sessions.awakeByPower && sessions.lidRequest?.isWhilePluggedIn == true)
+        sessions.awakeOnPower = false
+        #expect(sessions.mode == .timer(until: start + 3600) && sessions.holdingAwake && sessions.lidRequest == nil)
+
+        // Turning it back on while still plugged in with the manual session active restores the power lid hold.
+        sessions.awakeOnPower = true
+        #expect(!sessions.awakeByPower && sessions.holdingForPower && sessions.lidRequest?.isWhilePluggedIn == true)
+
+        // Turning everything off via stop() while plugged in with a manual session suppresses power and clears the lid hold.
+        sessions.stop(now: start + 30)
+        #expect(sessions.mode == nil && !sessions.holdingAwake && sessions.powerPaused && sessions.lidRequest == nil)
+
+        // With separate lid-closed awake enabled, unplugging falls back to the manual timer's timed lease.
+        plug(sessions, power, false, at: 35)
+        sessions.allowLidClosed = true; sessions.lidClosedForAwake = true; sessions.lidOnlyOnAC = false
+        sessions.start(.timer(until: start + 1800), now: start + 40)
+        plug(sessions, power, true, at: 45)
+        #expect(sessions.lidRequest?.isWhilePluggedIn == true && sessions.lidRequest?.onlyOnAC == true)
+        plug(sessions, power, false, at: 50)
+        #expect(sessions.lidRequest?.isWhilePluggedIn == false && sessions.lidRequest?.onlyOnAC == false && sessions.lidRequest?.until == start + 1800)
+    }
+
+    @Test func doesNotGrantUnintendedLidHoldsToAgentsOrCLI() {
+        let power = Power(), sessions = store(power)
+        sessions.keepAwakeForAgents = true; sessions.allowLidClosed = false; sessions.awakeOnPower = true
+        plug(sessions, power, true, at: 5)
+        sessions.receive(AgentEvent(kind: .working, agent: "claude", session: "s1", pid: getpid(), time: start + 10))
+        #expect(sessions.lidRequest?.isWhilePluggedIn == true && sessions.lidRequest?.reason == SessionStore.pluggedInTitle)
+        // CLI/MCP lid holds still require allowLidClosed.
+        #expect(sessions.holdLid(owner: getpid(), until: start + 3600, reason: "kilobat awake", now: start + 12) == nil)
+        // Unplugging while the agent still works clears the lid hold completely.
+        plug(sessions, power, false, at: 15)
+        #expect(sessions.holdingForAgents && sessions.holdingAwake && sessions.lidRequest == nil)
+        // Pausing plugged-in while the agent still works also clears the lid hold completely.
+        plug(sessions, power, true, at: 20)
+        #expect(sessions.lidRequest?.isWhilePluggedIn == true)
+        sessions.stop(now: start + 25)
+        #expect(sessions.holdingForAgents && sessions.holdingAwake && sessions.powerPaused && sessions.lidRequest == nil)
+
+        // When allowLidClosed is on, agent and CLI time limits are not extended by being plugged in.
+        let timedPower = Power(), timed = store(timedPower)
+        timed.keepAwakeForAgents = true; timed.allowLidClosed = true; timed.lidMaxHours = 1; timed.lidOnlyOnAC = false; timed.awakeOnPower = true
+        plug(timed, timedPower, true, at: 0)
+        timed.receive(AgentEvent(kind: .working, agent: "claude", session: "s2", pid: getpid(), time: start))
+        timed.receive(AgentEvent(kind: .working, agent: "claude", session: "s2", pid: getpid(), time: start + 2 * 3600))
+        timed.tick(apps: [], interval: 2, now: start + 2 * 3600)
+        // Plugged in still holds indefinitely, but the agent's 1h timed stretch is exhausted and CLI cannot piggyback.
+        #expect(timed.holdingForAgents && timed.lidRequest?.isWhilePluggedIn == true && timed.lidRequest?.reason == SessionStore.pluggedInTitle)
+        #expect(timed.holdLid(owner: getpid(), until: start + 3 * 3600, reason: "kilobat awake", now: start + 2 * 3600) == nil)
+        plug(timed, timedPower, false, at: 2 * 3600 + 10)
+        #expect(timed.holdingForAgents && timed.lidRequest == nil)
+
+        // An agent starting after a long power-only stretch still gets its normal timed window on unplug.
+        let freshPower = Power(), fresh = store(freshPower)
+        fresh.keepAwakeForAgents = true; fresh.allowLidClosed = true; fresh.lidMaxHours = 1; fresh.lidOnlyOnAC = false; fresh.awakeOnPower = true
+        plug(fresh, freshPower, true, at: 0)
+        fresh.tick(apps: [], interval: 2, now: start + 10 * 3600)
+        fresh.receive(AgentEvent(kind: .working, agent: "claude", session: "s3", pid: getpid(), time: start + 10 * 3600))
+        plug(fresh, freshPower, false, at: 10 * 3600 + 600)
+        #expect(fresh.lidRequest?.isWhilePluggedIn == false && fresh.lidRequest?.until == start + 11 * 3600)
+        fresh.receive(AgentEvent(kind: .working, agent: "claude", session: "s3", pid: getpid(), time: start + 11 * 3600))
+        fresh.tick(apps: [], interval: 2, now: start + 11 * 3600)
+        #expect(fresh.holdingForAgents && fresh.lidRequest == nil)
     }
 
     @Test func stopManualHandsBackToPowerAndLeavesOtherHolds() {

@@ -786,11 +786,11 @@ import KilobatCore
                 write: { _, value in guard ["bytes", "bits"].contains(value) else { throw CLIError("Use bytes or bits.") }; defaults.set(value == "bits", forKey: "menu.bits") }),
         Setting(key: "group-helpers", values: "on|off", detail: "Group helper processes under their app",
                 read: { _ in defaults.object(forKey: "apps.groupHelpers") as? Bool ?? true ? "on" : "off" }, write: { _, value in defaults.set(try toggle(value), forKey: "apps.groupHelpers") }),
-        Setting(key: "awake-on-power", values: "on|off", detail: "Stay awake while plugged in, until unplugged; keep-screen-on decides the screen",
+        Setting(key: "awake-on-power", values: "on|off", detail: "Stay awake until unplugged, including with the lid closed after helper approval",
                 read: { _ in defaults.bool(forKey: "awake.power") ? "on" : "off" },
                 write: { _, value in defaults.set(try toggle(value), forKey: "awake.power") },
                 relay: { defaults.bool(forKey: "awake.power") ? "power|on" : "power|off" }),
-        Setting(key: "keep-screen-on", values: "on|off", detail: "Keep the screen on too for everything the app keeps awake",
+        Setting(key: "keep-screen-on", values: "on|off", detail: "Keep the screen on for all sessions, or just timers and foreground apps when screen preferences are separate",
                 read: { _ in defaults.bool(forKey: "awake.display") ? "on" : "off" }, write: { _, value in defaults.set(try toggle(value), forKey: "awake.display") },
                 relay: { defaults.bool(forKey: "awake.display") ? "power|screen-on" : "power|screen-off" }),
     ]

@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 /// Where a connection's bytes go. Only Internet bytes count against a budget: local ones stay on this network
 /// (LAN, AirDrop, other nearby devices), and tunnel ones are counted where the tunnel leaves the Mac.

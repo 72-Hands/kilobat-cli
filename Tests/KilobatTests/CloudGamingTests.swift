@@ -278,7 +278,7 @@ struct CloudGamingTests {
         #expect(CloudGamingData.projection(used: rate * 4000, rate: rate, elapsed: 4000, typical: 3600).seconds == 7200)
         #expect(CloudGamingData.runsOut(left: 5e9, rate: rate) == 1600)
         #expect(CloudGamingData.runsOut(left: 5e9, rate: 0) == nil)
-        #expect(CloudGamingData.format(11.25e9) == "11 GB" && CloudGamingData.format(9.84e9) == localizedNumber("9.8 GB") && CloudGamingData.format(740e6) == "740 MB")
+        #expect(CloudGamingData.format(11.25e9) == "11 GB" && CloudGamingData.format(9.84e9) == "9.8 GB" && CloudGamingData.format(740e6) == "740 MB")
         func report(_ minutes: Double) -> CloudGamingReport {
             CloudGamingAnalysis.report(service: Self.geforce, browser: nil, start: Self.t0, end: Self.t0.addingTimeInterval(minutes * 60), network: nil, metered: false, samples: CloudGamingSamples())
         }
@@ -296,7 +296,7 @@ struct CloudGamingTests {
         #expect(json["gigabytesPerHour"] as? Double == 7.2 && json["projectedGigabytes"] as? Double == 7.2 && json["projectedMinutes"] as? Int == 60)
         #expect(json["budgetRunsOutMinutes"] as? Int == 30 && json["pingMs"] as? Double == 31)
         #expect((json["issues"] as? [[String: Any]])?.first?["kind"] as? String == "band24")
-        #expect(live.dataLine(now: Self.t0.addingTimeInterval(600))?.contains(localizedNumber("7.2 GB an hour")) == true)
+        #expect(live.dataLine(now: Self.t0.addingTimeInterval(600))?.contains("7.2 GB an hour") == true)
         live.metered = false
         #expect(live.dataLine() == nil && live.json()["projectedGigabytes"] == nil)
     }
